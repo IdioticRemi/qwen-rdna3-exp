@@ -1,0 +1,7 @@
+tools/
+models/
+llama.cpp/
+bench_results/
+bin-stock/
+*.log
+*.tmp

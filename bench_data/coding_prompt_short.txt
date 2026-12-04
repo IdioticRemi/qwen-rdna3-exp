@@ -1,0 +1,4 @@
+You are an expert C++20 and Vulkan GPU systems engineer.
+Write a concise, lock-free ring buffer in C++20 suitable for passing GPU command submission records from a producer thread to a Vulkan queue worker thread. Include memory ordering annotations (acquire/release) and explain why each ordering is sufficient without seq_cst.
+
+```cpp
