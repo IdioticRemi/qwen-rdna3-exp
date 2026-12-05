@@ -1,19 +1,22 @@
 ﻿<#
 .SYNOPSIS
 Launch custom RDNA 3 (gfx1100) Vulkan llama-server bound strictly to this machine's Tailscale/Headscale IP,
-with a persistent auto-generated API key stored in .api-key.txt.
+with a persistent auto-generated API key (.api-key.txt) and a live WDDM VRAM headroom pre-flight check.
 
 .EXAMPLE
-powershell -ExecutionPolicy Bypass -File .\scripts\start_qwen4_tailnet.ps1
-powershell -ExecutionPolicy Bypass -File .\scripts\start_qwen4_tailnet.ps1 -Port 8080 -CtxSize 131072 -CacheTypeK q8_0 -CacheTypeV q4_0
-powershell -ExecutionPolicy Bypass -File .\scripts\start_qwen4_tailnet.ps1 -DryRun
+.\scripts\start_qwen4_tailnet.cmd
+.\scripts\start_qwen4_tailnet.cmd -CtxSize 131072 -MtpDraftMax 0
+.\scripts\start_qwen4_tailnet.cmd -CtxSize 131072 -MtpDraftMax 2
+.\scripts\start_qwen4_tailnet.cmd -DryRun
 #>
 param(
     [int]$Port = 8080,
-    [int]$CtxSize = 204800,
+    [int]$CtxSize = 131072,
     [string]$CacheTypeK = "q4_0",
     [string]$CacheTypeV = "q4_0",
-    [int]$MtpDraftMax = 2,
+    [int]$MtpDraftMax = 0,
+    [int]$BatchSize = 512,
+    [int]$UbatchSize = 512,
     [int]$CacheRamMiB = 16384,
     [string]$KeyFile = "",
     [string]$BindIp = "",
@@ -82,14 +85,98 @@ if (-not $ApiKey) {
     $rng.Dispose()
     $hex = -join ($bytes | ForEach-Object { $_.ToString("x2") })
     $ApiKey = "sk-qwen4-$hex"
-    # Write UTF-8 without BOM
     [System.IO.File]::WriteAllText($KeyFile, $ApiKey, (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "Generated new persistent API key -> $KeyFile" -ForegroundColor Green
 } else {
     Write-Host "Loaded persistent API key from $KeyFile" -ForegroundColor DarkGray
 }
 
-# 3. Disable Steam / EOS Vulkan overlay layers to avoid WDDM submission overhead
+# 3. Live WDDM VRAM Pre-Flight Check (detect spill risk before launch)
+function Get-KvBytesPerToken([string]$t) {
+    switch ($t.ToLower()) {
+        "q4_0" { return 0.5625 }
+        "q4_1" { return 0.625  }
+        "q5_0" { return 0.6875 }
+        "q8_0" { return 1.0625 }
+        "f16"  { return 2.0    }
+        default { return 1.0625 }
+    }
+}
+
+$WddmBudgetMiB = 23600.0   # RX 7900 XTX usable Windows WDDM dedicated budget (~23.19 GiB)
+$ModelCoreMiB  = [math]::Round((Get-Item $ModelPath).Length / 1MB, 0) - 450 # core minus CPU tok_embd
+if ($ModelCoreMiB -lt 10000) { $ModelCoreMiB = 19110 }
+
+# 10 QSA layers x 2 KV heads x 256 head_dim = 5,120 elements/tok per K or V, plus q8_0 indexer cache (~2.7 MiB/1K)
+$kvElemPerTok = 5120.0
+$kBpt = Get-KvBytesPerToken $CacheTypeK
+$vBpt = Get-KvBytesPerToken $CacheTypeV
+$kvMiB = (($CtxSize * $kvElemPerTok * ($kBpt + $vBpt)) / 1MB) + ($CtxSize * 2.7 / 1024.0)
+$mtpMiB = if ($MtpDraftMax -gt 0) { 1050.0 + ($kvMiB * 0.10) } else { 0.0 }
+$computeMiB = if ($BatchSize -le 512) { 350.0 } else { 650.0 }
+$EstServerMiB = [math]::Round($ModelCoreMiB + $kvMiB + $mtpMiB + $computeMiB, 0)
+
+try {
+    $adapSamples = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples
+    $adapUsedMiB = if ($adapSamples) { [math]::Round((($adapSamples | Measure-Object CookedValue -Maximum).Maximum) / 1MB, 0) } else { 0 }
+
+    # Subtract any already-running llama-server if doing -DryRun while one is live
+    $procSamples = (Get-Counter '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples
+    $llamaPids = @(Get-Process -Name "llama-*" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+    $existingLlamaMiB = 0.0
+    $otherHogs = @()
+    foreach ($s in $procSamples) {
+        $mib = $s.CookedValue / 1MB
+        if ($mib -lt 40) { continue }
+        if ($s.Path -match 'pid_(\d+)_') {
+            $procId = [int]$Matches[1]
+            if ($llamaPids -contains $procId) {
+                $existingLlamaMiB += $mib
+            } else {
+                $pObj = Get-Process -Id $procId -ErrorAction SilentlyContinue
+                $pName = if ($pObj) { $pObj.ProcessName } else { "pid_$procId" }
+                $otherHogs += [pscustomobject]@{ Name = $pName; PID = $procId; MiB = [math]::Round($mib, 0) }
+            }
+        }
+    }
+
+    $sumOtherMiB = ($otherHogs | Measure-Object -Property MiB -Sum).Sum
+    if (-not $sumOtherMiB) { $sumOtherMiB = 0 }
+    $desktopUsedMiB = [math]::Max([math]::Max(0, [math]::Round($adapUsedMiB - $existingLlamaMiB, 0)), [math]::Round($sumOtherMiB, 0))
+    $freeForLlamaMiB = [math]::Round($WddmBudgetMiB - $desktopUsedMiB, 0)
+    $headroomMiB = [math]::Round($freeForLlamaMiB - $EstServerMiB, 0)
+
+    Write-Host ""
+    Write-Host "VRAM Pre-Flight Check (RX 7900 XTX ~23.1 GiB WDDM usable)" -ForegroundColor Cyan
+    Write-Host ("  Desktop VRAM in use : {0,6:N0} MiB ({1:N2} GiB)" -f $desktopUsedMiB, ($desktopUsedMiB / 1024.0))
+    Write-Host ("  Available for llama : {0,6:N0} MiB ({1:N2} GiB)" -f $freeForLlamaMiB, ($freeForLlamaMiB / 1024.0))
+    Write-Host ("  Estimated server    : {0,6:N0} MiB ({1:N2} GiB)  [Ctx={2}, KV={3}/{4}, MTP={5}, b={6}]" -f $EstServerMiB, ($EstServerMiB / 1024.0), $CtxSize, $CacheTypeK, $CacheTypeV, $MtpDraftMax, $BatchSize)
+
+    if ($headroomMiB -lt 0) {
+        Write-Host ("  WARNING: Projected OVER WDDM budget by ~{0:N0} MiB! Expect WDDM shared-RAM spill (~25-40 tok/s)." -f [math]::Abs($headroomMiB)) -ForegroundColor Red
+        Write-Host "  Top desktop GPU VRAM consumers right now:" -ForegroundColor Yellow
+        $otherHogs | Sort-Object MiB -Descending | Select-Object -First 6 | ForEach-Object {
+            Write-Host ("    - {0,-22} {1,5:N0} MiB (PID {2})" -f $_.Name, $_.MiB, $_.PID) -ForegroundColor Yellow
+        }
+        if ($MtpDraftMax -gt 0) {
+            Write-Host "  Tip: Re-run with -MtpDraftMax 0 (saves ~1.1 GiB) or close heavy GPU apps." -ForegroundColor Yellow
+        } else {
+            Write-Host "  Tip: Re-run with -CtxSize 131072 (or close browser/game apps) to stay spill-free." -ForegroundColor Yellow
+        }
+    } elseif ($headroomMiB -lt 450) {
+        Write-Host ("  CAUTION: Tight VRAM margin (~{0:N0} MiB free). Opening video/browser tabs (e.g. Helium) may trigger WDDM spill." -f $headroomMiB) -ForegroundColor Yellow
+    } else {
+        Write-Host ("  OK: ~{0:N0} MiB ({1:N2} GiB) safety margin below WDDM spill ceiling." -f $headroomMiB, ($headroomMiB / 1024.0)) -ForegroundColor Green
+    }
+
+    if ($existingLlamaMiB -gt 500 -and -not $DryRun) {
+        Write-Host ("  WARNING: Another llama-* process is already using {0:N0} MiB VRAM! Stop it before starting a new instance." -f $existingLlamaMiB) -ForegroundColor Red
+    }
+} catch {
+    Write-Host "  (VRAM pre-flight check unavailable: $_)" -ForegroundColor DarkGray
+}
+
+# 4. Disable Steam / EOS Vulkan overlay layers to avoid WDDM submission overhead
 $env:DISABLE_VK_LAYER_VALVE_steam_overlay_1 = "1"
 $env:DISABLE_VK_LAYER_VALVE_steam_fossilize_1 = "1"
 $env:EOS_OVERLAY_DISABLE = "1"
@@ -102,8 +189,8 @@ $ArgsList = @(
     "--api-key", $ApiKey,
     "-ngl", "999",
     "-c", "$CtxSize",
-    "-b", "2048",
-    "-ub", "512",
+    "-b", "$BatchSize",
+    "-ub", "$UbatchSize",
     "-fa", "on",
     "-ctk", $CacheTypeK,
     "-ctv", $CacheTypeV,
@@ -145,8 +232,7 @@ if ($MagicDns) {
 Write-Host "  Direct IP    : http://${TailnetIp}:${Port}/v1"
 Write-Host "  Model Alias  : qwen4-35b-a3b"
 Write-Host "  API Key File : $KeyFile"
-Write-Host "  Config       : Ctx=$CtxSize | KV=$CacheTypeK/$CacheTypeV | MTP=$MtpDraftMax | PLE=DDR5 (-lzm off) | PromptCacheRAM=${CacheRamMiB} MiB" -ForegroundColor DarkGray
-Write-Host "  Firewall tip : If CPA/remote clients time out, allow inbound TCP $Port on Tailscale interface." -ForegroundColor DarkGray
+Write-Host "  Config       : Ctx=$CtxSize | KV=$CacheTypeK/$CacheTypeV | MTP=$MtpDraftMax | b=$BatchSize/$UbatchSize | PLE=DDR5 (-lzm off) | CacheRAM=${CacheRamMiB} MiB" -ForegroundColor DarkGray
 Write-Host ""
 
 if ($DryRun) {
