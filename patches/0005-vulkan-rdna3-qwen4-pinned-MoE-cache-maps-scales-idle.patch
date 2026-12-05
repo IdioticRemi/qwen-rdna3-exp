@@ -1,0 +1,504 @@
+From e4b0f379a7de8dd892a9f3ad10e12185a94b7e7b Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Sat, 5 Dec 2026 13:01:07 +0100
+Subject: [PATCH 5/8] vulkan(rdna3/qwen4): pinned MoE cache maps/scales, idle
+ ReBAR readback, batched transfer writes, perf-logger sync fix
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp |  41 ++++--
+ ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp    |   1 +
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h    |   2 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h     |   5 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp         | 126 ++++++++++++++++---
+ src/llama-moe-cache.cpp                      |  28 +++--
+ 6 files changed, 168 insertions(+), 35 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 778d012..7a47b46 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -79,6 +79,14 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
+         0,
+         nullptr,
+     };
++    std::array<uint32_t, 2> queue_families;
++    if (!device->maintenance9 && device->compute_queue && device->transfer_queue &&
++            device->compute_queue->queue_family_index != device->transfer_queue->queue_family_index) {
++        // Uploads and readbacks use the transfer family while graph dispatches use the compute family.
++        queue_families = {device->compute_queue->queue_family_index, device->transfer_queue->queue_family_index};
++        buffer_create_info.sharingMode = vk::SharingMode::eConcurrent;
++        buffer_create_info.setQueueFamilyIndices(queue_families);
++    }
+ 
+     vk::ExternalMemoryBufferCreateInfo external_memory_bci;
+     if (import_ptr) {
+@@ -411,6 +419,7 @@ static vk_context ggml_vk_begin_sync_ctx(vk_device & device, vk_command_pool & p
+ }
+ 
+ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
++    ggml_vk_sync_host_reads(subctx);
+     ggml_vk_ctx_end(subctx);
+ 
+     for (auto & cpy : subctx->in_memcpys) {
+@@ -528,6 +537,15 @@ static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_cont
+     }
+ }
+ 
++void ggml_vk_flush_transfer_writes(vk_context & ctx) {
++    if (ctx->transfer_writes.empty()) {
++        return;
++    }
++    ggml_vk_sync_buffers(nullptr, ctx);
++    ctx->s->buffer->buf.copyBuffer(ctx->transfer_write_src, ctx->transfer_write_dst, ctx->transfer_writes);
++    ctx->transfer_writes.clear();
++}
++
+ bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height, bool sync_staging) {
+     VK_LOG_DEBUG("ggml_vk_buffer_write_2d_async(" << width << ", " << height << ")");
+     // Check if src is pinned memory
+@@ -535,6 +553,22 @@ bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t off
+     size_t buf_offset = 0;
+     ggml_vk_host_get(dst->device, src, buf, buf_offset);
+ 
++    if (buf != nullptr && buf != dst && subctx->p->q->transfer_only && !sync_staging && width == spitch && width == dpitch) {
++        const size_t size = width * height;
++        const auto overlaps = [offset, size](const vk::BufferCopy & copy) {
++            return offset < copy.dstOffset + copy.size && copy.dstOffset < offset + size;
++        };
++        if (subctx->transfer_write_src != buf->buffer || subctx->transfer_write_dst != dst->buffer ||
++                std::any_of(subctx->transfer_writes.begin(), subctx->transfer_writes.end(), overlaps)) {
++            ggml_vk_flush_transfer_writes(subctx);
++        }
++        subctx->transfer_write_src = buf->buffer;
++        subctx->transfer_write_dst = dst->buffer;
++        subctx->transfer_writes.emplace_back(buf_offset, offset, size);
++        return true;
++    }
++    ggml_vk_flush_transfer_writes(subctx);
++
+     if (buf != nullptr) {
+         // Memory is pinned, use as staging buffer
+         std::vector<vk::BufferCopy> slices(1);
+@@ -726,13 +760,6 @@ void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t sp
+ 
+         std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
+         vk_context subctx = ggml_vk_begin_sync_ctx(src->device, src->device->compute_queue->cmd_pool);
+-        subctx->s->buffer->buf.pipelineBarrier(
+-            vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+-            vk::PipelineStageFlagBits::eHost,
+-            {},
+-            { { vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
+-                vk::AccessFlagBits::eHostRead } },
+-            {}, {});
+         ggml_vk_submit_sync(src->device, subctx);
+ 
+         if (width == spitch && width == dpitch) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+index 322be99..17e5187 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+@@ -140,6 +140,7 @@ static void ggml_vk_comm_set_slot(ggml_tensor * slot, const ggml_tensor * src, g
+ }
+ 
+ static void ggml_vk_comm_submit(ggml_backend_vk_context * ctx, vk_context & c, vk::Semaphore signal, uint64_t value) {
++    ggml_vk_sync_host_reads(c);
+     ggml_vk_ctx_end(c);
+     for (auto & cpy : c->in_memcpys) {
+         memcpy(cpy.dst, cpy.src, cpy.n);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 4941d47..ead6e88 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -51,6 +51,7 @@ void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf,
+ void ggml_vk_ensure_sync_staging_buffer(vk_device& device, size_t size);
+ void ggml_vk_ensure_sync_staging_buffer(ggml_backend_vk_context * ctx, size_t size);
+ bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height, bool sync_staging = false);
++void ggml_vk_flush_transfer_writes(vk_context & ctx);
+ bool ggml_vk_buffer_write_async(vk_context subctx, vk_buffer& dst, size_t offset, const void * src, size_t size, bool sync_staging = false);
+ void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height);
+ void ggml_vk_buffer_write(vk_buffer& dst, size_t offset, const void * src, size_t size);
+@@ -90,6 +91,7 @@ void ggml_vk_wait_events(vk_context& ctx, std::vector<vk::Event>&& events);
+ vk_subbuffer ggml_vk_tensor_subbuffer(const ggml_backend_vk_context * ctx, const ggml_tensor * tensor, bool allow_misalign = false);
+ void ggml_vk_cmd_label_begin(vk::CommandBuffer buf, const char * name);
+ void ggml_vk_ctx_end(vk_context& ctx);
++void ggml_vk_sync_host_reads(const vk_context & ctx);
+ void ggml_vk_ctx_begin(vk_device& device, vk_context& subctx);
+ vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx);
+ vk::Semaphore ggml_vk_create_binary_semaphore(ggml_backend_vk_context * ctx);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index c4ac2d0..69b76f9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -766,6 +766,7 @@ struct vk_device_struct {
+     vk_device_architecture architecture;
+     std::unique_ptr<vk_queue> compute_queue;
+     std::unique_ptr<vk_queue> transfer_queue;
++    bool maintenance9 = false;
+     bool single_queue;
+     bool support_async;
+     bool async_use_transfer_queue;
+@@ -1259,6 +1260,10 @@ struct vk_context_struct {
+     std::vector<vk_staging_memcpy> out_memcpys;
+     std::vector<vk_staging_memset> memsets;
+ 
++    vk::Buffer transfer_write_src;
++    vk::Buffer transfer_write_dst;
++    std::vector<vk::BufferCopy> transfer_writes;
++
+     std::vector<std::string> debug_labels;
+ 
+     vk_command_pool * p {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index d455dee..69c6705 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1230,6 +1230,14 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
+     );
+ }
+ 
++void ggml_vk_sync_host_reads(const vk_context & ctx) {
++    // Queue completion alone does not make device writes visible to a mapped host read.
++    const auto src_access = ctx->p->q->transfer_only ? vk::AccessFlagBits::eTransferWrite :
++        vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
++    ctx->s->buffer->buf.pipelineBarrier(ctx->p->q->stage_flags, vk::PipelineStageFlagBits::eHost, {},
++        vk::MemoryBarrier{src_access, vk::AccessFlagBits::eHostRead}, {}, {});
++}
++
+ static void ggml_vk_reset_event(vk_context& ctx, vk::Event& event) {
+     VK_LOG_DEBUG("ggml_vk_set_event()");
+ 
+@@ -5354,6 +5362,18 @@ vk_device ggml_vk_get_device(size_t idx) {
+             device_extensions.push_back("VK_KHR_maintenance4");
+         }
+ 
++#if defined(VK_KHR_maintenance9)
++        VkPhysicalDeviceMaintenance9FeaturesKHR maint9_features {};
++        maint9_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_9_FEATURES_KHR;
++        if (std::any_of(ext_props.begin(), ext_props.end(), [](const auto & prop) {
++            return strcmp(prop.extensionName, VK_KHR_MAINTENANCE_9_EXTENSION_NAME) == 0;
++        })) {
++            last_struct->pNext = (VkBaseOutStructure *)&maint9_features;
++            last_struct = (VkBaseOutStructure *)&maint9_features;
++            device_extensions.push_back(VK_KHR_MAINTENANCE_9_EXTENSION_NAME);
++        }
++#endif
++
+         VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR shader_integer_dot_product_features {};
+         shader_integer_dot_product_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
+         if (device->integer_dot_product) {
+@@ -5423,6 +5443,10 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         vkGetPhysicalDeviceFeatures2(device->physical_device, &device_features2);
+ 
++#if defined(VK_KHR_maintenance9)
++        device->maintenance9 = maint9_features.maintenance9;
++#endif
++
+         device->device_fault = device->device_fault && fault_features.deviceFault;
+ 
+         device->has_internally_synchronized_queues = internally_synchronized_queues_features.internallySynchronizedQueues;
+@@ -6918,6 +6942,8 @@ bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
+     }
+ 
+     vk_context cpy_ctx = ctx->transfer_ctx.lock();
++    ggml_vk_flush_transfer_writes(cpy_ctx);
++    ggml_vk_sync_host_reads(cpy_ctx);
+     ggml_vk_ctx_end(cpy_ctx);
+ 
+     for (auto& cpy : cpy_ctx->in_memcpys) {
+@@ -14434,6 +14460,7 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
+ 
+     if (subctx) {
+         // Submit and wait for any pending work before reallocating the buffers
++        ggml_vk_sync_host_reads(subctx);
+         ggml_vk_ctx_end(subctx);
+         ggml_vk_submit(subctx, {});
+         ctx->submit_pending = true;
+@@ -15090,6 +15117,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ #endif
+ 
+     if (submit || last_node) {
++        if (last_node) {
++            ggml_vk_sync_host_reads(compute_ctx);
++        }
+         ggml_vk_ctx_end(compute_ctx);
+ 
+         // TODO probably it'd be better to pass a exit_node flag to ggml_vk_compute_forward
+@@ -15572,6 +15602,12 @@ static ggml_backend_buffer_type_t ggml_backend_vk_get_default_buffer_type(ggml_b
+     return &ctx->device->buffer_type;
+ }
+ 
++static bool ggml_vk_backend_idle(const ggml_backend_vk_context * ctx) {
++    return ctx->compute_ctx.expired() && ctx->transfer_ctx.expired() &&
++        !ctx->submit_pending && !ctx->almost_ready_fence_pending &&
++        (!ctx->device->async_use_transfer_queue || ctx->transfer_semaphore_last_submitted == ctx->transfer_semaphore.value);
++}
++
+ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset,
+                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_2d_async(" << size << ", " << n_copies << ")");
+@@ -15582,7 +15618,15 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+         return;
+     }
+ 
++    if (ggml_backend_buffer_is_host(tensor->buffer)) {
++        ggml_vk_synchronize(ctx);
++        ggml_backend_tensor_set_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
++        return;
++    }
++
+     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
++    vk_buffer buf = buf_ctx->dev_buffer;
++    const size_t dst_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
+ 
+     vk_context cpy_ctx;
+ 
+@@ -15592,10 +15636,6 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+         cpy_ctx = ggml_vk_get_compute_ctx(ctx);
+     }
+ 
+-    vk_buffer buf = buf_ctx->dev_buffer;
+-
+-    auto dst_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
+-
+     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
+ 
+     if (!ret) {
+@@ -15645,13 +15685,48 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
+         return;
+     }
+ 
+-    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+-
+-    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
++    if (ggml_backend_buffer_is_host(tensor->buffer)) {
++        ggml_vk_synchronize(ctx);
++        ggml_backend_tensor_get_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
++        return;
++    }
+ 
++    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+     vk_buffer buf = buf_ctx->dev_buffer;
++    const size_t src_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
++
++    static constexpr size_t mapped_read_size = 64 * 1024;
++    if (buf->ptr != nullptr && n_copies <= mapped_read_size / size) {
++        vk_buffer pinned_buf;
++        size_t pinned_offset;
++        ggml_vk_host_get(ctx->device, data, pinned_buf, pinned_offset);
++        // Keep prefetches into pinned memory asynchronous. Pageable readbacks would otherwise
++        // wait on a staging copy, so read the mapping after completing any pending writes.
++        if (pinned_buf == nullptr) {
++            if (!ggml_vk_backend_idle(ctx)) {
++                ggml_vk_synchronize(ctx);
++            }
++            if (!(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent)) {
++                const size_t atom = ctx->device->properties.limits.nonCoherentAtomSize;
++                const size_t begin = src_offset / atom * atom;
++                const size_t end = ggml_vk_align_size(src_offset + (n_copies - 1) * stride_tensor + size, atom);
++                ctx->device->device.invalidateMappedMemoryRanges({
++                    vk::MappedMemoryRange{buf->device_memory, begin, end <= buf->size ? end - begin : VK_WHOLE_SIZE}
++                });
++            }
++            const auto * src = (const uint8_t *)buf->ptr + src_offset;
++            if (size == stride_tensor && size == stride_data) {
++                memcpy(data, src, size * n_copies);
++            } else {
++                for (size_t i = 0; i < n_copies; ++i) {
++                    memcpy((uint8_t *)data + i * stride_data, src + i * stride_tensor, size);
++                }
++            }
++            return;
++        }
++    }
+ 
+-    auto src_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
++    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+     bool ret = ggml_vk_buffer_read_2d_async(compute_ctx, buf, src_offset, data, stride_tensor, stride_data, size, n_copies);
+ 
+     if (!ret) {
+@@ -15734,15 +15809,11 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
+         // If the backend is idle, use a CPU copy to avoid GPU synchronization overhead.
+         static constexpr size_t max_cpu_copy_size = 128 * 1024;
+         const bool src_backend_synchronous = backend_src->iface.synchronize == nullptr;
+-        const bool transfer_idle = !ctx->device->async_use_transfer_queue ||
+-                                   ctx->transfer_semaphore_last_submitted == ctx->transfer_semaphore.value;
+-        const bool backend_idle = ctx->compute_ctx.expired() && ctx->transfer_ctx.expired() &&
+-                                  !ctx->submit_pending && !ctx->almost_ready_fence_pending && transfer_idle;
+         const bool dst_host_coherent =
+             (dst_buf->memory_property_flags & (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent)) ==
+             (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+ 
+-        if ((backend_src == backend_dst || src_backend_synchronous) && backend_idle && dst_host_coherent && ggml_nbytes(src) <= max_cpu_copy_size) {
++        if ((backend_src == backend_dst || src_backend_synchronous) && ggml_vk_backend_idle(ctx) && dst_host_coherent && ggml_nbytes(src) <= max_cpu_copy_size) {
+             ggml_vk_buffer_write(dst_buf, vk_tensor_offset(dst) + dst->view_offs, src->data, ggml_nbytes(src));
+             return true;
+         }
+@@ -15776,7 +15847,9 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+     if (do_transfer) {
+         compute_ctx = ctx->compute_ctx.lock();
+         if (compute_ctx->s) {
++            ggml_vk_get_compute_ctx(ctx); // include any transfer submitted above in the wait list
+             cmd_buf = compute_ctx->s->buffer;
++            ggml_vk_sync_host_reads(compute_ctx);
+         }
+ 
+         ggml_vk_ctx_end(compute_ctx);
+@@ -15796,9 +15869,9 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+     }
+ 
+     if (ctx->submit_pending) {
+-        if (ctx->device->serialize_submissions) {
+-            ctx->submit_pending = false;
+-        } else if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
++        const bool wait_transfer = ctx->device->async_use_transfer_queue &&
++            ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value;
++        if (wait_transfer) {
+             vk::TimelineSemaphoreSubmitInfo tl_info{
+                 1, &ctx->transfer_semaphore.value,
+                 0, nullptr,
+@@ -15812,10 +15885,10 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+             si.setPNext(&tl_info);
+             ctx->device->compute_queue->handle->submit({ si }, ctx->fence);
+             ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
+-        } else {
++        } else if (!ctx->device->serialize_submissions) {
+             ctx->device->compute_queue->handle->submit({}, ctx->fence);
+         }
+-        if (!ctx->device->serialize_submissions) {
++        if (wait_transfer || !ctx->device->serialize_submissions) {
+             ggml_vk_wait_for_fence(ctx);
+         }
+         ctx->submit_pending = false;
+@@ -15837,6 +15910,10 @@ static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
+     VK_LOG_DEBUG("ggml_backend_vk_synchronize()");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+ 
++    if (ggml_vk_backend_idle(ctx) && ctx->gc.contexts.empty()) {
++        return;
++    }
++
+     ggml_vk_synchronize(ctx);
+ 
+     ggml_vk_graph_cleanup(ctx);
+@@ -16889,9 +16966,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     bool first_node_in_batch = true; // true if next node will be first node in a batch
+     int submit_node_idx = 0; // index to first node in a batch
+ 
++    if (vk_perf_logger_enabled && !ctx->compute_ctx.expired()) {
++        // Scheduler copies can open a compute command buffer before the timed graph.
++        // Finish it, including any staging work, before recording the first timestamp.
++        ggml_vk_synchronize(ctx);
++    }
+     ggml_vk_submit_transfer_ctx(ctx);
+ 
+-    vk_context compute_ctx;
++    vk_context compute_ctx = ctx->compute_ctx.lock();
++    if (compute_ctx && compute_ctx->s) {
++        // Scheduler copies can write graph inputs on the compute queue outside the node hazard tracker.
++        ggml_vk_sync_buffers(ctx, compute_ctx);
++    }
+     if (vk_perf_logger_enabled) {
+         // allocate/resize the query pool
+         if (ctx->num_queries < cgraph->n_nodes + 1) {
+@@ -17347,6 +17433,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         // End the command buffer and submit/wait
+         GGML_ASSERT(!ctx->compute_ctx.expired());
+         compute_ctx = ctx->compute_ctx.lock();
++        ggml_vk_sync_host_reads(compute_ctx);
+         ggml_vk_ctx_end(compute_ctx);
+ 
+         ggml_vk_submit(compute_ctx, ctx->device->fence);
+@@ -17818,6 +17905,7 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
+ 
+     vkev->tl_semaphore.value++;
+     compute_ctx->s->signal_semaphores.push_back(vkev->tl_semaphore);
++    ggml_vk_sync_host_reads(compute_ctx);
+     ggml_vk_ctx_end(compute_ctx);
+ 
+     ggml_vk_submit(compute_ctx, {});
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index db30860..63d6f74 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -361,7 +361,7 @@ struct llama_moe_cache::impl {
+         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
+         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
+         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
+-        std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
++        std::vector<llama_moe_cache_scales> scales;
+     };
+ 
+     struct binding {
+@@ -559,7 +559,7 @@ struct llama_moe_cache::impl {
+                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
+             }
+             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
+-            n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
++            n_tensors_host  += g.layers.size()*((n_zero > 0 ? 3 : 1) + n_scales);
+         }
+         if (n_tensors_host == 0) {
+             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
+@@ -586,8 +586,13 @@ struct llama_moe_cache::impl {
+         ctx_views = init_ctx(2);
+ 
+         std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
++        std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> host_scales;
+ 
+-        ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
++        const auto active_group = std::find_if(groups.begin(), groups.end(), [](const group & g) { return g.n_slots > 0; });
++        ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[active_group->id].backend));
++        if (buft_host == nullptr) {
++            buft_host = ggml_backend_cpu_buffer_type();
++        }
+         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
+ 
+         for (size_t ig = 0; ig < groups.size(); ++ig) {
+@@ -633,10 +638,10 @@ struct llama_moe_cache::impl {
+                             }
+                             continue;
+                         }
+-                        if (!no_alloc) {
+-                            l.scales[ip][k].resize(ggml_nelements(scale));
+-                            ggml_backend_tensor_get(scale, l.scales[ip][k].data(), 0, ggml_nbytes(scale));
+-                        }
++                        ggml_tensor * host_scale = ggml_dup_tensor(ctx_host.get(), scale);
++                        l.scales[ip][k] = host_scale;
++                        host_scales.emplace_back(host_scale, scale);
++                        buf_host_size += GGML_PAD(ggml_nbytes(host_scale), alignment_host);
+                         const int64_t rows = g.scale_rows[ip][k];
+                         bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
+                             ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
+@@ -676,6 +681,9 @@ struct llama_moe_cache::impl {
+         if (!no_alloc) {
+             ggml_backend_buffer_clear(buf_host.get(), 0xff); // the CPU maps are -1
+             buf_host_size = ggml_backend_buffer_get_size(buf_host.get());
++            for (const auto & [dst, src] : host_scales) {
++                ggml_backend_tensor_get(src, dst->data, 0, ggml_nbytes(src));
++            }
+ 
+             // zero and unfilled slots keep a unit input scale: activations are divided by it
+             for (group & g : groups) {
+@@ -950,7 +958,8 @@ struct llama_moe_cache::impl {
+                     if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                         const int64_t rows = g.scale_rows[ip][k];
+                         const size_t scale_size = rows*sizeof(float);
+-                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
++                        const auto * values = (const float *) l.scales[ip][k]->data;
++                        ggml_backend_tensor_set_async(backend, scale_bank, values + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
+                         bytes += n*scale_size;
+                     }
+                 }
+@@ -964,7 +973,8 @@ struct llama_moe_cache::impl {
+         st.cpu    += cpu.size();
+         st.bytes  += bytes;
+ 
+-        // the next copy synchronizes the backend before it changes the slot map again
++        // Every lookup synchronizes this backend before planning fills, including evictions that
++        // can change other layers' slot maps. The maps of each group share that backend.
+         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+ 
+         return true;
+-- 
+2.56.0.windows.4
+

@@ -1,36 +1,46 @@
 ﻿<#
 .SYNOPSIS
 Launch custom RDNA 3 (gfx1100) Vulkan llama-server bound strictly to this machine's Tailscale/Headscale IP,
-with auto-selected (or forceable) VRAM profiles, live WDDM headroom pre-flight check, persistent .api-key.txt,
-and automatic Q8_0 Engram PLE table (--ple) pickup when downloaded.
+with auto-selected (or forceable) 128K–1M VRAM profiles, live WDDM headroom pre-flight check, persistent
+.api-key.txt, --load-mode none, and automatic Q8_0 Engram PLE table (--ple) pickup.
 
 .PROFILES (-Profile)
   auto     : (Default) Inspects live WDDM free VRAM and picks max -> balanced -> safe automatically.
-  max      : 200K ctx (204800), q4_0/q4_0 KV, MTP-2, -b 512 (~21.6 GiB server; needs <= 1.2 GiB desktop VRAM).
-  balanced : 128K ctx (131072), q4_0/q4_0 KV, MTP-2, -b 512 (~21.0 GiB server; needs <= 1.75 GiB desktop VRAM).
-  safe     : 128K ctx (131072), q4_0/q4_0 KV, MTP=0, -b 512 (~20.0 GiB server; zero spill with Discord + T3 + Helium).
+  safe     : 128K ctx (131072), q4_0/q4_0 KV, MTP=0, ncmoe=0 (~19.7 GiB; ~3.4 GiB desktop headroom).
+  balanced : 128K ctx (131072), q4_0/q4_0 KV, MTP-2, ncmoe=0 (~20.5 GiB; ~144-164 tok/s coding).
+  max|256k : 256K ctx (262144), q4_0/q4_0 KV, MTP=0, ncmoe=0 (~20.9 GiB; 100% GPU, ~2,780 pp / ~115-131 tg).
+  256k-q8  : 256K ctx (262144), q8_0/q8_0 KV, ncmoe=8 + 1024 MiB MoE cache (~20.1 GiB; zero KV quant loss).
+  512k     : 512K ctx (524288), q4_0/q4_0 KV, ncmoe=8 + 1536 MiB MoE cache (~20.9 GiB; ~1,649 pp / ~83-96 tg).
+  1m       : 1M ctx  (1048576), q4_0/q4_0 KV, ncmoe=17 + 2048 MiB MoE cache (~21.6 GiB; ~1,381 pp / ~68-77 tg).
 
 .EXAMPLE
 .\scripts\start_qwen4_tailnet.cmd
 .\scripts\start_qwen4_tailnet.cmd -Profile balanced
-.\scripts\start_qwen4_tailnet.cmd -Profile max
-.\scripts\start_qwen4_tailnet.cmd -Profile safe -CtxSize 163840
+.\scripts\start_qwen4_tailnet.cmd -Profile 256k
+.\scripts\start_qwen4_tailnet.cmd -Profile 256k-q8
+.\scripts\start_qwen4_tailnet.cmd -Profile 512k
+.\scripts\start_qwen4_tailnet.cmd -Profile 1m
 .\scripts\start_qwen4_tailnet.cmd -DryRun
 #>
 param(
-    [ValidateSet("auto", "max", "balanced", "safe")]
+    [ValidateSet("auto", "safe", "balanced", "max", "256k", "256k-q8", "512k", "1m")]
     [string]$Profile = "auto",
     [int]$Port = 8080,
     [int]$CtxSize = 0,
     [string]$CacheTypeK = "",
     [string]$CacheTypeV = "",
     [int]$MtpDraftMax = -1,
+    [int]$NcMoe = -1,
+    [int]$MoeCacheMiB = -1,
     [int]$BatchSize = 0,
     [int]$UbatchSize = 512,
+    [int]$Threads = 8,
     [int]$CacheRamMiB = 0,
     [string]$KeyFile = "",
     [string]$BindIp = "",
     [string]$PleFile = "",
+    [switch]$DFlash2,
+    [int]$DFlashDraftMax = 3,
     [switch]$NoQ8Ple,
     [switch]$NoThinking,
     [switch]$DryRun,
@@ -42,7 +52,8 @@ $ErrorActionPreference = "Stop"
 $ProjRoot  = Split-Path -Parent $PSScriptRoot
 $ServerExe = Join-Path $ProjRoot "llama.cpp\build\bin\llama-server.exe"
 $ModelPath = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
-$DefaultQ8Ple = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\engram\Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+$DefaultQ8Ple   = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\engram\Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+$DefaultDFlash2 = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\dflash2\dflash2-Qwen4-35B-A3B-Q8_0.gguf"
 
 if (-not (Test-Path $ServerExe)) { throw "llama-server.exe not found at $ServerExe" }
 if (-not (Test-Path $ModelPath)) { throw "Model not found at $ModelPath" }
@@ -112,8 +123,8 @@ if ($PleFile) {
     $ActivePle = $DefaultQ8Ple
 }
 
-# 4. Sample live WDDM VRAM to auto-select profile & run pre-flight check
-function Get-KvBytesPerToken([string]$t) {
+# 4. Calibrated VRAM estimator (RX 7900 XTX, Patches 0001-0008 incl. TOP_K_CELLS + MoE cache)
+function Get-KvBytesPerElem([string]$t) {
     switch ($t.ToLower()) {
         "q4_0" { return 0.5625 }
         "q4_1" { return 0.625  }
@@ -125,23 +136,31 @@ function Get-KvBytesPerToken([string]$t) {
 }
 
 $WddmBudgetMiB = 23600.0
-$ModelCoreMiB  = [math]::Round((Get-Item $ModelPath).Length / 1MB, 0) - 450
-if ($ModelCoreMiB -lt 10000) { $ModelCoreMiB = 19110 }
+$ModelCoreMiB  = 18656.0  # Measured Vulkan0 model buffer size for UD-IQ4_XS (ncmoe=0)
+$ExpertLayerMiB = 416.0   # 136 + 136 (IQ4_XS gate/up) + 144 (Q4_K down)
 
-function Get-EstServerMiB([int]$ctx, [string]$ctk, [string]$ctv, [int]$mtp, [int]$batch) {
-    $kvElemPerTok = 5120.0
-    $kBpt = Get-KvBytesPerToken $ctk
-    $vBpt = Get-KvBytesPerToken $ctv
-    $kvMiB = (($ctx * $kvElemPerTok * ($kBpt + $vBpt)) / 1MB) + ($ctx * 2.7 / 1024.0)
-    $mtpMiB = if ($mtp -gt 0) { 1050.0 + ($kvMiB * 0.10) } else { 0.0 }
-    $computeMiB = if ($batch -le 512) { 350.0 } else { 650.0 }
-    return [math]::Round($ModelCoreMiB + $kvMiB + $mtpMiB + $computeMiB, 0)
+function Get-EstServerMiB([int]$ctx, [string]$ctk, [string]$ctv, [int]$mtp, [int]$ncmoe, [int]$moeCache, [int]$ub, [bool]$useDf2) {
+    # 10 QSA layers x 2 KV heads x 256 head_dim = 5120 elems/tok each for K and V
+    # Indexer cache: 10 QSA layers x 256 elems/tok at ctk type
+    $kBpe = Get-KvBytesPerElem $ctk
+    $vBpe = Get-KvBytesPerElem $ctv
+    $kvMiB = ($ctx * (5120.0 * ($kBpe + $vBpe) + 2560.0 * $kBpe)) / 1MB
+    $rsMiB = 75.0
+    # Post-TOP_K_CELLS compute buffer (~350 MiB at 128K, ~575 at 256K, ~600 at 512K, ~983 at 1M for ub=512)
+    $computeMiB = 260.0 + ($ctx * ($ub / 512.0) * 0.72 / 1024.0)
+    $weightsMiB = $ModelCoreMiB - ($ncmoe * $ExpertLayerMiB) + $moeCache
+    $specMiB = if ($useDf2) { 940.0 } elseif ($mtp -gt 0) { 880.0 + ($kvMiB * 0.10) } else { 0.0 }
+    return [math]::Round($weightsMiB + $kvMiB + $rsMiB + $computeMiB + $specMiB + 220.0, 0)
 }
 
 $Profiles = @{
-    "max"      = @{ Ctx = 204800; K = "q4_0"; V = "q4_0"; Mtp = 2; Batch = 512; MinFree = 22450 }
-    "balanced" = @{ Ctx = 131072; K = "q4_0"; V = "q4_0"; Mtp = 2; Batch = 512; MinFree = 21900 }
-    "safe"     = @{ Ctx = 131072; K = "q4_0"; V = "q4_0"; Mtp = 0; Batch = 512; MinFree = 0     }
+    "safe"     = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  MinFree = 0     }
+    "balanced" = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Mtp = 2; NcMoe = 0;  MoeCache = 0;    Batch = 512;  MinFree = 21600 }
+    "max"      = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  MinFree = 22300 }
+    "256k"     = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  MinFree = 22300 }
+    "256k-q8"  = @{ Ctx = 262144;  K = "q8_0"; V = "q8_0"; Mtp = 0; NcMoe = 8;  MoeCache = 1024; Batch = 2048; MinFree = 21400 }
+    "512k"     = @{ Ctx = 524288;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 8;  MoeCache = 1536; Batch = 2048; MinFree = 22000 }
+    "1m"       = @{ Ctx = 1048576; K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 17; MoeCache = 2048; Batch = 2048; MinFree = 22600 }
 }
 
 $vramChecked = $false
@@ -195,14 +214,29 @@ if ($Profile -eq "auto") {
 }
 
 $pCfg = $Profiles[$SelectedProfile]
-$FinalCtx   = if ($CtxSize -gt 0)     { $CtxSize }     else { $pCfg.Ctx }
-$FinalK     = if ($CacheTypeK)        { $CacheTypeK }  else { $pCfg.K }
-$FinalV     = if ($CacheTypeV)        { $CacheTypeV }  else { $pCfg.V }
-$FinalMtp   = if ($MtpDraftMax -ge 0) { $MtpDraftMax } else { $pCfg.Mtp }
-$FinalBatch = if ($BatchSize -gt 0)   { $BatchSize }   else { $pCfg.Batch }
-$FinalCacheRam = if ($CacheRamMiB -gt 0) { $CacheRamMiB } elseif ($ActivePle) { 12288 } else { 16384 }
+$FinalCtx      = if ($CtxSize -gt 0)     { $CtxSize }     else { $pCfg.Ctx }
+$FinalK        = if ($CacheTypeK)        { $CacheTypeK }  else { $pCfg.K }
+$FinalV        = if ($CacheTypeV)        { $CacheTypeV }  else { $pCfg.V }
+$FinalMtp      = if ($MtpDraftMax -ge 0) { $MtpDraftMax } else { $pCfg.Mtp }
+$FinalNcMoe    = if ($NcMoe -ge 0)       { $NcMoe }       else { $pCfg.NcMoe }
+$FinalMoeCache = if ($MoeCacheMiB -ge 0) { $MoeCacheMiB } else { $pCfg.MoeCache }
+$FinalBatch    = if ($BatchSize -gt 0)   { $BatchSize }   else { $pCfg.Batch }
+$FinalCacheRam = if ($CacheRamMiB -gt 0) {
+    $CacheRamMiB
+} elseif ($FinalNcMoe -ge 12) {
+    8192
+} elseif ($ActivePle) {
+    12288
+} else {
+    16384
+}
 
-$EstServerMiB = Get-EstServerMiB $FinalCtx $FinalK $FinalV $FinalMtp $FinalBatch
+if ($DFlash2) {
+    if (-not (Test-Path $DefaultDFlash2)) { throw "DFlash-2 drafter not found at $DefaultDFlash2" }
+    $FinalMtp = 0
+}
+
+$EstServerMiB = Get-EstServerMiB $FinalCtx $FinalK $FinalV $FinalMtp $FinalNcMoe $FinalMoeCache $UbatchSize ([bool]$DFlash2)
 
 if ($vramChecked) {
     $headroomMiB = [math]::Round($freeForLlamaMiB - $EstServerMiB, 0)
@@ -213,7 +247,7 @@ if ($vramChecked) {
     Write-Host "  Profile             : $profTag" -ForegroundColor White
     Write-Host ("  Desktop VRAM in use : {0,6:N0} MiB ({1:N2} GiB)" -f $desktopUsedMiB, ($desktopUsedMiB / 1024.0))
     Write-Host ("  Available for llama : {0,6:N0} MiB ({1:N2} GiB)" -f $freeForLlamaMiB, ($freeForLlamaMiB / 1024.0))
-    Write-Host ("  Estimated server    : {0,6:N0} MiB ({1:N2} GiB)  [Ctx={2}, KV={3}/{4}, MTP={5}, b={6}]" -f $EstServerMiB, ($EstServerMiB / 1024.0), $FinalCtx, $FinalK, $FinalV, $FinalMtp, $FinalBatch)
+    Write-Host ("  Estimated server    : {0,6:N0} MiB ({1:N2} GiB)  [Ctx={2}, KV={3}/{4}, MTP={5}, ncmoe={6}, cache={7}]" -f $EstServerMiB, ($EstServerMiB / 1024.0), $FinalCtx, $FinalK, $FinalV, $FinalMtp, $FinalNcMoe, $FinalMoeCache)
 
     if ($headroomMiB -lt 0) {
         Write-Host ("  WARNING: Projected OVER WDDM budget by ~{0:N0} MiB! Expect WDDM shared-RAM spill (~25-40 tok/s)." -f [math]::Abs($headroomMiB)) -ForegroundColor Red
@@ -221,13 +255,9 @@ if ($vramChecked) {
         $otherHogs | Sort-Object MiB -Descending | Select-Object -First 6 | ForEach-Object {
             Write-Host ("    - {0,-22} {1,5:N0} MiB (PID {2})" -f $_.Name, $_.MiB, $_.PID) -ForegroundColor Yellow
         }
-        if ($FinalMtp -gt 0) {
-            Write-Host "  Tip: Try -Profile safe (MTP=0, saves ~1.1 GiB) or close heavy GPU apps." -ForegroundColor Yellow
-        } else {
-            Write-Host "  Tip: Close heavy GPU apps (game/browser) or pass -CtxSize 65536 to stay spill-free." -ForegroundColor Yellow
-        }
+        Write-Host "  Tip: Try -Profile safe (128K), -Profile 256k-q8 (~20.1 GiB), or close heavy GPU apps." -ForegroundColor Yellow
     } elseif ($headroomMiB -lt 400) {
-        Write-Host ("  CAUTION: Tight VRAM margin (~{0:N0} MiB free). Opening video/browser tabs (e.g. Helium) may trigger spill." -f $headroomMiB) -ForegroundColor Yellow
+        Write-Host ("  CAUTION: Tight VRAM margin (~{0:N0} MiB free). Opening video/browser tabs may trigger spill." -f $headroomMiB) -ForegroundColor Yellow
     } else {
         Write-Host ("  OK: ~{0:N0} MiB ({1:N2} GiB) safety margin below WDDM spill ceiling." -f $headroomMiB, ($headroomMiB / 1024.0)) -ForegroundColor Green
     }
@@ -249,13 +279,17 @@ $ArgsList = @(
     "--port", "$Port",
     "--api-key", $ApiKey,
     "-ngl", "999",
+    "-fit", "off",
     "-c", "$FinalCtx",
     "-b", "$FinalBatch",
     "-ub", "$UbatchSize",
+    "-t", "$Threads",
+    "-tb", "$Threads",
     "-fa", "on",
     "-ctk", $FinalK,
     "-ctv", $FinalV,
     "-lzm", "off",
+    "--load-mode", "none",
     "-ot", "per_layer_token_embd=CPU",
     "--kv-unified",
     "--cache-ram", "$FinalCacheRam",
@@ -268,7 +302,22 @@ if ($ActivePle) {
     $ArgsList += @("--ple", $ActivePle)
 }
 
-if ($FinalMtp -gt 0) {
+if ($FinalNcMoe -gt 0) {
+    $ArgsList += @("-ncmoe", "$FinalNcMoe")
+    if ($FinalMoeCache -gt 0) {
+        $ArgsList += @("--moe-cache-mib", "$FinalMoeCache")
+    }
+}
+
+if ($DFlash2) {
+    $ArgsList += @(
+        "-md", $DefaultDFlash2,
+        "-ngld", "999",
+        "--spec-type", "draft-dflash2",
+        "--spec-draft-n-max", "$DFlashDraftMax",
+        "--spec-draft-p-min", "0"
+    )
+} elseif ($FinalMtp -gt 0) {
     $ArgsList += @(
         "--spec-type", "draft-mtp",
         "--spec-draft-n-max", "$FinalMtp",
@@ -288,6 +337,7 @@ if ($ExtraArgs) {
 }
 
 $PleLabel = if ($ActivePle) { "Q8_0 (0.0053 RMSE, DDR5)" } else { "IQ4_NL bundled (DDR5)" }
+$SpecLabel = if ($DFlash2) { "DFlash2-Q8(n=$DFlashDraftMax)" } elseif ($FinalMtp -gt 0) { "MTP-$FinalMtp" } else { "Off" }
 
 Write-Host ""
 Write-Host "Qwen4-35B-A3B (UD-IQ4_XS, custom RDNA 3 Vulkan) — Tailnet Server" -ForegroundColor Cyan
@@ -300,7 +350,7 @@ Write-Host "  Direct IP    : http://${TailnetIp}:${Port}/v1"
 Write-Host "  Model Alias  : qwen4-35b-a3b"
 Write-Host "  API Key File : $KeyFile"
 Write-Host "  PLE Table    : $PleLabel"
-Write-Host "  Config       : Profile=$SelectedProfile | Ctx=$FinalCtx | KV=$FinalK/$FinalV | MTP=$FinalMtp | b=$FinalBatch/$UbatchSize | CacheRAM=${FinalCacheRam} MiB" -ForegroundColor DarkGray
+Write-Host "  Config       : Profile=$SelectedProfile | Ctx=$FinalCtx | KV=$FinalK/$FinalV | Spec=$SpecLabel | ncmoe=$FinalNcMoe (cache=${FinalMoeCache}MiB) | b=$FinalBatch/$UbatchSize | CacheRAM=${FinalCacheRam}MiB" -ForegroundColor DarkGray
 Write-Host ""
 
 if ($DryRun) {

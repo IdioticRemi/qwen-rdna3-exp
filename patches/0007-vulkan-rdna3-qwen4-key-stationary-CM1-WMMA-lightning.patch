@@ -1,0 +1,417 @@
+From 7e734bd3f652e3e64535577a0c609d65fc4b85d4 Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Sat, 5 Dec 2026 14:37:55 +0100
+Subject: [PATCH 7/8] vulkan(rdna3/qwen4): key-stationary CM1 WMMA
+ lightning_indexer (4.7x faster) and 3x/4x sparse QSA crossover
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  57 ++++-
+ .../vulkan-shaders/lightning_indexer_cm1.comp | 207 ++++++++++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   3 +
+ src/models/qwen4exp.cpp                       |  11 +-
+ tests/test-backend-ops.cpp                    |  15 ++
+ 6 files changed, 277 insertions(+), 17 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer_cm1.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 92c25e1..8355436 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1056,6 +1056,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_rwkv_wkv7_f32;
+     vk_pipeline pipeline_gated_linear_attn_f32;
+     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
++    vk_pipeline pipeline_lightning_indexer_cm1_f32[GGML_TYPE_COUNT];
+     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
+     vk_pipeline pipeline_gated_delta_net[4][2][2];
+     vk_pipeline pipeline_gated_delta_net_cm[2];
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 44cf065..32a1e6a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4408,6 +4408,27 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 6, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+     }
+ 
++#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
++    // many-token indexer: four subgroups that each own 32 keys, see lightning_indexer_cm1.comp
++    {
++        const auto li_sg_ok = [&](uint32_t sg) {
++            const bool reachable = device->subgroup_size_control ? device->subgroup_min_size <= sg && sg <= device->subgroup_max_size
++                                                                 : device->subgroup_size == sg;
++            return reachable && 4u * sg <= device->properties.limits.maxComputeWorkGroupInvocations &&
++                   4u * sg <= device->properties.limits.maxComputeWorkGroupSize[0];
++        };
++        // wave64 is faster than wave32 here
++        const uint32_t li_sg = li_sg_ok(64) ? 64u : device->subgroup_size;
++        if (device->fp16 && device->coopmat_support && device->coopmat_support_16x16x16_f32acc && li_sg >= 16 && li_sg_ok(li_sg)) {
++            for (ggml_type k_type : lightning_indexer_k_types) {
++                const std::string name = "lightning_indexer_cm1_" + std::string(ggml_type_name(k_type)) + "_k_f32";
++                ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_f32[k_type], name.c_str(), lightning_indexer_f32_cm1_len, lightning_indexer_f32_cm1_data,
++                    "main", 6, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), 4u * li_sg}, 1, true, true, li_sg);
++            }
++        }
++    }
++#endif
++
+     {
+         const uint32_t gdn_sizes[] = {16, 32, 64, 128};
+         const char * gdn_names[][2] = {
+@@ -9721,7 +9742,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+                                 max_bias == 0.0f && logit_softcap == 0.0f &&
+                                 (cell_list || nem0 == KV) && nem2 <= 1 &&
+                                 qk_ratio > 1 && qk_ratio * nek2 == neq2 && nek2 == nev2 &&
+-                                (cell_list || (int64_t)KV >= std::max<int64_t>(4096, 16 * (int64_t)n_kv_max)) &&
++                                (cell_list || (int64_t)KV >= std::max<int64_t>(4096, 3 * (int64_t)n_kv_max)) &&
+                                 qk_ratio <= std::min(get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k->type, v->type, f32acc, qk_ratio, false).block_rows, 32u);
+ 
+     const bool use_dequant_kv = !sparse_prefill && ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+@@ -9761,8 +9782,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+ 
+     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
+     // cm2 dense is fast, so it needs a larger reduction to win.
+-    // With quantized K/V, sparse only breaks even around 16x (measured on RDNA3/RDNA4).
+-    const int64_t min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : 16);
++    // With quantized K/V, sparse breaks even around 16x on RDNA4 and around 4x on RDNA3.
++    const int64_t min_ratio_quant = ctx->device->architecture == vk_device_architecture::AMD_RDNA3 ? 4 : 16;
++    const int64_t min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : min_ratio_quant);
+     // coopmat2 vector decode requires 8B strides.
+     auto sparse_gather_aligned = [](const ggml_tensor * t) {
+         return (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) ||
+@@ -12347,26 +12369,37 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
+     const ggml_tensor * get_rows = ggml_vk_lightning_indexer_elided_get_rows(ctx, dst);
+     const ggml_tensor * k_src = get_rows ? get_rows->src[0] : k;
+ 
+-    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k_src, w, dst, dst->op);
+-    GGML_ASSERT(pipeline != nullptr);
+-
+-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+-
+     const uint32_t n_kv      = k->ne[2];
+     const uint32_t n_heads   = q->ne[1];
+     const uint32_t n_tokens  = q->ne[2];
+     const uint32_t n_streams = q->ne[3];
+     const uint32_t n_masks   = m->ne[3];
+ 
+-    // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
+-    const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
+-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
+-
+     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
+     // k may be quantized, so its strides stay in bytes
+     const uint32_t q_nb1 = q->nb[1] / sizeof(float);
+     const uint32_t q_nb2 = q->nb[2] / sizeof(float);
+     const uint32_t q_nb3 = q->nb[3] / sizeof(float);
++
++    // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
++    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k_src, w, dst, dst->op);
++    uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
++    uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
++
++    // many tokens: one workgroup per 128 keys and a range of tokens, see lightning_indexer_cm1.comp
++    // split the tokens only as far as needed to fill the GPU, each split reads the keys again
++    static const bool cm1_disabled = getenv("GGML_VK_LI_CM1_DISABLE") != nullptr;
++    if (!cm1_disabled && n_tokens > 8 && q_nb1 % 4 == 0 && q_nb2 % 4 == 0 && q_nb3 % 4 == 0 &&
++            ctx->device->pipeline_lightning_indexer_cm1_f32[k_src->type] != nullptr) {
++        const uint32_t min_wgs = 8 * (ctx->device->shader_core_count ? ctx->device->shader_core_count : 64u);
++        pipeline   = ctx->device->pipeline_lightning_indexer_cm1_f32[k_src->type];
++        n_tiles_kv = CEIL_DIV(n_kv, 128);
++        n_tiles_t  = std::max(1u, std::min(CEIL_DIV(n_tokens, 32), CEIL_DIV(min_wgs, n_tiles_kv * n_streams)));
++    }
++    GGML_ASSERT(pipeline != nullptr);
++
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
+     const uint32_t k_nb2 = get_rows ? k_src->nb[1] : k->nb[2];
+     const uint32_t k_nb3 = get_rows ? 0 : k->nb[3];
+     const uint32_t w_nb1 = w->nb[1] / sizeof(float);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer_cm1.comp b/ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer_cm1.comp
+new file mode 100644
+index 0000000..b19ef5c
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer_cm1.comp
+@@ -0,0 +1,207 @@
++#version 450
++
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_KHR_shader_subgroup_basic : enable
++#extension GL_KHR_memory_scope_semantics : enable
++#extension GL_KHR_cooperative_matrix : enable
++
++#define BINDING_IDX_K 0u
++
++#include "types.glsl"
++#include "fa_types.glsl"
++#define FaTypeV GGML_TYPE_F32
++
++layout(constant_id = 0) const uint FaTypeK = GGML_TYPE_F32;
++layout(constant_id = 1) const uint FaBlockBytesK = 4;
++layout(constant_id = 2) const uint WG_SIZE = 256;
++
++#include "flash_attn_dequant.glsl"
++
++// Coopmat variant of lightning_indexer.comp for many tokens. Each subgroup owns KB blocks of 16 keys and keeps
++// them in registers as A matrices, the workgroup walks a range of tokens BT at a time and stages the queries of
++// one head in shared memory. S^T = K * Q^T for one head is a 16x16 accumulator per (key block, token block).
++// The dot products accumulate in f32, the scalar shader sums each f16vec4 dot in f16.
++// The score and acc variables below are written out for KB == 2 and TB == 2.
++#define HEAD_SIZE 128
++#define NSG       4
++#define KB        2
++#define BK        (16 * NSG * KB)
++#define BT        32
++#define TB        (BT / 16)
++#define DT        (HEAD_SIZE / 16)
++#define ROW4      (HEAD_SIZE / 4 + 2)
++
++layout(local_size_x_id = 2, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer QBuf { vec4 q4[]; };
++layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
++layout(binding = 1) readonly buffer KBufF32 { float k_f32[]; };
++layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
++layout(binding = 2) readonly buffer WBuf { float weights[]; };
++layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
++layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
++layout(binding = 5) readonly buffer KIdxBuf { int k_idx[]; };
++
++layout(push_constant) uniform PushConstants {
++    uint n_kv;
++    uint n_heads;
++    uint n_tokens;
++    uint n_masks;
++    uint q_nb1;
++    uint q_nb2;
++    uint q_nb3;
++    uint k_nb2;
++    uint k_nb3;
++    uint w_nb1;
++    uint w_nb3;
++    uint m_nb1;
++    uint m_nb3;
++    uint d_nb1;
++    uint d_nb3;
++    uint k_off;
++    uint k_rows;
++};
++
++// the key staging (16 * NSG rows at a time) and the query tile (BT rows) share this buffer
++shared f16vec4 kq_sh[(16 * NSG > BT ? 16 * NSG : BT) * ROW4];
++shared float   w_sh[BT];
++shared float   pos_sh[16 * 16];
++
++#define ACC_MAT coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
++
++void main() {
++    const uint tid = gl_LocalInvocationID.x;
++    const uint sg  = gl_SubgroupID;
++    const uint ik0 = gl_WorkGroupID.x * BK;
++    const uint s   = gl_WorkGroupID.z;
++
++    // the token range of this workgroup, a multiple of BT
++    const uint t_chunk = ((n_tokens + gl_NumWorkGroups.y - 1) / gl_NumWorkGroups.y + BT - 1) / BT * BT;
++    const uint t_begin = gl_WorkGroupID.y * t_chunk;
++    const uint t_end   = min(n_tokens, t_begin + t_chunk);
++
++    if (fa_type_needs_shmem(FaTypeK)) {
++        init_iq_shmem(gl_WorkGroupSize);
++    }
++
++    const uint k_block_elems = fa_block_elems(FaTypeK);
++    const uint k_elem_bytes = FaBlockBytesK / k_block_elems;
++
++    // the element to (row, col) map of an accumulator is not specified, so read it from a loaded index matrix
++    for (uint i = tid; i < 16 * 16; i += WG_SIZE) {
++        pos_sh[i] = float(i);
++    }
++
++    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> kmat[KB * DT];
++
++    [[unroll]] for (uint kb = 0; kb < KB; ++kb) {
++        barrier();
++
++        // stage keys ik0 + kb * 16 * NSG + [0, 16 * NSG), rows past n_kv are zero
++        [[unroll]] for (uint i = tid; i < 16 * NSG * HEAD_SIZE / 4; i += WG_SIZE) {
++            const uint r = i / (HEAD_SIZE / 4);
++            const uint c4 = i % (HEAD_SIZE / 4);
++            const uint ik = ik0 + kb * 16 * NSG + r;
++
++            vec4 v = vec4(0.0);
++            if (ik < n_kv) {
++                const uint kr = k_rows != 0 ? uint(k_idx[ik]) : ik;
++                const uint k_offset = k_off + kr * k_nb2 + s * k_nb3;
++                const uint e = k_offset / k_elem_bytes + c4 * 4;
++
++                if (FaTypeK == GGML_TYPE_F16) {
++                    v = vec4(k_f16[e], k_f16[e + 1], k_f16[e + 2], k_f16[e + 3]);
++                } else if (FaTypeK == GGML_TYPE_F32) {
++                    v = vec4(k_f32[e], k_f32[e + 1], k_f32[e + 2], k_f32[e + 3]);
++                } else if (FaTypeK == GGML_TYPE_BF16) {
++                    v = bf16_to_fp32(uvec4(k_bf16[e], k_bf16[e + 1], k_bf16[e + 2], k_bf16[e + 3]));
++                } else {
++                    v = dequantize4((c4 * 4) / k_block_elems, (c4 * 4) % k_block_elems, k_offset / FaBlockBytesK, BINDING_IDX_K);
++                }
++            }
++            kq_sh[r * ROW4 + c4] = f16vec4(v);
++        }
++
++        barrier();
++
++        [[unroll]] for (uint d = 0; d < DT; ++d) {
++            coopMatLoad(kmat[kb * DT + d], kq_sh, sg * 16 * ROW4 + d * 4, ROW4, gl_CooperativeMatrixLayoutRowMajor);
++        }
++    }
++
++    ACC_MAT pos;
++    coopMatLoad(pos, pos_sh, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
++
++    for (uint t0 = t_begin; t0 < t_end; t0 += BT) {
++        // score<kb><tb>, no coopmat arrays: the AMD compiler fails on them in loops
++        ACC_MAT score00 = ACC_MAT(0.0);
++        ACC_MAT score01 = ACC_MAT(0.0);
++        ACC_MAT score10 = ACC_MAT(0.0);
++        ACC_MAT score11 = ACC_MAT(0.0);
++
++        for (uint h = 0; h < n_heads; ++h) {
++            // the previous queries and, on the first pass, the staged keys are fully consumed
++            barrier();
++
++            [[unroll]] for (uint i = tid; i < BT * HEAD_SIZE / 4; i += WG_SIZE) {
++                const uint r = i / (HEAD_SIZE / 4);
++                const uint c4 = i % (HEAD_SIZE / 4);
++                const uint t = t0 + r;
++
++                vec4 v = vec4(0.0);
++                if (t < t_end) {
++                    v = q4[(h * q_nb1 + t * q_nb2 + s * q_nb3) / 4 + c4];
++                }
++                kq_sh[r * ROW4 + c4] = f16vec4(v);
++            }
++
++            if (tid < BT) {
++                const uint t = t0 + tid;
++                w_sh[tid] = t < t_end ? weights[h + t * w_nb1 + s * w_nb3] : 0.0;
++            }
++
++            barrier();
++
++            [[unroll]] for (uint tb = 0; tb < TB; ++tb) {
++                ACC_MAT acc0 = ACC_MAT(0.0);
++                ACC_MAT acc1 = ACC_MAT(0.0);
++
++                [[unroll]] for (uint d = 0; d < DT; ++d) {
++                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> qmat;
++                    coopMatLoad(qmat, kq_sh, tb * 16 * ROW4 + d * 4, ROW4, gl_CooperativeMatrixLayoutColumnMajor);
++                    acc0 = coopMatMulAdd(kmat[d], qmat, acc0);
++                    acc1 = coopMatMulAdd(kmat[DT + d], qmat, acc1);
++                }
++
++                // rows are keys, columns are tokens
++                for (uint i = 0; i < pos.length(); ++i) {
++                    const float w = w_sh[tb * 16 + uint(pos[i]) % 16];
++                    if (tb == 0) {
++                        score00[i] += max(acc0[i], 0.0) * w;
++                        score10[i] += max(acc1[i], 0.0) * w;
++                    } else {
++                        score01[i] += max(acc0[i], 0.0) * w;
++                        score11[i] += max(acc1[i], 0.0) * w;
++                    }
++                }
++            }
++        }
++
++        for (uint i = 0; i < pos.length(); ++i) {
++            const uint p  = uint(pos[i]);
++            const uint m_s = (s % n_masks) * m_nb3;
++            [[unroll]] for (uint kb = 0; kb < KB; ++kb) {
++                const uint ik = ik0 + kb * 16 * NSG + sg * 16 + p / 16;
++                [[unroll]] for (uint tb = 0; tb < TB; ++tb) {
++                    const uint t = t0 + tb * 16 + p % 16;
++                    const float sc = kb == 0 ? (tb == 0 ? score00[i] : score01[i]) : (tb == 0 ? score10[i] : score11[i]);
++                    if (ik < n_kv && t < t_end) {
++                        dst[ik + t * d_nb1 + s * d_nb3] = sc + float(mask[ik + t * m_nb1 + m_s]);
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index c948d0f..51be634 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1159,6 +1159,9 @@ void process_shaders() {
+     // K quant type is selected at runtime via the FaTypeK spec constant.
+     std::map<std::string, std::string> li_dict = {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV4", "vec4"}, {"DATA_A_IQ4_NL", "1"}};
+     string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict);
++#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
++    string_to_spv("lightning_indexer_f32", "lightning_indexer_cm1.comp", li_dict, true, true);
++#endif
+ 
+     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 3fc3462..1791fe3 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -895,14 +895,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+ 
+         // long contexts: hand flash attention the sorted cell list instead of a dense [n_kv, n_tokens] mask, which
+-        // it would only compact back into this list. The threshold is where the sparse gather replaces the dense
+-        // pass anyway (16x for quantized K/V), so shorter contexts keep the dense mask. Built only once flash
+-        // attention is resolved, so an unsupported cell list disables the fused mask (see resolve_fused_ops)
+-        // instead of flash attention itself.
++        // it would only compact back into this list. The threshold is where the sparse gather beats the dense pass
++        // with quantized K/V (measured on RDNA3: 3x n_sel for prefill, 4x for decode), so shorter contexts keep the
++        // dense mask. Built only once flash attention is resolved, so an unsupported cell list disables the fused
++        // mask (see resolve_fused_ops) instead of flash attention itself.
+         static const bool cells_disabled = getenv("LLAMA_QSA_CELLS_DISABLE") != nullptr;
+         const int64_t n_sel = inp_kpool->n_sel;
++        const int64_t min_ratio = n_tokens > 8 ? 3 : 4;
+         if (!cells_disabled && cparams.flash_attn && !cparams.auto_fa &&
+-                inp_kpool->n_kv >= std::max<int64_t>(4096, 16*n_sel)) {
++                inp_kpool->n_kv >= std::max<int64_t>(4096, min_ratio*n_sel)) {
+             ggml_tensor * cells = ggml_top_k_cells(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                     inp_kpool->n_kv, n_sel); // [n_sel, n_tokens]
+             res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, cells, il});
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index ce852b5..90eec48 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16033,6 +16033,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // token counts that do not fill the last token tile, and key counts past one key tile
++    for (int bs : { 9, 100 }) {
++        for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
++            test_cases.emplace_back(new test_lightning_indexer(128, 16, 300, bs, 1, 1, type_K));
++            test_cases.emplace_back(new test_lightning_indexer(128, 18, 1025, bs, 2, 1, type_K));
++        }
++    }
++
+     return test_cases;
+ }
+ #ifdef _MSC_VER
+@@ -16788,7 +16796,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, true));
+     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 512, 1, 3, false, 4, false));
+ 
++    // qwen4 QSA shapes at 128K and 1M context
++    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32832, 512, 1, 1}, 512));
++    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {262208, 128, 1, 1}, 512));
++
+     // lightning_indexer
++    for (int kv : { 129, 1025, 32832 }) {
++        test_cases.emplace_back(new test_lightning_indexer(128, 16, kv, 512, 1, 1, GGML_TYPE_Q8_0));
++    }
+     for (int kv : { 256, 4096, 65536 }) {
+         for (int bs : { 1, 512, 2048 }) {
+             for (int nh : { 4, 16, 32, 64 }) {
+-- 
+2.56.0.windows.4
+

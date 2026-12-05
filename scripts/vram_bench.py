@@ -3,11 +3,39 @@
 import argparse
 import json
 import os
-import re
 import subprocess
 import sys
 import threading
 import time
+
+
+def configure_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def find_running_llama_procs() -> list[str]:
+    try:
+        out = subprocess.check_output(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-Process -Name 'llama-*' -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.ProcessName) (PID $($_.Id))\" }",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+    except Exception:
+        return []
 
 
 def sample_gpu_mem(pid: int, stop_evt: threading.Event, stats: dict):
@@ -26,6 +54,8 @@ def sample_gpu_mem(pid: int, stop_evt: threading.Event, stats: dict):
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 stderr=subprocess.DEVNULL,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3,
             )
             proc_ded = 0.0
@@ -59,9 +89,16 @@ def sample_gpu_mem(pid: int, stop_evt: threading.Event, stats: dict):
 
 
 def main():
+    configure_stdio()
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--json-out", help="Write summary JSON to file")
     parser.add_argument("--perf-log", action="store_true", help="Enable GGML_VK_PERF_LOGGER=1")
+    parser.add_argument(
+        "--allow-existing",
+        action="store_true",
+        help="Allow launching even if another llama-* process is already running",
+    )
     parser.add_argument("cmd", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     cmd = args.cmd
@@ -70,6 +107,16 @@ def main():
     if not cmd:
         print("No command provided", file=sys.stderr)
         sys.exit(2)
+
+    if not args.allow_existing:
+        existing = find_running_llama_procs()
+        if existing:
+            print(
+                "[VRAM_BENCH] Refusing to start while another llama-* process holds GPU VRAM: "
+                + ", ".join(existing),
+                file=sys.stderr,
+            )
+            sys.exit(3)
 
     env = os.environ.copy()
     env["DISABLE_VK_LAYER_VALVE_steam_overlay_1"] = "1"
@@ -80,7 +127,15 @@ def main():
 
     cmd[0] = os.path.abspath(cmd[0]) if os.path.exists(cmd[0]) else cmd[0]
     t0 = time.perf_counter()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", env=env)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
     stats = {
         "proc_ded_peak_mib": 0.0,
         "proc_shr_peak_mib": 0.0,
@@ -93,14 +148,32 @@ def main():
     t.start()
 
     lines = []
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        lines.append(line)
-    rc = proc.wait()
-    stop_evt.set()
-    t.join(timeout=2)
+    rc = -1
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            try:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            except UnicodeEncodeError:
+                sys.stdout.write(line.encode("ascii", "replace").decode("ascii"))
+                sys.stdout.flush()
+            lines.append(line)
+        rc = proc.wait()
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        stop_evt.set()
+        t.join(timeout=2)
+
     elapsed = time.perf_counter() - t0
 
     summary = {

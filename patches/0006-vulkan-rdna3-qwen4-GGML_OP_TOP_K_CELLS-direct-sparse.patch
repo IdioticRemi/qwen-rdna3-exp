@@ -1,0 +1,1037 @@
+From e14284edec1ea8a1fcedffb4e1462965b7044867 Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Sat, 5 Dec 2026 13:55:49 +0100
+Subject: [PATCH 6/8] vulkan(rdna3/qwen4): GGML_OP_TOP_K_CELLS direct sparse
+ cell list eliminating dense QSA mask (-939 MiB VRAM at 1M)
+
+---
+ ggml/include/ggml.h                           |  21 ++
+ ggml/src/ggml-backend-meta.cpp                |   3 +-
+ ggml/src/ggml-cpu/ggml-cpu.c                  |   5 +
+ ggml/src/ggml-cpu/ops.cpp                     |  99 ++++++++-
+ ggml/src/ggml-cpu/ops.h                       |   1 +
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  19 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 118 ++++++++++-
+ .../vulkan-shaders/flash_attn.comp            |   2 +-
+ .../vulkan-shaders/flash_attn_base.glsl       |   2 +
+ .../vulkan-shaders/flash_attn_cm1.comp        |   2 +-
+ .../vulkan-shaders/top_k_cells.comp           | 195 ++++++++++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   1 +
+ ggml/src/ggml.c                               |  61 +++++-
+ src/models/qwen4exp.cpp                       |  29 ++-
+ tests/test-backend-ops.cpp                    |  74 +++++++
+ 16 files changed, 610 insertions(+), 23 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/top_k_cells.comp
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index a223d69..5248616 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -415,6 +415,7 @@ extern "C" {
+         GGML_OP_DSV4_HC_PRE,
+         GGML_OP_DSV4_HC_POST,
+         GGML_OP_TOP_K_MASK,
++        GGML_OP_TOP_K_CELLS,
+ 
+         GGML_OP_UNARY,
+ 
+@@ -2269,6 +2270,9 @@ extern "C" {
+     // mask: [n_kv,     n_batch, ne32,      ne33]
+     // res:  [n_embd_v, n_head,  n_batch,   ne3 ] !! permuted !!
+     //
++    // an i32 mask [n_sel, n_batch, 1, ne33] is a cell list (see ggml_top_k_cells): each q row attends only to
++    // the listed K/V rows with a zero mask, negative entries are padding; no ALiBi, softcap, bias or kv_rows
++    //
+     // broadcast:
+     //   n_head % n_head_kv == 0
+     //   n_head % ne32      == 0
+@@ -2597,6 +2601,23 @@ extern "C" {
+             struct ggml_tensor  * blocks,
+             struct ggml_tensor  * extra);
+ 
++    // top-k sparse attention cell list: the cells ggml_top_k_mask keeps, as an index list instead of a dense mask
++    //
++    // top_k, score, blocks, extra: as in ggml_top_k_mask
++    // res: [n_out, ne1, ne2, ne3] i32, the kept cells of each row in ascending order without duplicates, padded with -1
++    //
++    // cells outside [0, n_kv) are skipped, n_out must bound the number of kept cells of every row
++    // the result can be passed as the mask of ggml_flash_attn_ext (see there)
++    //
++    GGML_API struct ggml_tensor * ggml_top_k_cells(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * top_k,
++            struct ggml_tensor  * score,
++            struct ggml_tensor  * blocks,
++            struct ggml_tensor  * extra,
++            int64_t               n_kv,
++            int64_t               n_out);
++
+     // custom operators
+ 
+     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 815488f..dc25c27 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1191,7 +1191,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+             case GGML_OP_DSV4_HC_COMB:
+             case GGML_OP_DSV4_HC_PRE:
+             case GGML_OP_DSV4_HC_POST:
+-            case GGML_OP_TOP_K_MASK: {
++            case GGML_OP_TOP_K_MASK:
++            case GGML_OP_TOP_K_CELLS: {
+                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+             } break;
+             case GGML_OP_UNARY: {
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 56943f0..f6e81f6 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2263,6 +2263,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_top_k_mask(params, tensor);
+             } break;
++        case GGML_OP_TOP_K_CELLS:
++            {
++                ggml_compute_forward_top_k_cells(params, tensor);
++            } break;
+         case GGML_OP_MAP_CUSTOM1:
+             {
+                 ggml_compute_forward_map_custom1(params, tensor);
+@@ -2446,6 +2450,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_DSV4_HC_PRE:
+         case GGML_OP_DSV4_HC_POST:
+         case GGML_OP_TOP_K_MASK:
++        case GGML_OP_TOP_K_CELLS:
+             {
+                 n_tasks = n_threads;
+             } break;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index d960e94..bf5ec1d 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9,6 +9,7 @@
+ #include "vec.h"
+ 
+ #include <algorithm>
++#include <vector>
+ #include <cfloat>
+ #include <cmath>
+ 
+@@ -9074,7 +9075,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+ 
+         memset(VKQ32, 0, DV*sizeof(float));
+ 
+-        const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
++        const bool cell_list = mask && mask->type == GGML_TYPE_I32;
++        const ggml_fp16_t * mp = mask && !cell_list ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
++        // cell list: the mask row lists the K/V rows of this query, each with a zero mask
++        const int32_t * cells = cell_list ? (const int32_t *)((const char *) mask->data + iq1*mask->nb[1] + (iq3%mask->ne[3])*mask->nb[3]) : nullptr;
+ 
+         // k indices
+         const int ik3 = iq3 / rk3;
+@@ -9108,7 +9112,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+                 continue;
+             }
+ 
+-            const int64_t ik1 = rows ? rows[ic] : ic;
++            const int64_t ik1 = cells ? cells[ic] : rows ? rows[ic] : ic;
+             if (ik1 < 0) {
+                 continue;
+             }
+@@ -9631,10 +9635,13 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+ 
+     // with kv_rows the loops run over the mask columns, the split KV path does not support it
+     const ggml_tensor * kv_rows = dst->src[5];
+-    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
++    const ggml_tensor * mask    = dst->src[3];
++    // a cell list mask also runs over its columns
++    const bool cell_list = mask && mask->type == GGML_TYPE_I32;
++    const int64_t n_kv_cols = cell_list ? mask->ne[0] : kv_rows ? kv_rows->ne[0] : nek1;
+ 
+     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
+-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
++    const bool use_split_kv_path = !use_ref && !kv_rows && !cell_list && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+ 
+     if (use_split_kv_path) {
+         const int64_t chunk_size = (nek1 + nth - 1) / nth;
+@@ -9691,7 +9698,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+         const int64_t dr = (nr + nchunk - 1) / nchunk;
+ 
+         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
+-        bool use_tiled = !use_ref &&
++        bool use_tiled = !use_ref && !cell_list &&
+                                (q->type == GGML_TYPE_F32 &&
+                                 kv_is_f32_or_f16 &&
+                                 k->type == v->type &&
+@@ -11952,6 +11959,88 @@ void ggml_compute_forward_top_k_mask(
+     }
+ }
+ 
++// ggml_compute_forward_top_k_cells
++
++void ggml_compute_forward_top_k_cells(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * top_k  = dst->src[0];
++    const ggml_tensor * score  = dst->src[1];
++    const ggml_tensor * blocks = dst->src[2];
++    const ggml_tensor * extra  = dst->src[3];
++
++    GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_is_contiguous_rows(dst));
++
++    const int64_t n_kv    = ggml_get_op_params_i32(dst, 0);
++    const int64_t n_out   = dst->ne[0];
++    const int64_t ne1     = dst->ne[1];
++    const int64_t ne2     = dst->ne[2];
++    const int64_t n_rows  = ggml_nrows(dst);
++    const int64_t n_top   = top_k->ne[0];
++    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
++    const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
++    const int64_t n_extra = extra ? extra->ne[0] : 0;
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    std::vector<int32_t> cells;
++    cells.reserve(n_top*n_blk + n_extra);
++
++    for (int64_t ir = ith; ir < n_rows; ir += nth) {
++        const int64_t i1 = ir % ne1;
++        const int64_t i2 = (ir / ne1) % ne2;
++        const int64_t i3 = ir / (ne1*ne2);
++
++        cells.clear();
++
++        auto keep = [&](int32_t c) {
++            if (c >= 0 && c < n_kv) {
++                cells.push_back(c);
++            }
++        };
++
++        const char * top_k_row = (const char *) top_k->data + i1*top_k->nb[1] + i2*top_k->nb[2] + i3*top_k->nb[3];
++
++        for (int64_t j = 0; j < n_top; ++j) {
++            const int32_t p = *(const int32_t *) (top_k_row + j*top_k->nb[0]);
++            if (p < 0 || p >= n_pick) {
++                continue;
++            }
++            if (score) {
++                const float s = *(const float *) ((const char *) score->data
++                    + p*score->nb[0] + i1*score->nb[1] + i2*score->nb[2] + i3*score->nb[3]);
++                if (!(s > -INFINITY)) {
++                    continue;
++                }
++            }
++            if (!blocks) {
++                keep(p);
++                continue;
++            }
++            for (int64_t k = 0; k < n_blk; ++k) {
++                keep(*(const int32_t *) ((const char *) blocks->data + k*blocks->nb[0] + p*blocks->nb[1]));
++            }
++        }
++
++        if (extra) {
++            const char * extra_row = (const char *) extra->data + i1*extra->nb[1] + i2*extra->nb[2] + i3*extra->nb[3];
++            for (int64_t j = 0; j < n_extra; ++j) {
++                keep(*(const int32_t *) (extra_row + j*extra->nb[0]));
++            }
++        }
++
++        std::sort(cells.begin(), cells.end());
++        cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
++        GGML_ASSERT((int64_t) cells.size() <= n_out);
++
++        int32_t * dst_row = (int32_t *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
++        for (int64_t j = 0; j < n_out; ++j) {
++            dst_row[j] = j < (int64_t) cells.size() ? cells[j] : -1;
++        }
++    }
++}
++
+ // ggml_compute_forward_rwkv_wkv7
+ 
+ static void ggml_compute_forward_rwkv_wkv7_f32(
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 22017df..8964c65 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -109,6 +109,7 @@ void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params
+ void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_top_k_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_top_k_cells(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index eda1566..d5cf74a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -290,6 +290,25 @@ struct vk_op_top_k_mask_push_constants {
+     uint32_t d_offset;
+ };
+ 
++struct vk_op_top_k_cells_push_constants {
++    uint32_t n_kv;
++    uint32_t n_top;
++    uint32_t n_pick;
++    uint32_t n_blk;
++    uint32_t n_extra;
++    uint32_t has_score;
++    uint32_t n_out;
++    uint32_t sort_n;
++
++    uint32_t ne1; uint32_t ne2;
++
++    uint32_t k_offset;
++    uint32_t s_offset;
++    uint32_t b_offset;
++    uint32_t e_offset;
++    uint32_t d_offset;
++};
++
+ struct vk_op_count_experts_push_constants {
+     uint32_t ne00;
+     uint32_t ne01;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 69b76f9..92c25e1 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1034,6 +1034,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_dsv4_hc_post_f32;
+     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+     vk_pipeline pipeline_top_k_mask_f16;
++    vk_pipeline pipeline_top_k_cells;
+     vk_pipeline pipeline_top_k_mask_f32;
+     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
+     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 69c6705..44cf065 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1512,6 +1512,8 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk,
+ 
+ // cm2 only: selects the flash_attn_cm2 SPIR-V built with FA_BIAS_STAGE
+ static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
++// the I32 mask is the sparse index list, see CELL_LIST in flash_attn_base.glsl
++static constexpr uint32_t FA_FLAG_CELL_LIST = 1024;
+ 
+ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
+                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
+@@ -4343,6 +4345,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
+     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
++    if (device->properties.limits.maxComputeWorkGroupInvocations >= 256 && device->properties.limits.maxComputeWorkGroupSize[0] >= 256 &&
++        device->properties.limits.maxComputeSharedMemorySize >= 20 * 1024) {
++        ggml_vk_create_pipeline(device, device->pipeline_top_k_cells, "top_k_cells", top_k_cells_len, top_k_cells_data, "main", 5, sizeof(vk_op_top_k_cells_push_constants), {1, 1, 1}, {256}, 1);
++    }
+ 
+     for (auto &s : device->pipeline_solve_tri_f32) {
+         const vk_solve_tri_pipeline_state &state = s.first;
+@@ -8676,6 +8682,50 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
+         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
+ }
+ 
++void ggml_vk_top_k_cells(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
++    const ggml_tensor * top_k  = dst->src[0];
++    const ggml_tensor * score  = dst->src[1];
++    const ggml_tensor * blocks = dst->src[2];
++    const ggml_tensor * extra  = dst->src[3];
++    VK_LOG_DEBUG("ggml_vk_top_k_cells(" << top_k << ", " << score << ", " << blocks << ", " << extra << ", " << dst << ")");
++
++    vk_pipeline pipeline = ctx->device->pipeline_top_k_cells;
++    GGML_ASSERT(pipeline != nullptr);
++
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    const vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, top_k, true);
++    const vk_subbuffer s_buf = score  ? ggml_vk_tensor_subbuffer(ctx, score,  true) : k_buf;
++    const vk_subbuffer b_buf = blocks ? ggml_vk_tensor_subbuffer(ctx, blocks, true) : k_buf;
++    const vk_subbuffer e_buf = extra  ? ggml_vk_tensor_subbuffer(ctx, extra,  true) : k_buf;
++    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,    true);
++
++    const uint32_t n_kv = (uint32_t) ggml_get_op_params_i32(dst, 0);
++    const uint32_t n_in = (uint32_t) (top_k->ne[0] * (blocks ? blocks->ne[0] : 1));
++    uint32_t sort_n = 2;
++    while (sort_n < n_in) {
++        sort_n <<= 1;
++    }
++
++    auto offset = [&](const ggml_tensor * t) { return t ? get_misalign_bytes(ctx, t) / (uint32_t) ggml_type_size(t->type) : 0u; };
++
++    const vk_op_top_k_cells_push_constants pc = {
++        n_kv,
++        (uint32_t) top_k->ne[0],
++        (uint32_t) (blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv),
++        blocks ? (uint32_t) blocks->ne[0] : 0,
++        extra  ? (uint32_t) extra->ne[0]  : 0,
++        score  ? 1u : 0u,
++        (uint32_t) dst->ne[0],
++        sort_n,
++        (uint32_t) dst->ne[1], (uint32_t) dst->ne[2],
++        offset(top_k), offset(score), offset(blocks), offset(extra), offset(dst),
++    };
++
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { k_buf, s_buf, b_buf, e_buf, d_buf }, pc,
++        { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
++}
++
+ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     ggml_tensor * dst = cgraph->nodes[node_idx];
+     ggml_tensor * src0 = dst->src[0];
+@@ -9658,17 +9708,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+         scale /= logit_softcap;
+     }
+ 
++    // An I32 mask is a cell list (ggml_top_k_cells): it is the sparse index list itself, so neither the
++    // dense mask nor the compact pass exists. It has no dense fallback and must take the sparse path.
++    const bool cell_list = mask && mask->type == GGML_TYPE_I32;
+     // Sparse mask hint (op_params[4]): compact the <= n_kv_max finite positions and gather only those.
+-    const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
++    const int32_t n_kv_max = cell_list ? (int32_t) nem0 : mask ? ggml_get_op_params_i32(dst, 4) : 0;
+     static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
+     // Sparse prefill: each token keeps its own KV list, so fold only the GQA heads of one token into a tile.
+     // It reads the selected K/V rows from the cache, so the full-cache dequant scratch is not needed.
+     const bool sparse_prefill = N > 8 && !kv_rows && !disable_sparse && n_kv_max > 0 && mask &&
+                                 !ctx->device->coopmat2 && !bias_indexed &&
+                                 max_bias == 0.0f && logit_softcap == 0.0f &&
+-                                nem0 == KV && nem2 <= 1 &&
++                                (cell_list || nem0 == KV) && nem2 <= 1 &&
+                                 qk_ratio > 1 && qk_ratio * nek2 == neq2 && nek2 == nev2 &&
+-                                (int64_t)KV >= std::max<int64_t>(4096, 16 * (int64_t)n_kv_max) &&
++                                (cell_list || (int64_t)KV >= std::max<int64_t>(4096, 16 * (int64_t)n_kv_max)) &&
+                                 qk_ratio <= std::min(get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k->type, v->type, f32acc, qk_ratio, false).block_rows, 32u);
+ 
+     const bool use_dequant_kv = !sparse_prefill && ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+@@ -9718,9 +9771,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     const bool use_sparse = !kv_rows && !disable_sparse && n_kv_max > 0 && mask &&
+                             max_bias == 0.0f && logit_softcap == 0.0f &&
+                             (tuning_params.path != FA_COOPMAT2 || (sparse_gather_aligned(k) && sparse_gather_aligned(v))) &&
+-                            nem0 == KV &&
+-                            (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max) &&
++                            (cell_list || nem0 == KV) &&
++                            (cell_list || (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max)) &&
+                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
++    // ggml_backend_vk_device_supports_op only accepts cell lists that reach the sparse path
++    GGML_ASSERT(!cell_list || use_sparse);
+ 
+     // Intel Alchemist prefers more workgroups
+     const uint32_t shader_core_count_multiplier = (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->architecture != INTEL_XE2) ? 2 : 1;
+@@ -9819,6 +9874,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
+                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
+                                                                    bias_bins, gqa_tok);
++    if (cell_list) {
++        fa_pipeline_state.flags |= FA_FLAG_CELL_LIST;
++    }
+     // GQA rows share one index row, the per-element bias is cheaper there
+     if (bias_bins && gqa_ratio == 1 && !use_kv_rows && tuning_params.path == FA_COOPMAT2 &&
+         ggml_vk_flash_attn_cm2_bias_stage_shmem_support(ctx->device, tuning_params, f32acc)) {
+@@ -10006,13 +10064,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     }
+ 
+     // Sparse index scratch reuses prealloc_y (mutually exclusive with mask opt).
+-    const uint64_t sparse_idx_size = use_sparse
++    const uint64_t sparse_idx_size = use_sparse && !cell_list
+         ? sizeof(int32_t) * (uint64_t)n_kv_max * nem1 * nem2 * nem3
+         : 0;
+     vk_pipeline sparse_compact_pipeline = ctx->device->fa_sparse_compact_use_subgroups
+         ? ctx->device->pipeline_fa_sparse_compact_subgroup
+         : ctx->device->pipeline_fa_sparse_compact;
+-    if (use_sparse) {
++    if (use_sparse && !cell_list) {
+         ggml_pipeline_request_descriptor_sets(ctx, sparse_compact_pipeline, 1);
+         if (ctx->prealloc_size_y < sparse_idx_size) {
+             ctx->prealloc_size_y = sparse_idx_size;
+@@ -10039,9 +10097,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     vk_subbuffer mask_opt_buf = use_mask_opt ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
+     vk_subbuffer indices_buf = kv_rows ? ggml_vk_tensor_subbuffer(ctx, kv_rows) : q_buf;
+     if (use_sparse) {
+-        indices_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0);
++        indices_buf = cell_list ? mask_buf : ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0);
+     }
+-    if (use_mask_opt || use_sparse) {
++    if (use_mask_opt || (use_sparse && !cell_list)) {
+         // the mask opt bits and the sparse index list overwrite a matmul input converted into prealloc_y
+         ctx->prealloc_y_last_pipeline_used = nullptr;
+         ctx->prealloc_y_last_tensor_used = nullptr;
+@@ -10122,7 +10180,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+         ggml_vk_sync_buffers(ctx, subctx);
+     }
+ 
+-    if (use_sparse)
++    if (use_sparse && !cell_list)
+     {
+         const vk_op_flash_attn_sparse_compact_push_constants sc_pc = {
+             KV,
+@@ -15074,6 +15132,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+     case GGML_OP_TOP_K_MASK:
+         ggml_vk_top_k_mask(ctx, compute_ctx, node);
++        break;
++    case GGML_OP_TOP_K_CELLS:
++        ggml_vk_top_k_cells(ctx, compute_ctx, node);
+ 
+         break;
+ 
+@@ -18359,7 +18420,19 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                 if (op->type != GGML_TYPE_F32) {
+                     return false;
+                 }
+-                if (op->src[3] && op->src[3]->type != GGML_TYPE_F16) {
++                if (op->src[3] && op->src[3]->type == GGML_TYPE_I32) {
++                    // cell list: only the GQA-collapsed sparse gather reads it, see ggml_vk_flash_attn
++                    static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
++                    const ggml_tensor * cells = op->src[3];
++                    const int64_t qk_ratio = op->src[0]->ne[2] / op->src[1]->ne[2];
++                    if (disable_sparse || coopmat2 || op->src[5] || ggml_flash_attn_ext_has_bias(op) ||
++                        !ggml_is_contiguous(cells) || cells->ne[2] != 1 ||
++                        ggml_get_op_params_f32(op, 1) != 0.0f || ggml_get_op_params_f32(op, 2) != 0.0f ||
++                        qk_ratio <= 1 || qk_ratio > 8 || qk_ratio * op->src[1]->ne[2] != op->src[0]->ne[2] ||
++                        op->src[1]->ne[2] != op->src[2]->ne[2]) {
++                        return false;
++                    }
++                } else if (op->src[3] && op->src[3]->type != GGML_TYPE_F16) {
+                     return false;
+                 }
+                 auto fa_kv_ok = [](ggml_type t) {
+@@ -18778,6 +18851,29 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                 }
+                 return true;
+             }
++        case GGML_OP_TOP_K_CELLS:
++            {
++                if (!device->pipeline_top_k_cells) {
++                    return false;
++                }
++                // one workgroup per row, the picks are sorted in shared memory, see top_k_cells.comp
++                const ggml_tensor * top_k  = op->src[0];
++                const ggml_tensor * blocks = op->src[2];
++                const ggml_tensor * extra  = op->src[3];
++                const int64_t n_in = top_k->ne[0] * (blocks ? blocks->ne[0] : 1);
++                const auto & max_wg = device->properties.limits.maxComputeWorkGroupCount;
++                if (n_in > 4096 || (extra && extra->ne[0] > 32) ||
++                    op->ne[1] > max_wg[0] || op->ne[2] > max_wg[1] || op->ne[3] > max_wg[2] ||
++                    op->ne[0] < n_in + (extra ? extra->ne[0] : 0) || !ggml_is_contiguous(op)) {
++                    return false;
++                }
++                for (int i = 0; i < 4; ++i) {
++                    if (op->src[i] && !ggml_is_contiguous(op->src[i])) {
++                        return false;
++                    }
++                }
++                return true;
++            }
+         case GGML_OP_GATED_DELTA_NET:
+             {
+                 const uint32_t S_v = op->src[2]->ne[0];
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+index 3422a96..0c5de29 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+@@ -247,7 +247,7 @@ void main() {
+                         uint32_t mcol;
+                         if (fa_mask_index(j * Bc + c, mcol) && (!nem1_bounds_check || i * Br + r < p.nem1)) {
+                             const uint32_t m_row = GQA_TOK > 1 ? min(row_tok(r), p.nem1 - 1) * KV : (i * Br + r) * m_stride;
+-                            FLOAT_TYPE m = USE_BIAS ? mb[idx / WorkGroupSize] : FLOAT_TYPE(data_m[m_offset + m_row + mcol]);
++                            FLOAT_TYPE m = USE_BIAS ? mb[idx / WorkGroupSize] : CELL_LIST ? FLOAT_TYPE(0) : FLOAT_TYPE(data_m[m_offset + m_row + mcol]);
+                             max_mask = max(max_mask, float(m));
+                             masksh[c * masksh_stride + r] = m;
+                         } else {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+index 8487988..25fa2ed 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+@@ -36,6 +36,8 @@ const bool FLIP            = (Flags & 64) != 0;
+ const bool FLIP_DIRECT     = (Flags & 128) != 0;
+ const bool USE_BIAS        = BiasBins != 0;
+ const bool USE_KV_ROWS     = (Flags & 512) != 0;
++// Sparse with a cell list: binding 7 is the I32 mask itself, every listed cell has a zero mask
++const bool CELL_LIST       = (Flags & 1024) != 0;
+ const bool GATHER_KV       = USE_SPARSE || USE_KV_ROWS;
+ 
+ // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
+index 6c14e92..4217e63 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
+@@ -284,7 +284,7 @@ void main() {
+                                 max_mask = max(max(max(max(max_mask, float(m[0])), float(m[1])), float(m[2])), float(m[3]));
+                             } else if (USE_SPARSE) {
+                                 // sparse is gqa-gated (m_stride == 0): all four rows share the value
+-                                FLOAT_TYPE mv = FLOAT_TYPE(data_m[m_offset + mcol]);
++                                FLOAT_TYPE mv = CELL_LIST ? FLOAT_TYPE(0) : FLOAT_TYPE(data_m[m_offset + mcol]);
+                                 m = f16vec4(mv);
+                                 max_mask = max(max_mask, float(mv));
+                             } else if (!nem1_bounds_check || i * Br + r * 4 + 3 < p.nem1) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/top_k_cells.comp b/ggml/src/ggml-vulkan/vulkan-shaders/top_k_cells.comp
+new file mode 100644
+index 0000000..0484491
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/top_k_cells.comp
+@@ -0,0 +1,195 @@
++#version 450
++
++#extension GL_EXT_control_flow_attributes : enable
++
++// One workgroup per row: gather the cells of the live picks and the extra cells, then sort them ascending
++// without duplicates, as the sparse index list flash attention reads directly (see ggml_top_k_cells).
++// The picks are bitonic-sorted in shared memory; the few extra cells are merged in by rank.
++
++layout(constant_id = 0) const uint BLOCK_SIZE = 256;
++
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++#define SORT_MAX  4096
++#define EXTRA_MAX 32
++#define NONE      0xFFFFFFFFu
++
++layout(push_constant) uniform parameter
++{
++    uint n_kv;
++    uint n_top;
++    uint n_pick;
++    uint n_blk;   // 0: a pick is a cell
++    uint n_extra;
++    uint has_score;
++    uint n_out;
++    uint sort_n;  // power of two >= n_top*max(n_blk, 1), <= SORT_MAX
++
++    uint ne1; uint ne2;
++
++    uint k_offset;
++    uint s_offset;
++    uint b_offset;
++    uint e_offset;
++    uint d_offset;
++};
++
++layout(binding = 0, std430) readonly buffer K { int data_k[]; };
++layout(binding = 1, std430) readonly buffer S { uint data_s[]; };
++layout(binding = 2, std430) readonly buffer B { int data_b[]; };
++layout(binding = 3, std430) readonly buffer E { int data_e[]; };
++layout(binding = 4, std430) writeonly buffer D { int data_d[]; };
++
++shared uint keys[SORT_MAX];
++shared uint ext[EXTRA_MAX];
++shared uint ext_keep[EXTRA_MAX];
++shared uint scan[BLOCK_SIZE];
++
++// score > -inf
++bool is_live(const uint s) {
++    return s != 0xFF800000u && (s & 0x7FFFFFFFu) <= 0x7F800000u;
++}
++
++// first index of the sorted keys holding a value >= v
++uint lower_bound(const uint v) {
++    uint lo = 0;
++    uint hi = sort_n;
++    while (lo < hi) {
++        const uint mid = (lo + hi) >> 1;
++        if (keys[mid] < v) {
++            lo = mid + 1;
++        } else {
++            hi = mid;
++        }
++    }
++    return lo;
++}
++
++bool is_first(const uint i, const uint v) {
++    return v != NONE && (i == 0 || keys[i - 1] != v);
++}
++
++void main() {
++    const uint tid = gl_LocalInvocationIndex;
++
++    const uint i1 = gl_WorkGroupID.x;
++    const uint i2 = gl_WorkGroupID.y;
++    const uint i3 = gl_WorkGroupID.z;
++
++    const uint row   = i1 + ne1*(i2 + ne2*i3);
++    const uint blk   = max(n_blk, 1u);
++    const uint n_in  = n_top*blk;
++    const uint d_row = d_offset + row*n_out;
++
++    for (uint i = tid; i < sort_n; i += BLOCK_SIZE) {
++        uint c = NONE;
++        if (i < n_in) {
++            const uint j = i / blk;
++            const int  p = data_k[k_offset + row*n_top + j];
++            if (p >= 0 && uint(p) < n_pick && (has_score == 0 || is_live(data_s[s_offset + row*n_pick + uint(p)]))) {
++                const int cc = n_blk == 0 ? p : data_b[b_offset + uint(p)*n_blk + (i - j*blk)];
++                c = cc >= 0 && uint(cc) < n_kv ? uint(cc) : NONE;
++            }
++        }
++        keys[i] = c;
++    }
++    if (tid < n_extra) {
++        const int e = data_e[e_offset + row*n_extra + tid];
++        ext[tid] = e >= 0 && uint(e) < n_kv ? uint(e) : NONE;
++    }
++    barrier();
++
++    // bitonic sort, ascending; NONE sorts last
++    for (uint size = 2; size <= sort_n; size <<= 1) {
++        for (uint stride = size >> 1; stride > 0; stride >>= 1) {
++            for (uint t = tid; t < sort_n / 2; t += BLOCK_SIZE) {
++                const uint lo = 2*t - (t & (stride - 1));
++                const uint hi = lo + stride;
++                const uint a  = keys[lo];
++                const uint b  = keys[hi];
++                if ((a > b) == ((lo & size) == 0)) {
++                    keys[lo] = b;
++                    keys[hi] = a;
++                }
++            }
++            barrier();
++        }
++    }
++
++    // each invocation owns a contiguous chunk of the sorted keys
++    const uint chunk = max(sort_n / BLOCK_SIZE, 1u);
++    const uint c0    = min(tid*chunk, sort_n);
++    const uint c1    = min(c0 + chunk, sort_n);
++
++    uint cnt = 0;
++    for (uint i = c0; i < c1; ++i) {
++        cnt += is_first(i, keys[i]) ? 1u : 0u;
++    }
++
++    // an extra cell is kept unless a pick or an earlier extra already holds it
++    if (tid < n_extra) {
++        const uint e  = ext[tid];
++        const uint lb = e != NONE ? lower_bound(e) : sort_n;
++        bool keep = e != NONE && (lb == sort_n || keys[lb] != e);
++        for (uint j = 0; j < tid; ++j) {
++            keep = keep && ext[j] != e;
++        }
++        ext_keep[tid] = keep ? 1u : 0u;
++    }
++
++    // inclusive scan of the unique pick counts
++    scan[tid] = cnt;
++    barrier();
++    for (uint off = 1; off < BLOCK_SIZE; off <<= 1) {
++        const uint add = tid >= off ? scan[tid - off] : 0u;
++        barrier();
++        scan[tid] += add;
++        barrier();
++    }
++
++    const uint n_uniq = scan[BLOCK_SIZE - 1];
++
++    uint n_ext = 0;
++    for (uint j = 0; j < n_extra; ++j) {
++        n_ext += ext_keep[j];
++    }
++
++    // a pick goes after the unique picks and the kept extras below it
++    uint pos = scan[tid] - cnt;
++    for (uint i = c0; i < c1; ++i) {
++        const uint v = keys[i];
++        if (is_first(i, v)) {
++            uint dst = pos++;
++            for (uint j = 0; j < n_extra; ++j) {
++                dst += ext_keep[j] != 0 && ext[j] < v ? 1u : 0u;
++            }
++            if (dst < n_out) {
++                data_d[d_row + dst] = int(v);
++            }
++        }
++    }
++
++    if (tid < n_extra && ext_keep[tid] != 0) {
++        const uint e  = ext[tid];
++        const uint lb = lower_bound(e);
++        // unique picks below e: the scan up to the chunk of lb, then that chunk up to lb
++        uint dst = n_uniq;
++        if (lb < sort_n) {
++            const uint owner = lb / chunk;
++            dst = owner == 0 ? 0u : scan[owner - 1];
++            for (uint i = owner*chunk; i < lb; ++i) {
++                dst += is_first(i, keys[i]) ? 1u : 0u;
++            }
++        }
++        for (uint j = 0; j < n_extra; ++j) {
++            dst += ext_keep[j] != 0 && ext[j] < e ? 1u : 0u;
++        }
++        if (dst < n_out) {
++            data_d[d_row + dst] = int(e);
++        }
++    }
++
++    for (uint i = n_uniq + n_ext + tid; i < n_out; i += BLOCK_SIZE) {
++        data_d[d_row + i] = -1;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index a905b7c..c948d0f 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1116,6 +1116,7 @@ void process_shaders() {
+     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
+     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
+     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
++    string_to_spv("top_k_cells", "top_k_cells.comp", {});
+     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("cumsum_multipass2_f32", "cumsum_multipass2.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index dff1f31..23a34e7 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1099,6 +1099,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "DSV4_HC_PRE",
+     "DSV4_HC_POST",
+     "TOP_K_MASK",
++    "TOP_K_CELLS",
+ 
+     "UNARY",
+ 
+@@ -1120,7 +1121,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1216,6 +1217,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "dsv4_hc_pre(x, weights)",
+     "dsv4_hc_post(x, residual, post, comb)",
+     "top_k_mask(mask, top_k, score, blocks, extra)",
++    "top_k_cells(top_k, score, blocks, extra)",
+ 
+     "unary(x)",
+ 
+@@ -1237,7 +1239,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -5547,7 +5549,14 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
+         GGML_ASSERT(q->ne[3] == v->ne[3]);
+     }
+ 
+-    if (mask) {
++    if (mask && mask->type == GGML_TYPE_I32) {
++        // cell list, see ggml_top_k_cells
++        GGML_ASSERT(!kv_rows);
++        GGML_ASSERT(ggml_is_contiguous(mask));
++        GGML_ASSERT(mask->ne[2] == 1);
++        GGML_ASSERT(q->ne[3] % mask->ne[3] == 0);
++        GGML_ASSERT(max_bias == 0.0f && logit_softcap == 0.0f);
++    } else if (mask) {
+         GGML_ASSERT(mask->type == GGML_TYPE_F16);
+         GGML_ASSERT(ggml_is_contiguous(mask));
+         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
+@@ -6876,6 +6885,52 @@ struct ggml_tensor * ggml_top_k_mask(
+     return result;
+ }
+ 
++// ggml_top_k_cells
++
++struct ggml_tensor * ggml_top_k_cells(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * top_k,
++        struct ggml_tensor  * score,
++        struct ggml_tensor  * blocks,
++        struct ggml_tensor  * extra,
++        int64_t               n_kv,
++        int64_t               n_out) {
++    GGML_ASSERT(top_k->type == GGML_TYPE_I32);
++    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
++    GGML_ASSERT(n_out > 0);
++
++    if (score) {
++        GGML_ASSERT(score->type == GGML_TYPE_F32);
++        GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
++    }
++
++    if (blocks) {
++        GGML_ASSERT(blocks->type == GGML_TYPE_I32);
++        GGML_ASSERT(blocks->ne[2] == 1 && blocks->ne[3] == 1);
++        GGML_ASSERT(!score || blocks->ne[1] == score->ne[0]);
++    }
++
++    if (extra) {
++        GGML_ASSERT(extra->type == GGML_TYPE_I32);
++        GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
++    }
++
++    // every kept cell is a pick member or an extra cell
++    GGML_ASSERT(n_out >= top_k->ne[0]*(blocks ? blocks->ne[0] : 1) + (extra ? extra->ne[0] : 0) || n_out >= n_kv);
++
++    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_out, top_k->ne[1], top_k->ne[2], top_k->ne[3]);
++
++    ggml_set_op_params_i32(result, 0, (int32_t) n_kv);
++
++    result->op     = GGML_OP_TOP_K_CELLS;
++    result->src[0] = top_k;
++    result->src[1] = score;
++    result->src[2] = blocks;
++    result->src[3] = extra;
++
++    return result;
++}
++
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+ struct ggml_hash_set ggml_hash_set_new(size_t size) {
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e88a12e..3fc3462 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -894,6 +894,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     if (cparams.fused_top_k_mask) {
+         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+ 
++        // long contexts: hand flash attention the sorted cell list instead of a dense [n_kv, n_tokens] mask, which
++        // it would only compact back into this list. The threshold is where the sparse gather replaces the dense
++        // pass anyway (16x for quantized K/V), so shorter contexts keep the dense mask. Built only once flash
++        // attention is resolved, so an unsupported cell list disables the fused mask (see resolve_fused_ops)
++        // instead of flash attention itself.
++        static const bool cells_disabled = getenv("LLAMA_QSA_CELLS_DISABLE") != nullptr;
++        const int64_t n_sel = inp_kpool->n_sel;
++        if (!cells_disabled && cparams.flash_attn && !cparams.auto_fa &&
++                inp_kpool->n_kv >= std::max<int64_t>(4096, 16*n_sel)) {
++            ggml_tensor * cells = ggml_top_k_cells(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
++                    inp_kpool->n_kv, n_sel); // [n_sel, n_tokens]
++            res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, cells, il});
++            cb(cells, "indexer_cells", il);
++
++            return cells;
++        }
++
+         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+@@ -999,12 +1016,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+ 
+     // the selection replaces the kq_mask: split it into the streams of the K view
++    // a cell list (I32) holds the selected cells of each token in K view coordinates instead of a dense mask
++    const bool cell_list = sel->type == GGML_TYPE_I32;
+     const int64_t n_stream = k->ne[3];
+-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
++    GGML_ASSERT((cell_list ? sel->ne[0] == n_sel : sel->ne[0] == k->ne[2]) && sel->ne[1] % n_stream == 0);
+     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+     cb(sel, "kq_mask_qsa", il);
+ 
+     ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
++    if (cell_list) {
++        // the attention reads the cell list, so it has to run where the list is supported, see build_qsa_sel
++        ggml_tensor * fa = cur;
++        while (fa->op == GGML_OP_RESHAPE || fa->op == GGML_OP_VIEW) {
++            fa = fa->src[0];
++        }
++        res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, fa, il});
++    }
+     cb(cur, "kqv_out", il);
+ 
+     // the rotation is its own inverse, so undo it on the value side of the output
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index ee481f5..ce852b5 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -11579,6 +11579,64 @@ struct test_top_k_mask : public test_case {
+ };
+ 
+ // Deserializable generic test case
++
++// GGML_OP_TOP_K_CELLS
++struct test_top_k_cells : public test_top_k_mask {
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "TOP_K_CELLS";
++    }
++
++    // indices, they must match exactly
++    double max_err() override {
++        return 0.0;
++    }
++
++    double err(const float * a, const float * b, size_t n) override {
++        double result = 0.0;
++        for (size_t i = 0; i < n; ++i) {
++            result = std::max(result, (double) fabsf(a[i] - b[i]));
++        }
++        return result;
++    }
++
++    size_t op_size(ggml_tensor * t) override {
++        return ggml_nbytes(t);
++    }
++
++    test_top_k_cells(int64_t n_kv = 256, int64_t n_blk = 4, int64_t n_pick = 64,
++            int64_t n_top = 16, int64_t n_extra = 3, bool score = true, int64_t nb = 32, int64_t nh = 1, int64_t ns = 1, bool real = false)
++        : test_top_k_mask(GGML_TYPE_F16, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, nh, ns, real) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nb, nh, ns);
++        ggml_set_name(top_k, "top_k");
++
++        ggml_tensor * s = nullptr;
++        if (score) {
++            s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_pick, nb, nh, ns);
++            ggml_set_name(s, "score");
++        }
++
++        ggml_tensor * blocks = nullptr;
++        if (n_blk > 0) {
++            blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
++            ggml_set_name(blocks, "blocks");
++        }
++
++        ggml_tensor * extra = nullptr;
++        if (n_extra > 0) {
++            extra = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_extra, nb, nh, ns);
++            ggml_set_name(extra, "extra");
++        }
++
++        ggml_tensor * out = ggml_top_k_cells(ctx, top_k, s, blocks, extra, n_kv, n_top*std::max<int64_t>(n_blk, 1) + n_extra);
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++};
++
+ struct input_tensor {
+     ggml_type type;
+     std::array<int64_t, 4> ne;
+@@ -12468,6 +12526,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // the cells top_k_mask keeps, as a sorted list
++    test_cases.emplace_back(new test_top_k_cells());
++    test_cases.emplace_back(new test_top_k_cells(1001, 4, 70, 16, 3, true, 7));
++    test_cases.emplace_back(new test_top_k_cells(256, 4, 64, 64, 0, true, 33));
++    test_cases.emplace_back(new test_top_k_cells(512, 8, 16, 32, 7, true, 5, 1, 4));
++    test_cases.emplace_back(new test_top_k_cells(4096, 4, 1024, 512, 3, true, 64, 1, 2));
++    test_cases.emplace_back(new test_top_k_cells(256, 0, 0, 16, 0, false, 32));
++    test_cases.emplace_back(new test_top_k_cells(4096, 0, 0, 2048, 0, false, 5));
++    test_cases.emplace_back(new test_top_k_cells(1001, 0, 0, 16, 3, false, 1));
++    test_cases.emplace_back(new test_top_k_cells(1024, 4, 200, 32, 5, false, 1));
++    test_cases.emplace_back(new test_top_k_cells(512, 16, 32, 4, 0, true, 6, 4, 1));
++    // QSA shapes: 512 picked pools of 4 cells plus a 3-cell tail, real and random cells
++    test_cases.emplace_back(new test_top_k_cells(262144, 4, 65536, 512, 3, true, 16, 1, 1, true));
++    test_cases.emplace_back(new test_top_k_cells(262144, 4, 65536, 512, 3, true, 16));
++    test_cases.emplace_back(new test_top_k_cells(40000, 4, 10000, 512, 3, true, 37, 1, 2, true));
++
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+         // blocks with extra cells and scores (k-pool)
+         test_cases.emplace_back(new test_top_k_mask(type));
+-- 
+2.56.0.windows.4
+
