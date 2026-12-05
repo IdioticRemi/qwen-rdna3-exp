@@ -13,6 +13,7 @@ Follow this disciplined **Profile -> Hypothesize -> Edit -> ISA Diff -> Parity -
 2. **One hypothesis per iteration** — keep diffs minimal so every tok/s or ISA delta has a single clear cause.
 3. **Disable overlay layers** — all `scripts/*.py` wrappers disable Steam/EOS Vulkan layers automatically; if invoking `llama-*` directly, dot-source `. .\scripts\env.ps1` first.
 4. **Always log every experiment** — `scripts/shader_gate.py` appends structured results to `bench_results/shader_experiments.jsonl` so subsequent iterations never repeat failed ideas.
+5. **Respect a live `llama-server.exe`** — the user frequently runs `llama-server.exe` on this desktop for OpenCode. Check `Get-Process llama-server -ErrorAction SilentlyContinue` before profiling or benchmarking; never silently kill it or benchmark on top of it (exceeding `~23.1 GiB` Windows WDDM usable VRAM causes silent PCIe spill and invalidates timings).
 
 ## Step-by-Step Optimization Loop
 
@@ -75,7 +76,7 @@ Evaluate against strict acceptance criteria:
   ```powershell
   git -C llama.cpp checkout -- ggml/src/ggml-vulkan/
   ```
-- **VRAM check (when changing staging buffers, descriptors, or KV/cache kernels):** Verify no unexpected WDDM Dedicated/Shared VRAM spike with `scripts/vram_bench.py`.
+- **VRAM check (when changing staging buffers, descriptors, or KV/cache kernels):** Verify no unexpected WDDM Dedicated/Shared VRAM spike with `scripts/vram_bench.py` (Windows usable ceiling is `~23.1 GiB`; leave `~2.5–3.1 GiB` for the user's desktop apps).
 
 ### Step 6: Review Experiment History Before Next Hypothesis
 Inspect `bench_results/shader_experiments.jsonl` to see prior attempts, baselines, and RGA deltas before designing the next iteration.

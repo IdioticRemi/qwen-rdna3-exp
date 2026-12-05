@@ -68,6 +68,7 @@ On `gfx1100`, VGPRs are allocated in discrete granules from the 1,536-VGPR/SIMD3
 
 - Quant formats like `IQ4_XS` / `IQ4_NL` use a 16-entry lookup table (`kvalues_iq4nl`). If stored in shared memory, every nibble lookup emits an `ds_load` (often 100+ `ds_load` ops per superblock), stalling on `s_waitcnt lgkmcnt(0)` and competing with LDS bandwidth.
 - Prefer register-resident LUTs, bit-manipulation / polynomial / `v_perm_b32` style unpacks when shorter, or vectorize `unpack8` + hoist per-subblock scale `d * scale` outside the inner `l` loop so inner loops are pure `fma` chains.
+- **Empirical `gfx1100` caution:** A packed 4-word register LUT for `IQ4_XS` removed 736 `ds_load`s on paper but raised `Waitcnt` from `560 -> 1,325` and regressed `tg128` (`136.0 -> 130.5`) — always verify LUT changes with `rga_analyze.py` + `shader_gate.py`.
 - Avoid per-lane divergent branches inside dequant loops; use branchless bitmasks/selects (`mix`, `bitfieldExtract`).
 
 ## 7. Exact Analysis Commands (`scripts/rga_analyze.py`)
