@@ -1,7 +1,7 @@
 From e4b0f379a7de8dd892a9f3ad10e12185a94b7e7b Mon Sep 17 00:00:00 2001
 From: zefoks <github.sandpit974@passmail.com>
 Date: Sat, 5 Dec 2026 13:01:07 +0100
-Subject: [PATCH 5/8] vulkan(rdna3/qwen4): pinned MoE cache maps/scales, idle
+Subject: [PATCH 5/9] vulkan(rdna3/qwen4): pinned MoE cache maps/scales, idle
  ReBAR readback, batched transfer writes, perf-logger sync fix
 
 ---

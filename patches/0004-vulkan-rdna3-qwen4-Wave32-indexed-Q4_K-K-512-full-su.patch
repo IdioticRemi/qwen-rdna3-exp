@@ -1,7 +1,7 @@
 From aff21f8d6f4ffe59122f8ed4b4dc68ccd443dbf8 Mon Sep 17 00:00:00 2001
 From: zefoks <github.sandpit974@passmail.com>
 Date: Sat, 5 Dec 2026 00:23:37 +0100
-Subject: [PATCH 4/8] vulkan(rdna3/qwen4): Wave32 indexed Q4_K K=512,
+Subject: [PATCH 4/9] vulkan(rdna3/qwen4): Wave32 indexed Q4_K K=512,
  full-subgroup guard, safe GDN state-elision check
 
 ---

@@ -28,6 +28,13 @@ param(
     [int]$Threads = 8,
     [int]$CacheRamMiB = 0,
     [string]$PleFile = "",
+    [switch]$Loop,
+    [ValidateSet(2, 3)]
+    [int]$LoopDepth = 3,
+    [string]$LoopFile = "",
+    [double]$LoopCd = 0.0,
+    [ValidateSet("first", "prev")]
+    [string]$LoopCdRef = "first",
     [switch]$DFlash2,
     [int]$DFlashDraftMax = 3,
     [switch]$NoQ8Ple,
@@ -43,12 +50,28 @@ $ServerExe = Join-Path $ProjRoot "llama.cpp\build\bin\llama-server.exe"
 $ModelPath = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 $DefaultQ8Ple   = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\engram\Qwen4-35B-A3B-engram-Q8_0.gguf_file"
 $DefaultDFlash2 = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\dflash2\dflash2-Qwen4-35B-A3B-Q8_0.gguf"
+$DefaultLoopDir = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\loop"
 
 $ActivePle = ""
 if ($PleFile) {
     $ActivePle = $PleFile
 } elseif (-not $NoQ8Ple -and (Test-Path $DefaultQ8Ple) -and -not (Test-Path "$DefaultQ8Ple.aria2")) {
     $ActivePle = $DefaultQ8Ple
+}
+
+$ActiveLoop = ""
+$LoopPasses = 1
+if ($LoopFile) {
+    if (-not (Test-Path $LoopFile)) { throw "Specified -LoopFile not found: $LoopFile" }
+    $ActiveLoop = $LoopFile
+    $LoopPasses = $LoopDepth
+} elseif ($Loop) {
+    $candLoop = Join-Path $DefaultLoopDir ("qwen4-35b-a3b-loop-t{0}.gguf" -f $LoopDepth)
+    if (-not (Test-Path $candLoop)) {
+        throw "Looped-Qwen4 T=$LoopDepth sidecar not found at $candLoop. Convert it via: python scripts\convert_qwen4_loop_gguf.py"
+    }
+    $ActiveLoop = $candLoop
+    $LoopPasses = $LoopDepth
 }
 
 $WddmBudgetMiB = 23600.0
@@ -81,8 +104,14 @@ try {
 } catch {}
 
 $SelectedProfile = $Profile
+$AutoLoopNcMoe = -1
 if ($Profile -eq "auto") {
-    if ($freeForLlamaMiB -ge $Profiles["max"].MinFree) { $SelectedProfile = "max" }
+    if ($ActiveLoop) {
+        $extraMiB = if ($LoopPasses -ge 3) { 805 } else { 415 }
+        if ($freeForLlamaMiB -ge (21600 + $extraMiB + 150)) { $SelectedProfile = "balanced" }
+        elseif ($freeForLlamaMiB -ge (20350 + $extraMiB + 350)) { $SelectedProfile = "safe" }
+        else { $SelectedProfile = "safe"; $AutoLoopNcMoe = 2 }
+    } elseif ($freeForLlamaMiB -ge $Profiles["max"].MinFree) { $SelectedProfile = "max" }
     elseif ($freeForLlamaMiB -ge $Profiles["balanced"].MinFree) { $SelectedProfile = "balanced" }
     else { $SelectedProfile = "safe" }
 }
@@ -92,7 +121,7 @@ $FinalCtx      = if ($CtxSize -gt 0)     { $CtxSize }     else { $pCfg.Ctx }
 $FinalK        = if ($CacheTypeK)        { $CacheTypeK }  else { $pCfg.K }
 $FinalV        = if ($CacheTypeV)        { $CacheTypeV }  else { $pCfg.V }
 $FinalMtp      = if ($MtpDraftMax -ge 0) { $MtpDraftMax } else { $pCfg.Mtp }
-$FinalNcMoe    = if ($NcMoe -ge 0)       { $NcMoe }       else { $pCfg.NcMoe }
+$FinalNcMoe    = if ($NcMoe -ge 0)       { $NcMoe }       elseif ($AutoLoopNcMoe -ge 0) { $AutoLoopNcMoe } else { $pCfg.NcMoe }
 $FinalMoeCache = if ($MoeCacheMiB -ge 0) { $MoeCacheMiB } else { $pCfg.MoeCache }
 $FinalBatch    = if ($BatchSize -gt 0)   { $BatchSize }   else { $pCfg.Batch }
 $FinalCacheRam = if ($CacheRamMiB -gt 0) {
@@ -140,6 +169,12 @@ $ArgsList = @(
 )
 
 if ($ActivePle) { $ArgsList += @("--ple", $ActivePle) }
+if ($ActiveLoop) {
+    $ArgsList += @("--qwen4-loop", $ActiveLoop)
+    if ($LoopCd -ne 0.0) {
+        $ArgsList += @("--qwen4-loop-cd", "$LoopCd", "--qwen4-loop-cd-ref", $LoopCdRef)
+    }
+}
 if ($FinalNcMoe -gt 0) {
     $ArgsList += @("-ncmoe", "$FinalNcMoe")
     if ($FinalMoeCache -gt 0) { $ArgsList += @("--moe-cache-mib", "$FinalMoeCache") }
@@ -158,8 +193,11 @@ if ($ExtraArgs) { $ArgsList += $ExtraArgs }
 
 $PleLabel = if ($ActivePle) { "Q8_0 (DDR5)" } else { "IQ4_NL (DDR5)" }
 $SpecLabel = if ($DFlash2) { "DFlash2-Q8(n=$DFlashDraftMax)" } elseif ($FinalMtp -gt 0) { "MTP-$FinalMtp" } else { "Off" }
+$LoopLabel = if ($ActiveLoop) {
+    if ($LoopCd -ne 0.0) { "ON(T=$LoopPasses,CD=$LoopCd/$LoopCdRef)" } else { "ON(T=$LoopPasses)" }
+} else { "Off" }
 Write-Host "Starting Qwen4-35B-A3B (RDNA 3 Vulkan) at http://${HostAddr}:${Port}/v1" -ForegroundColor Cyan
-Write-Host "  Profile=$SelectedProfile | Ctx=$FinalCtx | KV=$FinalK/$FinalV | Spec=$SpecLabel | ncmoe=$FinalNcMoe (cache=${FinalMoeCache}MiB) | b=$FinalBatch/$UbatchSize | PLE=$PleLabel | CacheRAM=${FinalCacheRam}MiB" -ForegroundColor DarkGray
+Write-Host "  Profile=$SelectedProfile | Ctx=$FinalCtx | KV=$FinalK/$FinalV | Spec=$SpecLabel | Loop=$LoopLabel | ncmoe=$FinalNcMoe (cache=${FinalMoeCache}MiB) | b=$FinalBatch/$UbatchSize | PLE=$PleLabel | CacheRAM=${FinalCacheRam}MiB" -ForegroundColor DarkGray
 
 if ($DryRun) {
     Write-Host "[DryRun] $ServerExe $($ArgsList -join ' ')" -ForegroundColor Yellow

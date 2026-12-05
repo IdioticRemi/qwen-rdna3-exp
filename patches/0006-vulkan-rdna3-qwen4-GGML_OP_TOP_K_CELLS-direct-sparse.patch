@@ -1,7 +1,7 @@
 From e14284edec1ea8a1fcedffb4e1462965b7044867 Mon Sep 17 00:00:00 2001
 From: zefoks <github.sandpit974@passmail.com>
 Date: Sat, 5 Dec 2026 13:55:49 +0100
-Subject: [PATCH 6/8] vulkan(rdna3/qwen4): GGML_OP_TOP_K_CELLS direct sparse
+Subject: [PATCH 6/9] vulkan(rdna3/qwen4): GGML_OP_TOP_K_CELLS direct sparse
  cell list eliminating dense QSA mask (-939 MiB VRAM at 1M)
 
 ---

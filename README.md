@@ -12,7 +12,7 @@ Custom **AMD RDNA 3 (`gfx1100`) Vulkan compute shader & runtime optimizations** 
 
 ![Qwen4-35B-A3B RDNA 3 Vulkan 128K-1M Benchmark Showcase](assets/benchmark-showcase.png)
 
-### Verified Benchmarks (Stock `llama.cpp` `0570c97` / Pre-Opt vs Custom RDNA 3 Patches `0001–0008`)
+### Verified Benchmarks (Stock `llama.cpp` `0570c97` / Pre-Opt vs Custom RDNA 3 Patches `0001–0009`)
 
 All measurements taken on the same RX 7900 XTX (`gfx1100`, Vulkan, Windows 11) with ReBAR enabled, overlay layers disabled, and verified zero WDDM spill:
 
@@ -31,11 +31,13 @@ All measurements taken on the same RX 7900 XTX (`gfx1100`, Vulkan, Windows 11) w
 | **Native 1M Decode (0K / 53K)** | **`1M`** | `q4_0/q4_0`, `ncmoe=17` | `57.5 / 49.6` *(pre-0005)* | **`77.3 / 67.9 tok/s`** | **`+34.3%`** |
 | **Peak Code Decode (Fixed MTP-2)** | `128K` | `q4_0/q4_0`, `#33778` | `141.7 tok/s` *(stock)* | **`164.4 tok/s`** | **`+16.0%`** |
 | **Fixed MTP-3 / DFlash-2 Q8 (`n=3`)** | `128K` | `q4_0/q4_0`, 512 tok | `120.8 tok/s` *(stock)* | **`150.5 / 146.4 tok/s`** | **`+24.6%`** |
+| **Looped-Qwen4 `T=2` / `T=3` (Opt-in)** | `128K` | `q4_0/q4_0`, `ncmoe=0` | `56 / 72` eff. layers | **`97.0 / 77.1 tok/s`** (`70.1` @ 53K) | **100% GPU** |
+| **Looped-Qwen4 `T=3` + Fixed MTP-2** | `128K` | `q4_0/q4_0`, `ncmoe=0` | `72` eff. layers, `75%` acc | **`121.5 tok/s`** (thinking) | **`+57.6%` vs base `T=3`** |
 
 **Correctness & ISA Gates (100% Pass):**
 - **Perplexity:** `2.039` (stock) vs `2.039` (custom) — **`0.0000%` delta** (`+0.17%` at 24K long-context PPL, inside `±0.010` noise).
 - **Greedy Decode Parity:** Base, MTP-2, and MTP-3 outputs match stock **byte-for-byte**.
-- **Long-Context Recall:** 53K sparse needle (`0x7900XTX_A3B_42`) recalled accurately at **`53K`**, **`256K` (`q4/q4` & `q8/q8`)**, **`512K`**, and **`1,048,576` (1M)**.
+- **Long-Context Recall:** 53K sparse needle (`0x7900XTX_A3B_42`) recalled accurately at **`53K`**, **`256K` (`q4/q4` & `q8/q8`)**, **`512K`**, **`1,048,576` (1M)**, and **`128K` with Looped-Qwen4 `T=3`** (`1,636 tok/s` 53K prefill, `70.1 tok/s` decode, 0 CPU graph splits).
 - **RDNA 3 ISA (`rga.exe` / `gfx1100`):** Every new and modified shader passes with **`VGPR_SPILLS = 0`** and **`SCRATCH_MEM = 0`** (including `top_k_cells.comp` at 17 VGPRs / 100% occupancy and `lightning_indexer_cm1.comp` at 190 VGPRs / 18.9 KiB LDS).
 
 ---
@@ -75,13 +77,19 @@ Both launchers (`scripts/start_qwen4_tailnet.cmd` and `scripts/start_qwen4_serve
 
 # Localhost-only equivalent (127.0.0.1:8080)
 .\scripts\start_qwen4_server.cmd -Profile 256k
+
+# Toggle ON Looped-Qwen4 v4 recurrent depth (T=3 default: +18.33 pp LiveCodeBench v6)
+.\scripts\start_qwen4_tailnet_loop.cmd
+.\scripts\start_qwen4_tailnet_loop.cmd -LoopDepth 2          # Faster T=2 (~97 tok/s base)
+.\scripts\start_qwen4_tailnet_loop.cmd -LoopCd 0.15          # T=3 + LoopCD-Hidden
+.\scripts\start_qwen4_server_loop.cmd                        # Localhost Looped T=3
 ```
 
-*(Use the `.cmd` wrappers on Windows so PowerShell's default Restricted execution policy is bypassed cleanly. Pass `-DFlash2` if you want to test an external `dflash2-Qwen4-35B-A3B-Q8_0.gguf` drafter instead of built-in MTP-2.)*
+*(Use the `.cmd` wrappers on Windows so PowerShell's default Restricted execution policy is bypassed cleanly. Pass `-DFlash2` to test external `dflash2-Qwen4-35B-A3B-Q8_0.gguf`, or `-Loop` / `start_qwen4_*_loop.cmd` to toggle [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) on or off — zero overhead when off. Convert official `mlx/default_t{2,3}` safetensors sidecars to GGUF v3 via `python scripts/convert_qwen4_loop_gguf.py`.)*
 
 ---
 
-## What Changed: The 8-Patch RDNA 3 Optimization Series
+## What Changed: The 9-Patch RDNA 3 Optimization Series
 
 The custom `llama.cpp` fork (`rdna3-qwen4-opt`, based on `ggml-org/llama.cpp` commit `0570c97`) is exported cleanly in [`patches/`](patches/):
 
@@ -93,6 +101,7 @@ The custom `llama.cpp` fork (`rdna3-qwen4-opt`, based on `ggml-org/llama.cpp` co
 6. **[`0006`](patches/0006-vulkan-rdna3-qwen4-GGML_OP_TOP_K_CELLS-direct-sparse.patch)** — **`GGML_OP_TOP_K_CELLS` (`-939 MiB` VRAM at 1M):** builds the sorted ≤2,051-cell list directly in LDS (`17 VGPRs`, `100%` occupancy) for sparse Flash Attention, eliminating the dense `[n_kv, n_tok]` f16 QSA mask (`256 MiB / 512 MiB / 1 GiB`) and compaction double-scan — freeing 2–3 `-ncmoe` layers at `512K` & `1M`.
 7. **[`0007`](patches/0007-vulkan-rdna3-qwen4-key-stationary-CM1-WMMA-lightning.patch)** — **Key-stationary CM1 WMMA `lightning_indexer_cm1.comp` (`4.7×` faster: `18.84 -> 4.00 ms` at 128K, Wave64, `0` spills)** plus tuned `3×/4×` sparse QSA crossover (`+16.8%` on 53K prefill at 256K, `+9.0%` at 1M).
 8. **[`0008`](patches/0008-qwen4exp-backport-upstream-MTP-nextn.hnorm-full-widt.patch)** — Backported upstream Qwen4 MTP fixes (`#33778` full `hc*n_embd` `nextn.hnorm` + `#33702` 2D `mtp_eh_proj`), pushing coding decode to **`164.4 tok/s`** (`MTP-2`) and **`150.5 tok/s`** (`MTP-3`).
+9. **[`0009`](patches/0009-qwen4exp-opt-in-Looped-Qwen4-v4-recurrent-depth-qwen.patch)** — **Opt-in Looped-Qwen4 `v4` recurrent depth (`--qwen4-loop`, `--qwen4-loop-cd`, `--qwen4-loop-cd-ref`):** loops middle 16 layers (`L12..27`) for `T=2` or `T=3` passes via a `22.8 MiB` pure-recurrence GGUF sidecar (`delta_rms_match`, 4-stream `WorkspaceEntry` + `L15/19/23/27` cross-pass mixers, distinct virtual QSA KV/indexer & GDN state slots, 0 CPU splits, `0.8%` loop-op overhead, stacks with Fixed MTP-2 at **`121.5 tok/s`** reasoning; bit-exact zero-overhead when omitted).
 
 ### Reproducing the Fork from Upstream `llama.cpp`
 
@@ -112,8 +121,10 @@ On Windows with the local portable `llvm-mingw` + Ninja + Vulkan SDK toolchain (
 
 | Script | Purpose |
 |---|---|
-| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Primary Tailnet/Headscale `llama-server` launcher (`auto/safe/balanced/256k/256k-q8/512k/1m`, live WDDM check, persistent `.api-key.txt`, auto `Q8_0` PLE) |
-| `scripts/start_qwen4_server.{cmd,ps1}` | Localhost (`127.0.0.1`) equivalent with identical profile & WDDM logic |
+| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Primary Tailnet/Headscale `llama-server` launcher (`auto/safe/balanced/256k/256k-q8/512k/1m`, `-Loop`, live WDDM check, persistent `.api-key.txt`, auto `Q8_0` PLE) |
+| `scripts/start_qwen4_tailnet_loop.cmd` | One-click Tailnet launcher with Looped-Qwen4 `T=3` enabled (`-Loop`; accepts `-LoopDepth 2`, `-LoopCd 0.15`, `-Profile ...`) |
+| `scripts/start_qwen4_server.{cmd,ps1}` | Localhost (`127.0.0.1`) equivalent (`start_qwen4_server_loop.cmd` toggles `-Loop` on) |
+| `scripts/convert_qwen4_loop_gguf.py` | Pure-Python stdlib converter from official `Looped-Qwen4-35B-A3B` `mlx/default_t{2,3}` safetensors to GGUF v3 sidecars |
 | `scripts/rga_analyze.py` | Compiles `.comp` or inspects `.spv` via `glslc` + AMD RGA 2.15 (`gfx1100`): VGPRs, SGPRs, LDS, spills, Wave32/64 occupancy, ISA diff |
 | `scripts/shader_gate.py` | Automated AutoKernel/AKO gate: build -> RGA check -> parity -> `llama-bench` + `GGML_VK_PERF_LOGGER=1` -> JSONL log |
 | `scripts/verify_parity.py` | Perplexity (`<=0.5%` delta), byte-exact greedy decode, and 53K sparse needle recall vs `bin-stock/` |

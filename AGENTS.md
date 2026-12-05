@@ -52,7 +52,7 @@ Future agents cannot guess these constraints from the scripts alone — treat th
 
 ## Current Optimization State & Verified Baseline
 
-The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 8 patches in `patches/`:
+The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 9 patches in `patches/`:
 
 | Patch / Commit | Key Changes |
 |---|---|
@@ -64,11 +64,12 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 | `0006` (`e14284e`) | `GGML_OP_TOP_K_CELLS` (`top_k_cells.comp`, `17` VGPRs, `100%` occ): eliminates dense `[n_kv, n_tok]` f16 QSA mask (`-256/-512/-939 MiB` VRAM at 256K/512K/1M) & compaction double-scan |
 | `0007` (`7e734bd`) | Key-stationary Wave64 CM1 WMMA `lightning_indexer_cm1.comp` (`18.84 -> 4.00 ms` at 128K, `4.7×` faster, `0` spills) + tuned `3×/4×` sparse QSA crossover (`+16.8%` on 53K prefill at 256K) |
 | `0008` (`556a3c1`) | Backport upstream Qwen4 MTP `#33778` (full `hc*n_embd` `nextn.hnorm`) + `#33702` (2D `mtp_eh_proj`) -> **`164.4 tok/s`** MTP-2 code (`150.5 tok/s` MTP-3) |
+| `0009` (`252e45b`) | Opt-in Looped-Qwen4 `v4` recurrent depth (`--qwen4-loop`, `--qwen4-loop-cd`, `--qwen4-loop-cd-ref`): `T=2`/`T=3` middle-16 recurrence (`97.0 / 77.1 tok/s`, **`121.5 tok/s`** `T=3 + MTP-2`, `+415 / +805 MiB` at `128K`, 0 CPU splits, bit-exact when off) |
 
-**Current Verified Numbers (`0001–0008`):**
+**Current Verified Numbers (`0001–0009`):**
 - **Prefill:** `53K (256K ctx, ncmoe=0)` **`2,780 tok/s`** (`+47.9%` vs stock `1,880`), `128K` **`2,544 tok/s`** (**`3.26×`** stock `781`), `200K` **`2,242 tok/s`** (**`3.61×`** stock `622`), `512K (ncmoe=8)` **`1,649 tok/s`**, `1M (ncmoe=17)` **`1,381 tok/s`**.
-- **Decode:** `0K Base` **`136.7 tok/s`**, `128K Base` **`112.0 tok/s`** (`+17.9%` vs stock `95.0`), `256K (ncmoe=0)` **`131 / 115 tok/s`**, `256K Q8 KV (ncmoe=8)` **`102.0 / 89.7 tok/s`**, `512K (ncmoe=8)` **`95.8 / 82.6 tok/s`**, `1M (ncmoe=17)` **`77.3 / 67.9 tok/s`** (`+34%` over pre-0005), **Code Fixed MTP-2** **`164.4 tok/s`**.
-- **Parity & ISA:** PPL `2.039 vs 2.039` (`0.0000%` delta; `+0.17%` at 24K long-ctx PPL), byte-exact Base/MTP-2/MTP-3 decode, 53K needle `0x7900XTX_A3B_42` recalled at `53K / 256K / 512K / 1M`, `VGPR_SPILLS=0`, `SCRATCH_MEM=0`.
+- **Decode:** `0K Base` **`136.7 tok/s`**, `128K Base` **`112.0 tok/s`** (`+17.9%` vs stock `95.0`), `256K (ncmoe=0)` **`131 / 115 tok/s`**, `256K Q8 KV (ncmoe=8)` **`102.0 / 89.7 tok/s`**, `512K (ncmoe=8)` **`95.8 / 82.6 tok/s`**, `1M (ncmoe=17)` **`77.3 / 67.9 tok/s`** (`+34%` over pre-0005), **Code Fixed MTP-2** **`164.4 tok/s`**, **Looped `T=2` / `T=3` (128K)** **`97.0 / 77.1 tok/s`** (`70.1` @ 53K, **`121.5 tok/s`** `T=3 + MTP-2` reasoning; `256K T=3 ncmoe=8`: `65.4 tok/s`).
+- **Parity & ISA:** PPL `2.039 vs 2.039` (`0.0000%` delta; `+0.17%` at 24K long-ctx PPL), byte-exact Base/MTP-2/MTP-3 decode, 53K needle `0x7900XTX_A3B_42` recalled at `53K / 256K / 512K / 1M` and `128K Looped T=3`, `VGPR_SPILLS=0`, `SCRATCH_MEM=0`.
 
 ### Known Dead Ends / Reverted Experiments (Do NOT Retry)
 
@@ -88,7 +89,7 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 |---|---|---|
 | `llama.cpp/` | Separate git repo (`rdna3-qwen4-opt` off `0570c97`) | **NEVER push to `ggml-org/llama.cpp`** — export commits to `patches/` instead |
 | `llama.cpp/build/` | Ninja/CMake build dir (`bin/`, `vulkan-shaders.spv/`) | Rebuild via `cmd /c "scripts\env.cmd && cmake --build llama.cpp\build --parallel"` (`llvm-mingw` needs `-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000000`) |
-| `patches/` | Exported `git format-patch` series (`0001..0008`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
+| `patches/` | Exported `git format-patch` series (`0001..0009`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
 | `bin-stock/` | Untouched stock reference binaries (`0570c97`) | **READ-ONLY — NEVER overwrite or modify** |
 | `models/` | Local GGUF weights + `Q8_0` Engram PLE + `dflash2` Q8_0 (gitignored) | Read-only |
 | `bench_data/` | Deterministic coding prompts, PPL corpus, 53K sparse needle | Read-only reference inputs |
@@ -105,8 +106,9 @@ All Python wrappers auto-resolve `tools/rga/` and `tools/VulkanSDK/Bin/` relativ
 
 | Tool / Script | Purpose | Typical Command |
 |---|---|---|
-| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Tailnet `llama-server` with `-Profile auto\|safe\|balanced\|max\|256k\|256k-q8\|512k\|1m`, live WDDM check, `.api-key.txt`, auto `Q8_0` PLE | `.\scripts\start_qwen4_tailnet.cmd [-Profile balanced\|256k\|512k\|1m] [-DryRun]` |
-| `scripts/start_qwen4_server.{cmd,ps1}` | Localhost (`127.0.0.1`) `llama-server` with identical profile & WDDM logic | `.\scripts\start_qwen4_server.cmd [-Profile auto]` |
+| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Tailnet `llama-server` with `-Profile auto\|safe\|balanced\|max\|256k\|256k-q8\|512k\|1m`, `-Loop` (`-LoopDepth 2\|3`, `-LoopCd`), live WDDM check, `.api-key.txt`, auto `Q8_0` PLE | `.\scripts\start_qwen4_tailnet.cmd [-Loop] [-Profile ...]` or `.\scripts\start_qwen4_tailnet_loop.cmd` |
+| `scripts/start_qwen4_server.{cmd,ps1}` | Localhost (`127.0.0.1`) `llama-server` with identical profile, `-Loop`, & WDDM logic | `.\scripts\start_qwen4_server.cmd [-Loop]` or `.\scripts\start_qwen4_server_loop.cmd` |
+| `scripts/convert_qwen4_loop_gguf.py` | Pure-Python stdlib converter from `Looped-Qwen4-35B-A3B` `mlx/default_t{2,3}` safetensors to GGUF v3 sidecars | `python scripts/convert_qwen4_loop_gguf.py --in-dir ... --out ...` |
 | `scripts/vk_hw_caps.py` | Live RX 7900 XTX Vulkan spec card + WMMA shapes | `python scripts/vk_hw_caps.py [--json]` |
 | `scripts/rga_analyze.py` | Compile `.comp` or inspect `.spv` via `glslc` + `rga` (`gfx1100`): VGPRs, SGPRs, LDS, spills, Wave32/64 occupancy, ISA mix, `--diff`, `--livereg`, `--dump-isa` | `python scripts/rga_analyze.py lightning_indexer_f32_cm1 --spec 0=8 --spec 1=34 --spec 2=256` |
 | `scripts/shader_gate.py` | Single-command AutoKernel/AKO gate: incremental build -> RGA check -> parity -> `llama-bench` + `GGML_VK_PERF_LOGGER=1` -> `bench_results/shader_experiments.jsonl` | `python scripts/shader_gate.py --name exp1 --hypothesis "..." --shaders <spv>` |
