@@ -14,8 +14,9 @@ ENV["DISABLE_VK_LAYER_VALVE_steam_fossilize_1"] = "1"
 ENV["EOS_OVERLAY_DISABLE"] = "1"
 
 
-def run_capture(cmd):
-    p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", env=ENV)
+def run_capture(cmd, merge_stderr=True):
+    err = subprocess.STDOUT if merge_stderr else subprocess.DEVNULL
+    p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, text=True, encoding="utf-8", errors="replace", env=ENV)
     return p.returncode, p.stdout
 
 
@@ -51,7 +52,7 @@ def run_greedy(bin_dir: str, prompt_file: str, n_predict: int, ctx: int, mtp: bo
         cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "-ctkd", ctk, "-ctvd", ctv, "--single-turn", "--simple-io"]
     else:
         cmd += ["-no-cnv"]
-    rc, out = run_capture(cmd)
+    rc, out = run_capture(cmd, merge_stderr=False)
     return rc, out
 
 

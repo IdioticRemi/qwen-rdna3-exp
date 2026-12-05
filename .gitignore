@@ -3,5 +3,6 @@ models/
 llama.cpp/
 bench_results/
 bin-stock/
+.api-key.txt
 *.log
 *.tmp

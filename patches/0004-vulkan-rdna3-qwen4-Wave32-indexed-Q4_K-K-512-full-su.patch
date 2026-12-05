@@ -1,0 +1,112 @@
+From aff21f8d6f4ffe59122f8ed4b4dc68ccd443dbf8 Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Sat, 5 Dec 2026 00:23:37 +0100
+Subject: [PATCH 4/4] vulkan(rdna3/qwen4): Wave32 indexed Q4_K K=512,
+ full-subgroup guard, safe GDN state-elision check
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h |  1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     | 33 ++++++++++++++++++++----
+ 2 files changed, 29 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 9eb537d..c4ac2d0 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -899,6 +899,7 @@ struct vk_device_struct {
+ 
+     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
++    vk_pipeline pipeline_mat_vec_id_q4_k_q8_1_wave32;
+ 
+     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
+     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 0700149..d455dee 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3524,9 +3524,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ #define OCP_DMMV_DATA(NAME, REDUC) NAME ## _data[REDUC]
+ #endif
+ 
+-    const bool short_q6 = device->architecture == AMD_RDNA3 &&
+-                          use_subgroups16 && device->subgroup_size_control && device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
+-
++    const bool rdna3_wave32 = device->architecture == AMD_RDNA3 &&
++                             use_subgroups16 && device->subgroup_size_control && device->subgroup_require_full_support &&
++                             device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
+ 
+     for (uint32_t w = 0; w < DMMV_WG_SIZE_COUNT; ++w) {
+         const uint32_t wg_size_subgroup   = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size : (subgroup_size * 4);
+@@ -3541,7 +3541,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                                               SHADER_REDUCTION_MODE_SHMEM;
+ 
+         for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
+-            if (short_q6 && w == DMMV_WG_SIZE_SUBGROUP) {
++            if (rdna3_wave32 && w == DMMV_WG_SIZE_SUBGROUP) {
+                 ggml_vk_create_pipeline(device, device->pipeline_mat_vec_q6_k_short[i], "mul_mat_vec_q6_k_short_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16],
+                                         "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {32, 2, i+1, 1}, 1, true, true, 32);
+                 if (i == 0) {
+@@ -3690,6 +3690,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             const uint32_t subgroup_size_int = (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control) ? device->subgroup_min_size : device->subgroup_size;
+             const uint32_t wg_size_subgroup_int = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size_int : (subgroup_size_int * 4);
+ 
++            if (rdna3_wave32 && device->integer_dot_signed && w == DMMV_WG_SIZE_SUBGROUP) {
++                const uint32_t rows = rm_id(rm_kq_int);
++                ggml_vk_create_pipeline(device, device->pipeline_mat_vec_id_q4_k_q8_1_wave32, "mul_mat_vec_id_q4_k_q8_1_f32_wave32",
++                                        arr_dmmv_id_q4_k_q8_1_f32_len[reduc], arr_dmmv_id_q4_k_q8_1_f32_data[reduc], "main",
++                                        mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rows, 1, 1}, {32, rows}, 1, true, true, 32);
++            }
++
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q2_0], "mul_mat_vec_id_q2_0_q8_1_f32", arr_dmmv_id_q2_0_q8_1_f32_len[reduc], arr_dmmv_id_q2_0_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(2*rm_kq_int), 1, 1}, {wg_size_subgroup_int, rm_id(2*rm_kq_int)}, 1, true, use_subgroups, subgroup_size_int);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q4_0], "mul_mat_vec_id_q4_0_q8_1_f32", arr_dmmv_id_q4_0_q8_1_f32_len[reduc], arr_dmmv_id_q4_0_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, 1, true, use_subgroups, subgroup_size_int);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q4_1], "mul_mat_vec_id_q4_1_q8_1_f32", arr_dmmv_id_q4_1_q8_1_f32_len[reduc], arr_dmmv_id_q4_1_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, 1, true, use_subgroups, subgroup_size_int);
+@@ -6761,6 +6768,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
+     }
+ 
+     if (b_type == GGML_TYPE_Q8_1) {
++        // Q4_K MMVQ processes 16 K values per lane, so K=512 fills one Wave32.
++        if (a_type == GGML_TYPE_Q4_K && k == 512 && ctx->device->pipeline_mat_vec_id_q4_k_q8_1_wave32) {
++            return ctx->device->pipeline_mat_vec_id_q4_k_q8_1_wave32;
++        }
+         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+         }
+@@ -16753,6 +16764,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         for (int i = 0; i < last_node; i++) {
+             ggml_tensor * gdn = cgraph->nodes[i];
+             if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || !gdn->buffer ||
++                (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                 ggml_get_op_params_i32(gdn, 0) != 1) {
+                 continue;
+             }
+@@ -16777,7 +16789,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                     if (n->src[s] == gdn) {
+                         ok = n->op == GGML_OP_VIEW && s == 0 &&
+                              (n->view_offs >= s_off + s_size || n->view_offs + ggml_nbytes(n) <= s_off ||
+-                              (n->view_offs == s_off && ggml_nbytes(n) == s_size && use_count(n) == 1));
++                              (n->view_offs == s_off && ggml_nbytes(n) == s_size && use_count(n) == 1 && (n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0));
+                         n_views++;
+                     }
+                 }
+@@ -16790,6 +16802,17 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             }
+             j--;
+             ok = ok && cpy && n_views == gdn_uses;
++            // cpy must not overlap any live GDN input except an exact in-place state cache match (src[5])
++            for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
++                const ggml_tensor * src = gdn->src[s];
++                if (src && src->buffer && ggml_backend_buffer_is_vk(src->buffer) && ggml_vk_tensors_overlap(src, cpy)) {
++                    const bool exact_state_inplace = (s == 5 && src->data == cpy->data &&
++                                                      ggml_nbytes(src) == ggml_nbytes(cpy) && ggml_is_contiguous(src));
++                    if (!exact_state_inplace) {
++                        ok = false;
++                    }
++                }
++            }
+             // nothing between the two may read or write the old state
+             for (int k = i + 1; k < j && ok; ++k) {
+                 const ggml_tensor * n = cgraph->nodes[k];
+-- 
+2.56.0.windows.4
+

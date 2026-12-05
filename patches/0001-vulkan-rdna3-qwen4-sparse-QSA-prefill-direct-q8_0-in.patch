@@ -1,0 +1,299 @@
+From bf53730ac4920160045a567fb25dba0cadf33877 Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Fri, 4 Dec 2026 20:56:00 +0100
+Subject: [PATCH 1/4] vulkan(rdna3/qwen4): sparse QSA prefill, direct q8_0
+ indexer, radix TOP_K
+
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   2 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   2 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 129 ++++++++++++++----
+ .../vulkan-shaders/lightning_indexer.comp     |   6 +-
+ 4 files changed, 113 insertions(+), 26 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index d3d2d0d..c8f2bc3 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -799,6 +799,8 @@ struct vk_op_lightning_indexer_push_constants {
+     uint32_t m_nb3;
+     uint32_t d_nb1;
+     uint32_t d_nb3;
++    uint32_t k_off;  // byte offset of the first key in the k binding
++    uint32_t k_rows; // 1: key i is row k_idx[i] of the k binding
+ };
+ 
+ static_assert(sizeof(vk_op_lightning_indexer_push_constants) <= 128);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index be7d5bf..c267e73 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1410,6 +1410,8 @@ struct ggml_backend_vk_context {
+     bool fused_topk_qsa {};
+     bool fused_hc_post_gate {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
++    // GET_ROWS nodes not run, because their lightning indexer gathers the rows itself
++    std::vector<const ggml_tensor *> elided_get_rows;
+ 
+     // for GGML_VK_PERF_LOGGER
+     std::unique_ptr<vk_perf_logger> perf_logger;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index f0b5442..0f01d74 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4371,7 +4371,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+     for (ggml_type k_type : lightning_indexer_k_types) {
+         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
+-        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
++        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 6, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+     }
+ 
+     {
+@@ -9555,7 +9555,33 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
+     // Query reuse must cover the conversion and synchronization cost.
+     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
+-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
++
++    float scale         = 1.0f;
++    float max_bias      = 0.0f;
++    float logit_softcap = 0.0f;
++
++    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
++    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++
++    if (logit_softcap != 0) {
++        scale /= logit_softcap;
++    }
++
++    // Sparse mask hint (op_params[4]): compact the <= n_kv_max finite positions and gather only those.
++    const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
++    static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
++    // Sparse prefill: each token keeps its own KV list, so fold only the GQA heads of one token into a tile.
++    // It reads the selected K/V rows from the cache, so the full-cache dequant scratch is not needed.
++    const bool sparse_prefill = N > 8 && !kv_rows && !disable_sparse && n_kv_max > 0 && mask &&
++                                !ctx->device->coopmat2 && !bias_indexed &&
++                                max_bias == 0.0f && logit_softcap == 0.0f &&
++                                nem0 == KV && nem2 <= 1 &&
++                                qk_ratio > 1 && qk_ratio * nek2 == neq2 && nek2 == nev2 &&
++                                (int64_t)KV >= std::max<int64_t>(4096, 16 * (int64_t)n_kv_max) &&
++                                qk_ratio <= std::min(get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k->type, v->type, f32acc, qk_ratio, false).block_rows, 32u);
++
++    const bool use_dequant_kv = !sparse_prefill && ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
+                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
+                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
+@@ -9578,7 +9604,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
+ 
+-    if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
++    if ((N <= 8 || sparse_prefill) && qk_ratio > 1 && qk_ratio <= max_gqa &&
+         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
+         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
+         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
+@@ -9590,21 +9616,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+ 
+     tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+ 
+-    float scale         = 1.0f;
+-    float max_bias      = 0.0f;
+-    float logit_softcap = 0.0f;
+-
+-    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
+-    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+-    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+-
+-    if (logit_softcap != 0) {
+-        scale /= logit_softcap;
+-    }
+-
+-    // Sparse mask hint (op_params[4]): compact the <= n_kv_max finite positions and gather only those.
+-    const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+-    static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
+     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
+     // cm2 dense is fast, so it needs a larger reduction to win.
+     // With quantized K/V, sparse only breaks even around 16x (measured on RDNA3/RDNA4).
+@@ -12140,13 +12151,45 @@ void ggml_vk_gated_linear_attn(ggml_backend_vk_context * ctx, vk_context& subctx
+         pc, { (uint32_t)(n_seqs * n_heads), 1, 1 });
+ }
+ 
++// The GET_ROWS that feeds a lightning indexer k through a reshape, if the indexer can gather those rows itself.
++// The indexer then reads the keys from the GET_ROWS source in place, e.g. the q8_0 pooled keys of the cache.
++static const ggml_tensor * ggml_vk_lightning_indexer_get_rows(const ggml_tensor * li) {
++    const ggml_tensor * k = li->src[1];
++    if (k->op != GGML_OP_RESHAPE || k->src[0]->op != GGML_OP_GET_ROWS) {
++        return nullptr;
++    }
++    const ggml_tensor * get_rows = k->src[0];
++    const ggml_tensor * src  = get_rows->src[0];
++    const ggml_tensor * rows = get_rows->src[1];
++
++    if (get_rows->type != GGML_TYPE_F32 || rows->type != GGML_TYPE_I32 ||
++        !ggml_vk_lightning_indexer_k_type_supported(src->type) ||
++        !src->buffer || !ggml_backend_buffer_is_vk(src->buffer) ||
++        !rows->buffer || !ggml_backend_buffer_is_vk(rows->buffer)) {
++        return nullptr;
++    }
++    // k is [n_embd, 1, n_rows, 1], gathered from the 2D src by a 1D row list
++    if (!ggml_is_contiguous(get_rows) || !ggml_is_contiguous(rows) ||
++        k->ne[1] != 1 || k->ne[3] != 1 || ggml_nrows(rows) != 1 ||
++        get_rows->ne[1] != rows->ne[0] || get_rows->ne[2] != 1 || get_rows->ne[3] != 1 ||
++        src->ne[0] != get_rows->ne[0] || src->ne[2] != 1 || src->ne[3] != 1 ||
++        src->nb[0] != ggml_type_size(src->type) || src->nb[1] % ggml_type_size(src->type) != 0 ||
++        ggml_nbytes(src) + ggml_type_size(src->type) > UINT32_MAX) {
++        return nullptr;
++    }
++    return get_rows;
++}
++
+ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+     const ggml_tensor * q = dst->src[0];
+     const ggml_tensor * k = dst->src[1];
+     const ggml_tensor * w = dst->src[2];
+     const ggml_tensor * m = dst->src[3];
+ 
+-    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
++    const ggml_tensor * get_rows = ctx->device->disable_fusion ? nullptr : ggml_vk_lightning_indexer_get_rows(dst);
++    const ggml_tensor * k_src = get_rows ? get_rows->src[0] : k;
++
++    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k_src, w, dst, dst->op);
+     GGML_ASSERT(pipeline != nullptr);
+ 
+     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+@@ -12166,14 +12209,16 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
+     const uint32_t q_nb1 = q->nb[1] / sizeof(float);
+     const uint32_t q_nb2 = q->nb[2] / sizeof(float);
+     const uint32_t q_nb3 = q->nb[3] / sizeof(float);
+-    const uint32_t k_nb2 = k->nb[2];
+-    const uint32_t k_nb3 = k->nb[3];
++    const uint32_t k_nb2 = get_rows ? k_src->nb[1] : k->nb[2];
++    const uint32_t k_nb3 = get_rows ? 0 : k->nb[3];
+     const uint32_t w_nb1 = w->nb[1] / sizeof(float);
+     const uint32_t w_nb3 = w->nb[3] / sizeof(float);
+     const uint32_t m_nb1 = m->nb[1] / sizeof(ggml_fp16_t);
+     const uint32_t m_nb3 = m->nb[3] / sizeof(ggml_fp16_t);
+     const uint32_t d_nb1 = dst->nb[1] / sizeof(float);
+     const uint32_t d_nb3 = dst->nb[3] / sizeof(float);
++    // a view into the cache is not aligned, so bind from below it and skip the gap in the shader
++    const uint32_t k_off = get_rows ? get_misalign_bytes(ctx, k_src) : 0;
+ 
+     const vk_op_lightning_indexer_push_constants pc = {
+         n_kv, n_heads, n_tokens, n_masks,
+@@ -12182,10 +12227,14 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
+         w_nb1, w_nb3,
+         m_nb1, m_nb3,
+         d_nb1, d_nb3,
++        k_off, get_rows ? 1u : 0u,
+     };
+ 
++    vk_subbuffer k_buf    = ggml_vk_tensor_subbuffer(ctx, k_src, get_rows != nullptr);
++    vk_subbuffer rows_buf = get_rows ? ggml_vk_tensor_subbuffer(ctx, get_rows->src[1]) : k_buf;
++
+     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+-        {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
++        {ggml_vk_tensor_subbuffer(ctx, q), k_buf, ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst), rows_buf},
+         pc, {n_tiles_kv, n_tiles_t, n_streams});
+ }
+ 
+@@ -13413,9 +13462,12 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
+     uint32_t nrows = ggml_nrows(src0);
+     uint32_t k = dst->ne[0];
+ 
+-    // tournament path is faster where it fits; use radix-select only past its k limit
++    // tournament path is faster where it fits; use radix-select past its k limit, or for large k over long rows,
++    // where the tournament only halves the row per pass and needs many dependent passes
+     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
+-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
++    const bool radix_long_rows = k >= 256 && ncols >= 16 * k;
++    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr ||
++        (radix_long_rows && ctx->device->pipeline_topk_radix_f32 != nullptr)) {
+         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
+         GGML_ASSERT(pipeline != nullptr);
+ 
+@@ -14390,6 +14442,13 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+                 }
+             }
+         }
++        // the indexer may read the GET_ROWS sources in place of its k
++        if (!need_sync && node->op == GGML_OP_LIGHTNING_INDEXER && !ctx->device->disable_fusion) {
++            if (const ggml_tensor * get_rows = ggml_vk_lightning_indexer_get_rows(node)) {
++                need_sync = overlaps_unsynced(get_rows->src[0], ctx->unsynced_nodes_written) ||
++                            overlaps_unsynced(get_rows->src[1], ctx->unsynced_nodes_written);
++            }
++        }
+ 
+         if (need_sync) {
+             if (vk_enable_sync_logger) {
+@@ -14455,7 +14514,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+     case GGML_OP_GET_ROWS:
+         if (ctx->fused_topk_qsa) {
+             ggml_vk_topk_qsa(ctx, compute_ctx, cgraph, node_idx);
+-        } else {
++        } else if (std::find(ctx->elided_get_rows.begin(), ctx->elided_get_rows.end(), node) == ctx->elided_get_rows.end()) {
+             ggml_vk_get_rows(ctx, compute_ctx, src0, src1, node);
+         }
+ 
+@@ -16431,6 +16490,26 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     // Reserve tensor context space for all nodes
+     ctx->tensor_ctxs.resize(cgraph->n_nodes);
+ 
++    // a GET_ROWS whose only reader is a lightning indexer that gathers the rows itself does not need to run
++    ctx->elided_get_rows.clear();
++    if (!ctx->device->disable_fusion) {
++        auto const use_count = [&](const ggml_tensor * t) -> int32_t {
++            const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, t);
++            return ggml_bitset_get(cgraph->visited_hash_set.used, pos) ? cgraph->use_counts[pos] : 0;
++        };
++        for (int i = 0; i < cgraph->n_nodes; i++) {
++            const ggml_tensor * node = cgraph->nodes[i];
++            if (node->op != GGML_OP_LIGHTNING_INDEXER) {
++                continue;
++            }
++            const ggml_tensor * get_rows = ggml_vk_lightning_indexer_get_rows(node);
++            if (get_rows && use_count(get_rows) == 1 && use_count(node->src[1]) == 1 &&
++                ((get_rows->flags | node->src[1]->flags) & GGML_TENSOR_FLAG_OUTPUT) == 0) {
++                ctx->elided_get_rows.push_back(get_rows);
++            }
++        }
++    }
++
+     bool first_node_in_batch = true; // true if next node will be first node in a batch
+     int submit_node_idx = 0; // index to first node in a batch
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer.comp b/ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer.comp
+index 56e8d18..d42ee46 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer.comp
+@@ -33,6 +33,7 @@ layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
+ layout(binding = 2) readonly buffer WBuf { float weights[]; };
+ layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+ layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
++layout(binding = 5) readonly buffer KIdxBuf { int k_idx[]; };
+ 
+ layout(push_constant) uniform PushConstants {
+     uint n_kv;
+@@ -50,6 +51,8 @@ layout(push_constant) uniform PushConstants {
+     uint m_nb3;
+     uint d_nb1;
+     uint d_nb3;
++    uint k_off;
++    uint k_rows;
+ };
+ 
+ // the row padding keeps the keys of consecutive invocations in distinct banks
+@@ -78,7 +81,8 @@ void main() {
+ 
+         vec4 v = vec4(0.0);
+         if (ik0 + r < n_kv) {
+-            const uint k_offset = (ik0 + r) * k_nb2 + s * k_nb3;
++            const uint kr = k_rows != 0 ? uint(k_idx[ik0 + r]) : ik0 + r;
++            const uint k_offset = k_off + kr * k_nb2 + s * k_nb3;
+             const uint e = k_offset / k_elem_bytes + c4 * 4;
+ 
+             if (FaTypeK == GGML_TYPE_F16) {
+-- 
+2.56.0.windows.4
+
