@@ -1,7 +1,7 @@
 From 96473d302a34e26d47cd2d327498a1790ecf867d Mon Sep 17 00:00:00 2001
 From: zefoks <github.sandpit974@passmail.com>
 Date: Fri, 4 Dec 2026 23:47:05 +0100
-Subject: [PATCH 03/13] vulkan(rdna3/qwen4): HC_POST_SIGMOID, MUL_MAT_SCALE,
+Subject: [PATCH 03/14] vulkan(rdna3/qwen4): HC_POST_SIGMOID, MUL_MAT_SCALE,
  GDN in-place state, gated RMSNorm, Q6_K+SiLU, Win32 submit coalescing
 
 ---
