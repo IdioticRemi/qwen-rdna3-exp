@@ -54,7 +54,7 @@ Future agents cannot guess these constraints from the scripts alone — treat th
 
 ## Current Optimization State & Verified Baseline
 
-The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 15 patches in `patches/`:
+The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 16 patches in `patches/`:
 
 | Patch / Commit | Key Changes |
 |---|---|
@@ -73,10 +73,11 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 | `0013` (`0703d64`) | Fused routed MoE `MUL_MAT_ID_VEC_GLU` (`IQ4_XS × Q8_1`, `124 -> 40` VGPRs, `31.2% -> 100%` Wave64 occ, `-80` dispatches) + shared-expert `SIGMOID_MUL_ADD` (`5` VGPRs, `249 -> 81 µs`, `-40` dispatches): cuts 1M dispatches to **`1,427`** (`-401` vs `0011`, `-22%`), pushing decode to **`143.2 tok/s`** (`0K`), **`121.5 tok/s`** (`128K`), **`113.5 tok/s`** (`256K Q8_0`), **`117.3 tok/s`** (`512K q4_0`), **`113.9 / 105.8 tok/s`** (`1M q4_0 / Q8_0`), `0.0000%` PPL, byte-exact! |
 | `0014` (`6ca54c9`) | Dual-output `HC_POST_SIGMOID_RMS_NORM` (`13` VGPRs, `100%` occ, `-78` disp, `658 -> 288 µs`) + F32 `Q8_0` shared-expert `MUL_MAT_VEC_F32_GLU` (0 `Q8_1` barrier, `-80` disp) + `SIGMOID_DOT_MUL_ADD` (`14` VGPRs, `-40` disp): cuts 1M dispatches **`1,427 -> 1,238`** (`-590` vs `0011`) & GPU time **`8,251 -> 7,474 µs` (`-9.4%`)**, lifting decode to **`145.4 tok/s`** (`0K`, `+17.4%` vs stock), **`122.3 tok/s`** (`128K`, `+28.7%` vs stock), and **`114.2 tok/s`** (`1M q4_0`), `0.0000%` PPL, byte-exact! |
 | `0015` (`521b88f`) | Ramp-up command submission (`32 -> 160 -> 400` dispatches) + Dual-Tile Load-Overlapped Routed MoE `IQ4_XS` GLU (`rows=2`, `47` VGPRs, `100%` Wave64 occ, Waitcnt `238 -> 123`, `790 -> 701 µs`) + 2×-Wave `Q6_K_HC_PRE` (`57` VGPRs, `100%` Wave32 occ, Waitcnt `49 -> 25`, `407 -> 386 µs`): smashes **`151.1 tok/s`** (`0K`, **`+22.0%`** vs stock), **`127.8 tok/s`** (`128K`, **`+34.5%`** vs stock), and **`117.8 tok/s`** (`1M q4_0`, **`2.38×`** pre-0005), `0.0000%` PPL, byte-exact! |
+| `0016` (`830b33f`) | Fused MoE Router + TopK (`MUL_MAT_TOPK_MOE`, `51` VGPRs, `0` spills, `0 B` LDS, `-40` dispatches, `482.6 -> 337.1 µs`) + fast stateless CPU `record`/`elide` (empty-view fast-skip, integer-range hazard tracking, single-pass elision candidate collection): cuts `1M` dispatches to **`1,198`** (`-630` vs `0011`) and lifts decode to **`154.7 tok/s`** (`0K`, **`+24.9%`** vs stock) and **`129.7 tok/s`** (`128K`, **`+36.5%`** vs stock), `0.0000%` PPL, byte-exact! |
 
-**Current Verified Numbers (`0001–0015`, ALL `ncmoe = 0` via `--qsa-kv-host`):**
-- **Prefill:** `53K (256K ctx)` **`2,780 tok/s`** (`+47.9%` vs stock `1,880`), `128K` **`2,544 tok/s`** (**`3.26×`** stock `781`), `200K` **`2,242 tok/s`** (**`3.61×`** stock `622`), `512K` **`2,621 tok/s`**, `1M q4_0` **`2,623–2,626 tok/s`** (**`2.29×`** pre-0005), `1M Q8_0` **`2,263–2,313 tok/s`**.
-- **Decode:** `0K Base` **`151.1 tok/s`** (`+22.0%` vs stock `123.9`), `128K Base` **`127.8 tok/s`** (`+34.5%` vs stock `95.0`), `256K Q8 KV` **`113.5 tok/s`** (`19.5 GiB`), `512K q4` **`117.3 tok/s`** (`19.9 GiB`), `1M q4 / Q8 KV` **`117.8 / 105.8 tok/s`** (`20.9 GiB`, `2.38×` pre-0005), **Code Fixed MTP-2** **`164.4 tok/s`** (`154.8 tok/s` think+code w/ syskv), **Looped `T=2` / `T=3` (`128K`–`512K`)** **`97.0 / 77.1 tok/s`** (`62.9` @ `512K`, **`121.5 tok/s`** `T=3 + MTP-2`), **Multi-Agent `4×` (`256K`/`512K`/`1M`)** **`322.2 / 317.9 / 300.2 tok/s` agg** (`19.3–21.0 GiB`).
+**Current Verified Numbers (`0001–0016`, ALL `ncmoe = 0` via `--qsa-kv-host`):**
+- **Prefill:** `53K (256K ctx)` **`2,780 tok/s`** (`+47.9%` vs stock `1,880`), `128K` **`2,544 tok/s`** (**`3.26×`** stock `781`), `200K` **`2,242 tok/s`** (**`3.61×`** stock `622`), `512K` **`2,621 tok/s`**, `1M q4_0` **`2,621–2,626 tok/s`** (**`2.29×`** pre-0005), `1M Q8_0` **`2,263–2,313 tok/s`**.
+- **Decode:** `0K Base` **`154.7 tok/s`** (`+24.9%` vs stock `123.9`), `128K Base` **`129.7 tok/s`** (`+36.5%` vs stock `95.0`), `256K Q8 KV` **`113.5 tok/s`** (`19.5 GiB`), `512K q4` **`117.3 tok/s`** (`19.9 GiB`), `1M q4 / Q8 KV` **`116.4–117.8 / 105.8 tok/s`** (`20.9 GiB`, `2.38×` pre-0005), **Code Fixed MTP-2** **`164.4 tok/s`** (`154.8 tok/s` think+code w/ syskv), **Looped `T=2` / `T=3` (`128K`–`512K`)** **`97.0 / 77.1 tok/s`** (`62.9` @ `512K`, **`121.5 tok/s`** `T=3 + MTP-2`), **Multi-Agent `4×` (`256K`/`512K`/`1M`)** **`322.2 / 317.9 / 300.2 tok/s` agg** (`19.3–21.0 GiB`).
 - **Parity & ISA:** PPL `2.039 vs 2.039` (`0.0000%` delta; `+0.17%` at 24K long-ctx PPL), byte-exact Base/MTP-2/MTP-3 decode, 53K needle `0x7900XTX_A3B_42` recalled at `53K / 256K / 512K / 1M` and `128K–512K Looped T=3`, `VGPR_SPILLS=0`, `SCRATCH_MEM=0`.
 
 ### Known Dead Ends / Reverted Experiments (Do NOT Retry)
@@ -101,7 +102,7 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 |---|---|---|
 | `llama.cpp/` | Separate git repo (`rdna3-qwen4-opt` off `0570c97`) | **NEVER push to `ggml-org/llama.cpp`** — export commits to `patches/` instead |
 | `llama.cpp/build/` | Ninja/CMake build dir (`bin/`, `vulkan-shaders.spv/`) | Rebuild via `cmd /c "scripts\env.cmd && cmake --build llama.cpp\build --parallel"` (`llvm-mingw` needs `-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000000`) |
-| `patches/` | Exported `git format-patch` series (`0001..0015`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
+| `patches/` | Exported `git format-patch` series (`0001..0016`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
 | `bin-stock/` | Untouched stock reference binaries (`0570c97`) | **READ-ONLY — NEVER overwrite or modify** |
 | `models/` | Local GGUF weights + `Q8_0` Engram PLE + `dflash2` Q8_0 (gitignored) | Read-only |
 | `bench_data/` | Deterministic coding prompts, PPL corpus, 53K sparse needle | Read-only reference inputs |

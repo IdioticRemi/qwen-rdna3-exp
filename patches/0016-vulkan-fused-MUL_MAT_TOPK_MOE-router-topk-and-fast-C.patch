@@ -1,0 +1,804 @@
+From 830b33f0aefe477905b2eecf360bc2574f07f7fa Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Sun, 6 Dec 2026 20:17:35 +0100
+Subject: [PATCH 16/16] vulkan: fused MUL_MAT_TOPK_MOE router+topk and fast CPU
+ graph record/elide
+
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  11 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  19 +-
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 287 +++++++++++++++---
+ .../mul_mat_vec_topk_moe_f32.comp             | 195 ++++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   1 +
+ 5 files changed, 461 insertions(+), 52 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_topk_moe_f32.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 1ca81ac..ce2b9f2 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -572,6 +572,17 @@ struct vk_op_topk_moe_push_constants {
+     float output_bias;
+ };
+ 
++// mul_mat_vec_topk_moe_f32.comp: one-token F32 router mat-vec + TOPK_MOE_EARLY_SOFTMAX_NORM
++struct vk_op_mul_mat_vec_topk_moe_push_constants {
++    uint32_t ncols;
++    uint32_t n_expert_used;
++    float clamp_min;
++    float clamp_max;
++    float norm_bias;
++    float output_scale;
++    float output_bias;
++};
++
+ struct vk_op_add_id_push_constants {
+     uint32_t ne0;
+     uint32_t ne1;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 5fc44d8..cb778d9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1135,6 +1135,8 @@ struct vk_device_struct {
+ 
+     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
+     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
++    // one-token F32 router mat-vec + TOPK_MOE_EARLY_SOFTMAX_NORM (256 experts, Wave64)
++    vk_pipeline pipeline_mul_mat_vec_topk_moe_f32;
+ 
+     std::vector<vk_pipeline_ref> all_pipelines;
+ 
+@@ -1433,6 +1435,9 @@ struct ggml_backend_vk_context {
+     ggml_vk_garbage_collector gc;
+     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
+     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
++    // logits + ticket counter of the fused router TopK, see mul_mat_vec_topk_moe_f32.comp
++    vk_buffer topk_moe_scratch;
++    bool topk_moe_scratch_need_sync {};
+     vk::Fence fence, almost_ready_fence;
+     bool submit_pending {};
+     bool almost_ready_fence_pending {};
+@@ -1450,8 +1455,18 @@ struct ggml_backend_vk_context {
+     bool prealloc_y_last_k_padded {};
+ 
+     // Track which nodes have been used since the last sync, and whether they were written to
+-    std::vector<const ggml_tensor *> unsynced_nodes_written;
+-    std::vector<const ggml_tensor *> unsynced_nodes_read;
++    // memory ranges written/read since the last barrier, resolved once when recorded
++    // (buffer, offset and size of a tensor do not change while the graph is recorded)
++    struct vk_hazard_range {
++        const void * buf;
++        size_t base;
++        size_t size;
++    };
++    std::vector<vk_hazard_range> unsynced_nodes_written;
++    std::vector<vk_hazard_range> unsynced_nodes_read;
++    // node indices per op, collected once per graph for the elision passes
++    std::vector<int> elide_cand_li, elide_cand_gdn, elide_cand_rms_norm, elide_cand_hc_pre,
++                     elide_cand_mul_mat, elide_cand_glu, elide_cand_add, elide_cand_soft_max;
+     // Track which prealloc buffers have pending reads that need to be synchronized.
+     // These are checked before writing to the buffer (and call ggml_vk_sync_buffers if set),
+     // and set to true after the buffer contents are consumed.
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 2aee979..bb05504 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1215,6 +1215,9 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
+ 
+     if (ctx) {
+         ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
++        if (!transfer_queue) {
++            ctx->topk_moe_scratch_need_sync = false;
++        }
+     }
+ 
+     subctx->s->buffer->buf.pipelineBarrier(
+@@ -4910,6 +4913,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             ggml_vk_create_pipeline2(device, device->pipeline_topk_moe[i][use_push], "topk_moe_f32_"+std::to_string(i), topk_moe_f32_len, topk_moe_f32_data, "main", 4, sizeof(vk_op_topk_moe_push_constants), {1, 1, 1}, {device->subgroup_size, 1u<<i, use_push}, 1, true, true, device->subgroup_size);
+         }
+     }
++    // The fused router publishes its logits through a queue-family scope atomic ticket, so it needs the
++    // Vulkan memory model (not the availability/visibility chains feature, which AMD does not expose).
++    if (device->architecture == AMD_RDNA3 && device->subgroup_size == 64 &&
++        device->subgroup_arithmetic && device->subgroup_shuffle && device->subgroup_ballot &&
++        device->subgroup_require_full_support && device->vulkan_memory_model) {
++        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_topk_moe_f32, "mul_mat_vec_topk_moe_f32",
++                                mul_mat_vec_topk_moe_f32_len, mul_mat_vec_topk_moe_f32_data, "main", 5,
++                                sizeof(vk_op_mul_mat_vec_topk_moe_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
++    }
+ 
+     // Drop compile_mutex so other threads can walk while we compile.
+     compile_lock.unlock();
+@@ -13794,15 +13806,6 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
+ 
+     GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_experts);
+ 
+-    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, nullptr, nullptr, nullptr, cgraph->nodes[node_idx], GGML_OP_SOFT_MAX);
+-
+-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+-
+-    vk_subbuffer logits_buf = ggml_vk_tensor_subbuffer(ctx, logits);
+-    vk_subbuffer bias_buf = ggml_vk_tensor_subbuffer(ctx, bias);
+-    vk_subbuffer weights_buf = ggml_vk_tensor_subbuffer(ctx, weights);
+-    vk_subbuffer ids_buf = ggml_vk_tensor_subbuffer(ctx, ids);
+-
+     vk_op_topk_moe_push_constants pc {};
+     pc.n_rows = n_rows;
+     pc.n_experts_push = n_experts;
+@@ -13845,6 +13848,41 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
+ 
+     GGML_ASSERT(n_expert_used <= n_experts);
+ 
++    const vk_subbuffer weights_buf = ggml_vk_tensor_subbuffer(ctx, weights);
++    const vk_subbuffer ids_buf = ggml_vk_tensor_subbuffer(ctx, ids);
++
++    // the router MUL_MAT was elided: run its mat-vec in the same dispatch, reading w and x
++    const auto & router_inputs = ctx->node_delayed_inputs[node_idx];
++    if (mode == TOPK_MOE_EARLY_SOFTMAX_NORM && router_inputs[0]) {
++        GGML_ASSERT(n_rows == 1 && n_experts == 256 && ctx->device->pipeline_mul_mat_vec_topk_moe_f32);
++        if (!ctx->topk_moe_scratch) {
++            // 256 logits + the ticket counter, which must start at 0
++            constexpr size_t scratch_bytes = 256 * sizeof(float) + 64;
++            ctx->topk_moe_scratch = ggml_vk_create_buffer_device(ctx->device, scratch_bytes);
++            subctx->s->buffer->buf.fillBuffer(ctx->topk_moe_scratch->buffer, 0, scratch_bytes, 0);
++            ggml_vk_sync_buffers(ctx, subctx);
++        }
++
++        vk_pipeline pipeline = ctx->device->pipeline_mul_mat_vec_topk_moe_f32;
++        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++        const vk_op_mul_mat_vec_topk_moe_push_constants router_pc = {
++            (uint32_t) router_inputs[1]->ne[0], pc.n_expert_used, pc.clamp_min, pc.clamp_max,
++            pc.norm_bias, pc.output_scale, pc.output_bias,
++        };
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++                                 { ggml_vk_tensor_subbuffer(ctx, router_inputs[0]), ggml_vk_tensor_subbuffer(ctx, router_inputs[1]),
++                                   weights_buf, ids_buf, vk_subbuffer{ ctx->topk_moe_scratch, 0, ctx->topk_moe_scratch->size } },
++                                 router_pc, { 256 / 4, 1, 1 });
++        // the next fused router reuses the scratch logits and counter
++        ctx->topk_moe_scratch_need_sync = true;
++        return;
++    }
++
++    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, nullptr, nullptr, nullptr, cgraph->nodes[node_idx], GGML_OP_SOFT_MAX);
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    const vk_subbuffer logits_buf = ggml_vk_tensor_subbuffer(ctx, logits);
++    const vk_subbuffer bias_buf = ggml_vk_tensor_subbuffer(ctx, bias);
++
+     const uint32_t rows_per_block = 4;
+     std::array<uint32_t, 3> elements = { CEIL_DIV(n_rows, rows_per_block), 1, 1 };
+ 
+@@ -14909,32 +14947,31 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+         // there is no auxiliary memory use, it shouldn't be necessary to call ggml_vk_sync_buffers
+         // outside of this logic. When a node uses one of the prealloc buffers for something like
+         // dequantization or split_k, additional synchronization is needed between those passes.
+-        bool need_sync = false;
++        // A fused router TopK reuses the scratch logits and ticket counter of the previous one.
++        bool need_sync = node->op == GGML_OP_SOFT_MAX && delayed_inputs[0] && ctx->topk_moe_scratch_need_sync;
+ 
+         // Check whether "node" requires synchronization. The node requires synchronization if it
+         // overlaps in memory with another unsynchronized node and at least one of them is a write.
+         // Destination nodes are checked against both the written/read lists. Source nodes are only
+         // checked against the written list. Two nodes overlap in memory if they come from the same
+         // buffer and the tensor or view ranges overlap.
+-        auto const &overlaps_unsynced = [&](const ggml_tensor *node, const std::vector<const ggml_tensor *> &unsynced_nodes) -> bool {
++        // The unsynced lists hold resolved (buffer, offset, size) ranges, so a check is integer compares
++        // instead of a shared_ptr copy, a view_src lookup and a ggml_nbytes per listed tensor.
++        using hazard_range = ggml_backend_vk_context::vk_hazard_range;
++        auto const range_of = [](const ggml_tensor * t) -> hazard_range {
++            const auto * buf_ctx = (const ggml_backend_vk_buffer_context *)t->buffer->context;
++            return { buf_ctx->dev_buffer.get(), vk_tensor_offset(t) + t->view_offs, ggml_nbytes(t) };
++        };
++        auto const &overlaps_unsynced = [&](const ggml_tensor *node, const std::vector<hazard_range> &unsynced_nodes) -> bool {
+             if (unsynced_nodes.size() == 0) {
+                 return false;
+             }
+-            auto n_base = vk_tensor_offset(node) + node->view_offs;
+-            auto n_size = ggml_nbytes(node);
+-            ggml_backend_vk_buffer_context * a_buf_ctx = (ggml_backend_vk_buffer_context *)node->buffer->context;
+-            vk_buffer a_buf = a_buf_ctx->dev_buffer;
+-            for (auto &other : unsynced_nodes) {
+-                ggml_backend_vk_buffer_context * o_buf_ctx = (ggml_backend_vk_buffer_context *)other->buffer->context;
+-                vk_buffer o_buf = o_buf_ctx->dev_buffer;
+-                if (a_buf == o_buf) {
+-                    auto o_base = vk_tensor_offset(other) + other->view_offs;
+-                    auto o_size = ggml_nbytes(other);
+-
+-                    if ((o_base <= n_base && n_base < o_base + o_size) ||
+-                        (n_base <= o_base && o_base < n_base + n_size)) {
+-                        return true;
+-                    }
++            const hazard_range n = range_of(node);
++            for (const hazard_range & o : unsynced_nodes) {
++                if (o.buf == n.buf &&
++                    ((o.base <= n.base && n.base < o.base + o.size) ||
++                     (n.base <= o.base && o.base < n.base + n.size))) {
++                    return true;
+                 }
+             }
+             return false;
+@@ -15014,18 +15051,18 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+             }
+         }
+         if (get_rows) {
+-            ctx->unsynced_nodes_read.push_back(get_rows->src[0]);
+-            ctx->unsynced_nodes_read.push_back(get_rows->src[1]);
++            ctx->unsynced_nodes_read.push_back(range_of(get_rows->src[0]));
++            ctx->unsynced_nodes_read.push_back(range_of(get_rows->src[1]));
+         }
+         if (state_cpy) {
+-            ctx->unsynced_nodes_written.push_back(state_cpy);
++            ctx->unsynced_nodes_written.push_back(range_of(state_cpy));
+         }
+         if (fused_src) {
+-            ctx->unsynced_nodes_read.push_back(fused_src);
++            ctx->unsynced_nodes_read.push_back(range_of(fused_src));
+         }
+         for (const ggml_tensor * raw : gdn_fuse_raw) {
+             if (raw) {
+-                ctx->unsynced_nodes_read.push_back(raw);
++                ctx->unsynced_nodes_read.push_back(range_of(raw));
+             }
+         }
+         // Add all fused nodes to the unsynchronized lists.
+@@ -15033,12 +15070,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
+             // Multiple outputs could be written, e.g. in topk_moe. Add them all to the list.
+             if (ctx->fused_ops_write_mask & (1 << i)) {
+-                ctx->unsynced_nodes_written.push_back(cur_node);
++                ctx->unsynced_nodes_written.push_back(range_of(cur_node));
+             }
+             if (i == 0 && delayed_inputs[0]) {
+                 for (const ggml_tensor * raw : delayed_inputs) {
+                     if (raw) {
+-                        ctx->unsynced_nodes_read.push_back(raw);
++                        ctx->unsynced_nodes_read.push_back(range_of(raw));
+                     }
+                 }
+                 continue;
+@@ -15047,7 +15084,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+                 if (!cur_node->src[j]) {
+                     continue;
+                 }
+-                ctx->unsynced_nodes_read.push_back(cur_node->src[j]);
++                ctx->unsynced_nodes_read.push_back(range_of(cur_node->src[j]));
+             }
+         }
+     }
+@@ -15644,6 +15681,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     ggml_vk_destroy_buffer(ctx->prealloc_y);
+     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
+     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
++    ggml_vk_destroy_buffer(ctx->topk_moe_scratch);
+     ggml_vk_destroy_buffer(ctx->sync_staging);
+ 
+     ctx->prealloc_y_last_pipeline_used = nullptr;
+@@ -16885,6 +16923,34 @@ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_
+     return true;
+ }
+ 
++static bool ggml_vk_can_fuse_early_topk_moe_norm(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i) {
++    return ggml_can_fuse_subgraph(cgraph, i, ggml_vk_topk_moe_norm_pattern(cgraph, i, TOPK_MOE_EARLY_SOFTMAX_NORM), { i + 3, i + 9 }) &&
++           ggml_check_edges(cgraph, i, topk_moe_early_softmax_norm_edges) &&
++           ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_EARLY_SOFTMAX_NORM);
++}
++
++// trailing scale after the top-k weights (deepseek2, nemotron3 nano), last is the index of the weights node
++static bool ggml_vk_topk_moe_has_fusible_scale(const ggml_cgraph * cgraph, int last) {
++    return ggml_can_fuse_subgraph(cgraph, last - 1, { GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_SCALE }, { last + 1 }) ||
++           ggml_can_fuse_subgraph(cgraph, last, { GGML_OP_GET_ROWS, GGML_OP_SCALE }, { last + 1 });
++}
++
++// one-token F32 router mat-vec [n_embd] x [n_embd, 256] that mul_mat_vec_topk_moe_f32.comp reproduces
++static bool ggml_vk_is_f32_topk_moe_router(const ggml_tensor * logits) {
++    if (logits->op != GGML_OP_MUL_MAT || logits->src[2] || logits->type != GGML_TYPE_F32 ||
++        ggml_get_op_params_i32(logits, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
++        logits->ne[0] != 256 || ggml_nrows(logits) != 1 ||
++        (logits->flags & (GGML_TENSOR_FLAG_COMPUTE | GGML_TENSOR_FLAG_OUTPUT)) != GGML_TENSOR_FLAG_COMPUTE) {
++        return false;
++    }
++    const ggml_tensor * w = logits->src[0];
++    const ggml_tensor * x = logits->src[1];
++    return w->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
++           ggml_is_contiguous(w) && ggml_is_contiguous(x) &&
++           w->ne[0] == x->ne[0] && w->ne[0] > 0 && w->ne[0] % 256 == 0 &&
++           w->ne[1] == 256 && w->ne[2] == 1 && w->ne[3] == 1 && ggml_nrows(x) == 1;
++}
++
+ static bool ggml_vk_match_ops(const struct ggml_cgraph * cgraph, int node_idx,
+                               const std::initializer_list<ggml_op> & ops) {
+     if (node_idx + (int) ops.size() > cgraph->n_nodes) {
+@@ -17249,10 +17315,36 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         return ggml_bitset_get(cgraph->visited_hash_set.used, pos) ? cgraph->use_counts[pos] : 0;
+     };
+ 
++    // The elision passes below each look at one op. Collect the node indices per op in one walk over the
++    // graph, so each pass visits only its candidates, in the same ascending order as a full scan.
++    ctx->elide_cand_li.clear();
++    ctx->elide_cand_gdn.clear();
++    ctx->elide_cand_rms_norm.clear();
++    ctx->elide_cand_hc_pre.clear();
++    ctx->elide_cand_mul_mat.clear();
++    ctx->elide_cand_glu.clear();
++    ctx->elide_cand_add.clear();
++    ctx->elide_cand_soft_max.clear();
++    if (!ctx->device->disable_fusion) {
++        for (int i = 0; i < cgraph->n_nodes; i++) {
++            switch (cgraph->nodes[i]->op) {
++                case GGML_OP_LIGHTNING_INDEXER: ctx->elide_cand_li.push_back(i);       break;
++                case GGML_OP_GATED_DELTA_NET:   ctx->elide_cand_gdn.push_back(i);      break;
++                case GGML_OP_RMS_NORM:          ctx->elide_cand_rms_norm.push_back(i); break;
++                case GGML_OP_DSV4_HC_PRE:       ctx->elide_cand_hc_pre.push_back(i);   break;
++                case GGML_OP_MUL_MAT:           ctx->elide_cand_mul_mat.push_back(i);  break;
++                case GGML_OP_GLU:               ctx->elide_cand_glu.push_back(i);      break;
++                case GGML_OP_ADD:               ctx->elide_cand_add.push_back(i);      break;
++                case GGML_OP_SOFT_MAX:          ctx->elide_cand_soft_max.push_back(i); break;
++                default: break;
++            }
++        }
++    }
++
+     // a GET_ROWS whose only reader is a lightning indexer that gathers the rows itself does not need to run
+     ctx->elided_get_rows.clear();
+     if (!ctx->device->disable_fusion) {
+-        for (int i = 0; i < cgraph->n_nodes; i++) {
++        for (int i : ctx->elide_cand_li) {
+             const ggml_tensor * node = cgraph->nodes[i];
+             if (node->op != GGML_OP_LIGHTNING_INDEXER) {
+                 continue;
+@@ -17318,7 +17410,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             return can_delay_read(first, consumer, raw);
+         };
+ 
+-        for (int i = 0; i < last_node; i++) {
++        for (int i : ctx->elide_cand_gdn) {
++            if (i >= last_node) {
++                break;
++            }
+             ggml_tensor * gdn = cgraph->nodes[i];
+             if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || !gdn->buffer ||
+                 (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+@@ -17397,7 +17492,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         // an input with another reader (the replay stores k, beta and g) keeps its producers.
+         if (ctx->device->pipeline_gated_delta_net_fuse[0]) {
+             std::vector<int> gdn_elide;
+-            for (int i = 0; i < last_node; i++) {
++            for (int i : ctx->elide_cand_gdn) {
++                if (i >= last_node) {
++                    break;
++                }
+                 ggml_tensor * gdn = cgraph->nodes[i];
+                 if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || !vk_buf(gdn) || ctx->node_elided[i] ||
+                     ggml_get_op_params_i32(gdn, 0) != 1) {
+@@ -17507,7 +17605,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         }
+ 
+         // rms_norm(a)*w*sigmoid(x) in one dispatch, the sigmoid node does not run
+-        for (int i = 0; i + 2 < last_node; i++) {
++        for (int i : ctx->elide_cand_rms_norm) {
++            if (i + 2 >= last_node) {
++                break;
++            }
+             ggml_tensor * rms = cgraph->nodes[i];
+             if (rms->op != GGML_OP_RMS_NORM || ctx->node_elided[i] || ctx->node_elided[i + 1] || ctx->node_elided[i + 2] ||
+                 rms->type != GGML_TYPE_F32 || !ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
+@@ -17536,7 +17637,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         // the mat-vec, the sigmoid and the stream mean, the silu and MUL_MAT nodes do not run.
+         // Before the Q6_K silu pass below, which then keeps the other Q6_K x silu(x) mat-vecs.
+         if (ctx->device->pipeline_mul_mat_vec_q6_k_hc_pre) {
+-            for (int i = 0; i < last_node; i++) {
++            for (int i : ctx->elide_cand_hc_pre) {
++                if (i >= last_node) {
++                    break;
++                }
+                 ggml_tensor * pre = cgraph->nodes[i];
+                 if (pre->op != GGML_OP_DSV4_HC_PRE || ctx->node_elided[i] || ggml_get_op_params_i32(pre, 1) == 0 ||
+                     pre->type != GGML_TYPE_F32 || !vk_buf(pre) || !ggml_is_contiguous(pre)) {
+@@ -17583,7 +17687,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+         // Q6_K x silu(x) with K = 256: the short Q6_K mat-vec does the silu, the silu node does not run
+         if (ctx->device->pipeline_mat_vec_q6_k_short_silu) {
+-            for (int i = 0; i < last_node; i++) {
++            for (int i : ctx->elide_cand_mul_mat) {
++                if (i >= last_node) {
++                    break;
++                }
+                 ggml_tensor * mm = cgraph->nodes[i];
+                 if (mm->op != GGML_OP_MUL_MAT || mm->src[2] != nullptr || mm->type != GGML_TYPE_F32 || ctx->node_elided[i] ||
+                     mm->src[0]->type != GGML_TYPE_Q6_K || !ggml_is_contiguous(mm->src[0]) || mm->src[0]->ne[0] != 256 ||
+@@ -17612,7 +17719,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         };
+ 
+         if (ctx->device->pipeline_mul_mat_vec_id_iq4_xs_q8_1_glu && ctx->device->mmvq_mode != -1) {
+-            for (int i = 0; i <= last_node; ++i) {
++            for (int i : ctx->elide_cand_glu) {
++                if (i > last_node) {
++                    break;
++                }
+                 const ggml_tensor * glu = cgraph->nodes[i];
+                 if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+                     ggml_get_op_params_i32(glu, 1) != 0 || !glu->src[1] ||
+@@ -17685,7 +17795,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+         // shared-expert Q8_0 gate/up + swiglu on the F32 activation path
+         if (ctx->device->pipeline_mul_mat_vec_q8_0_f32_glu) {
+-            for (int i = 0; i <= last_node; ++i) {
++            for (int i : ctx->elide_cand_glu) {
++                if (i > last_node) {
++                    break;
++                }
+                 const ggml_tensor * glu = cgraph->nodes[i];
+                 if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+                     ggml_get_op_params_i32(glu, 1) != 0 || !glu->src[1] ||
+@@ -17740,7 +17853,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         }
+ 
+         if (ctx->device->pipeline_sigmoid_mul_add) {
+-            for (int i = 0; i <= last_node; ++i) {
++            for (int i : ctx->elide_cand_add) {
++                if (i > last_node) {
++                    break;
++                }
+                 const ggml_tensor * add = cgraph->nodes[i];
+                 if (add->op != GGML_OP_ADD || add->src[1]->op != GGML_OP_MUL ||
+                     !(add->flags & GGML_TENSOR_FLAG_COMPUTE) || ctx->node_elided[i] ||
+@@ -17796,6 +17912,58 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->node_delayed_inputs[i] = { a, b, x, nullptr };
+             }
+         }
++
++        // MoE router: the F32 mat-vec producing the 256 logits runs in the TOPK_MOE_EARLY_SOFTMAX_NORM dispatch.
++        // The logits are never written or read (the shader keeps them in a scratch buffer), so their memory,
++        // which the allocator may hand to the ids or weights, is not checked. The fused dispatch reads w and x
++        // while it writes the ids and weights, so those must not overlap.
++        if (ctx->device->pipeline_mul_mat_vec_topk_moe_f32) {
++            for (int i : ctx->elide_cand_soft_max) {
++                if (i >= last_node) {
++                    break;
++                }
++                if (i < 1) {
++                    continue;
++                }
++                const ggml_tensor * softmax = cgraph->nodes[i];
++                if (softmax->op != GGML_OP_SOFT_MAX || ctx->node_elided[i] || ctx->node_delayed_inputs[i][0] ||
++                    !ggml_vk_is_f32_topk_moe_router(softmax->src[0]) ||
++                    !ggml_vk_can_fuse_early_topk_moe_norm(ctx, cgraph, i)) {
++                    continue;
++                }
++                const ggml_tensor * logits = softmax->src[0];
++                const ggml_tensor * w = logits->src[0];
++                const ggml_tensor * x = logits->src[1];
++                const bool scale = ggml_vk_topk_moe_has_fusible_scale(cgraph, i + 9);
++                const int end = i + 9 + (scale ? 1 : 0);
++                if (end > last_node) {
++                    continue;
++                }
++                const ggml_tensor * weights = cgraph->nodes[end];
++                const ggml_tensor * ids = cgraph->nodes[i + 3];
++                // vec4 reads of w and x from the binding start, as the aligned F32 mat-vec does
++                if (!binding_ok(w) || !binding_ok(x) || !binding_ok(weights) || !binding_ok(ids) ||
++                    weights->type != GGML_TYPE_F32 || !ggml_is_contiguous(weights) ||
++                    weights->ne[0] != 1 || ggml_nrows(weights) != weights->ne[1] ||
++                    ids->type != GGML_TYPE_I32 || ids->ne[0] != weights->ne[1] || ids->ne[0] < 1 || ids->ne[0] > 256 ||
++                    ggml_nrows(ids) != 1 || ids->nb[0] != sizeof(int32_t) || ids->nb[1] != 256 * sizeof(int32_t) ||
++                    !can_elide(i, { logits }, x) || !can_delay_read(idxs[0], i, w)) {
++                    continue;
++                }
++                bool conflict = ggml_vk_tensors_overlap(weights, ids);
++                for (const ggml_tensor * raw : { w, x }) {
++                    conflict = conflict || ggml_vk_tensors_overlap(weights, raw) || ggml_vk_tensors_overlap(ids, raw);
++                }
++                for (int j = i; j <= end && !conflict; ++j) {
++                    conflict = ctx->node_elided[j] || ctx->node_delayed_inputs[j][0];
++                }
++                if (conflict) {
++                    continue;
++                }
++                ctx->node_elided[idxs[0]] = 1;
++                ctx->node_delayed_inputs[i] = { w, x, nullptr, nullptr };
++            }
++        }
+     }
+ 
+     bool first_node_in_batch = true; // true if next node will be first node in a batch
+@@ -17930,6 +18098,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             batch_flops += node_flops;
+         }
+ 
++        // View ops (NONE, RESHAPE, VIEW, PERMUTE, TRANSPOSE), about 3/4 of a decode graph, record nothing:
++        // ggml_vk_build_graph returns false for them and no fusion pattern starts with one, so skip the
++        // ~30 fusion matchers. num_additional_fused_ops and fused_ops_write_mask are already 0 here.
++        if (ggml_op_is_empty(cgraph->nodes[i]->op)) {
++            continue;
++        }
++
+         // op_srcs_fused_elementwise indicates whether an op's srcs all contribute to
+         // the fused result in an elementwise-way. This affects whether the memory for
+         // the src is allowed to overlap the memory for the destination.
+@@ -17944,6 +18119,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_mm_scale = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+         const char *fusion_string {};
++        // the router MUL_MAT was elided for this TopK, see the elision pass
++        const bool fused_router = cgraph->nodes[i]->op == GGML_OP_SOFT_MAX && ctx->node_delayed_inputs[i][0];
+         const ggml_tensor * gated_norm_src = cgraph->nodes[i]->op == GGML_OP_RMS_NORM ? ggml_vk_gated_norm_src(ctx, i) : nullptr;
+         if (gated_norm_src) {
+             // checked when the sigmoid was elided, so it must not be dropped below
+@@ -17957,6 +18134,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         } else if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET && ggml_vk_gdn_pre_fusion(ctx, cgraph->nodes[i])) {
+             // the elided q/k l2 norms, beta sigmoid and gate run in the scan
+             fusion_string = "GDN_PRE";
++        } else if (fused_router) {
++            // pattern, aliasing and the trailing scale were checked when the MUL_MAT was elided, so it must not be dropped below
++            ctx->fused_topk_moe_mode = TOPK_MOE_EARLY_SOFTMAX_NORM;
++            ctx->fused_topk_moe_scale = ggml_vk_topk_moe_has_fusible_scale(cgraph, i + 9);
++            ctx->num_additional_fused_ops = 9 + (ctx->fused_topk_moe_scale ? 1 : 0);
++            // view of argsort writes to memory
++            ctx->fused_ops_write_mask |= 1 << 3;
++            fusion_string = "MUL_MAT_TOPK_MOE";
+         } else if (ctx->node_delayed_inputs[i][0]) {
+             const ggml_tensor * node = cgraph->nodes[i];
+             const bool slot3 = ctx->node_delayed_inputs[i][3] != nullptr;
+@@ -18118,9 +18303,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_topk_qsa = true;
+                 fusion_string = "TOPK_QSA";
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+-            } else if (ggml_can_fuse_subgraph(cgraph, i, ggml_vk_topk_moe_norm_pattern(cgraph, i, TOPK_MOE_EARLY_SOFTMAX_NORM), { i + 3, i + 9 }) &&
+-                       ggml_check_edges(cgraph, i, topk_moe_early_softmax_norm_edges) &&
+-                       ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_EARLY_SOFTMAX_NORM)) {
++            } else if (ggml_vk_can_fuse_early_topk_moe_norm(ctx, cgraph, i)) {
+                 ctx->num_additional_fused_ops = topk_moe_early_softmax_norm<GGML_OP_CLAMP>.size() - 1;
+                 // view of argsort writes to memory
+                 ctx->fused_ops_write_mask |= 1 << 3;
+@@ -18166,8 +18349,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             }
+             if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
+                 // Look for an additional scale op to fuse - occurs in deepseek2 and nemotron3 nano.
+-                if (ggml_can_fuse_subgraph(cgraph, i + ctx->num_additional_fused_ops - 1, { GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_SCALE }, { i + ctx->num_additional_fused_ops + 1 }) ||
+-                    ggml_can_fuse_subgraph(cgraph, i + ctx->num_additional_fused_ops, { GGML_OP_GET_ROWS, GGML_OP_SCALE }, { i + ctx->num_additional_fused_ops + 1 })) {
++                if (ggml_vk_topk_moe_has_fusible_scale(cgraph, i + ctx->num_additional_fused_ops)) {
+                     ctx->fused_topk_moe_scale = true;
+                     ctx->num_additional_fused_ops++;
+                     op_srcs_fused_elementwise[ctx->num_additional_fused_ops] = false;
+@@ -18179,7 +18361,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+         // Check whether fusion would overwrite src operands while they're still in use.
+         // If so, disable fusion.
+-        if (ctx->num_additional_fused_ops && !gated_norm_src) {
++        if (ctx->num_additional_fused_ops && !gated_norm_src && !fused_router) {
+             // There are up to two output nodes - topk_moe has two.
+             uint32_t bits = ctx->fused_ops_write_mask & ~(1 << ctx->num_additional_fused_ops);
+             ggml_tensor *output_nodes[2] {};
+@@ -18355,11 +18537,16 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+ 
+     // Fusions that read an elided producer's input at the consumer need that input
+     // to stay allocated until the consumer: the F32 shared-expert GLU reads the mat-vec
+-    // input x, SIGMOID_DOT_MUL_ADD reads the gate mat-vec input.
++    // input x, SIGMOID_DOT_MUL_ADD reads the gate mat-vec input, the fused router TopK reads the router input.
+     if (params && params->add_alloc_dep && !ctx->device->disable_fusion) {
+         auto const base = [](ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+         for (int i = 0; i < graph->n_nodes; ++i) {
+             ggml_tensor * node = graph->nodes[i];
++            if (ctx->device->pipeline_mul_mat_vec_topk_moe_f32 && node->op == GGML_OP_SOFT_MAX &&
++                ggml_vk_is_f32_topk_moe_router(node->src[0]) && ggml_vk_can_fuse_early_topk_moe_norm(ctx, graph, i)) {
++                const int end = i + 9 + (ggml_vk_topk_moe_has_fusible_scale(graph, i + 9) ? 1 : 0);
++                params->add_alloc_dep(params->user_data, base(node->src[0]->src[1]), graph->nodes[end]);
++            }
+             if (ctx->device->pipeline_mul_mat_vec_q8_0_f32_glu &&
+                 node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU && node->src[1] &&
+                 node->src[0]->op == GGML_OP_MUL_MAT && node->src[1]->op == GGML_OP_MUL_MAT &&
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_topk_moe_f32.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_topk_moe_f32.comp
+new file mode 100644
+index 0000000..e326b9f
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_topk_moe_f32.comp
+@@ -0,0 +1,195 @@
++#version 450
++
++// One-token F32 MoE router mat-vec + early softmax + top-k + weight normalization in one dispatch.
++// Replaces MUL_MAT_VEC f32 (m = 256) followed by topk_moe.comp (TOPK_MOE_EARLY_SOFTMAX_NORM, no bias).
++//
++// Each workgroup (one Wave64) computes 4 router rows and stores them in a scratch buffer. The last
++// workgroup to finish (atomic ticket) runs the softmax / top-k on all 256 logits. No workgroup waits
++// for another one, so no forward-progress guarantee is needed. The ticket counter is reset by the last
++// workgroup, the host zeroes it once when the scratch buffer is created.
++//
++// Bit-exact with the unfused path: the per-lane vec4 dot order matches the aligned F32 mat-vec
++// (mul_mat_vec.comp, iter_aligned_nonquant, 64 lanes, one row per workgroup, subgroupAdd), and the
++// selection matches topk_moe.comp (GATING_FUNC_SOFTMAX, has_bias = 0, with_norm = 1).
++
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_KHR_memory_scope_semantics : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#pragma use_vulkan_memory_model
++
++const uint WARP_SIZE = 64;
++const uint n_experts = 256;
++const uint experts_per_thread = n_experts / WARP_SIZE;
++const uint rows_per_wg = 4;
++const uint n_wgs = n_experts / rows_per_wg;
++const float INFINITY = 1.0 / 0.0;
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter {
++    uint ncols;
++    uint n_expert_used;
++    float clamp_min;
++    float clamp_max;
++    float norm_bias;
++    float output_scale;
++    float output_bias;
++};
++
++layout(binding = 0, std430) readonly buffer Router { vec4 router[]; };
++layout(binding = 1, std430) readonly buffer Cur { vec4 cur[]; };
++layout(binding = 2, std430) writeonly buffer Weights { float weights[]; };
++layout(binding = 3, std430) writeonly buffer Ids { uint ids[]; };
++layout(binding = 4, std430) queuefamilycoherent buffer ScratchLogits {
++    float logits[n_experts];
++    uint done_counter;
++};
++
++void router_dot(const uint lane, const uint row, out float sums[rows_per_wg]) {
++    const uint stride = ncols / 4;
++    [[unroll]] for (uint r = 0; r < rows_per_wg; ++r) {
++        sums[r] = 0.0f;
++    }
++    if (stride == 8 * WARP_SIZE) {
++        // K = 2048: x stays in registers for all 4 rows
++        vec4 cur_v4[8];
++        [[unroll]] for (uint i = 0; i < 8; ++i) {
++            cur_v4[i] = cur[lane + i * WARP_SIZE];
++        }
++        [[unroll]] for (uint r = 0; r < rows_per_wg; ++r) {
++            [[unroll]] for (uint i = 0; i < 8; ++i) {
++                sums[r] += dot(router[(row + r) * stride + lane + i * WARP_SIZE], cur_v4[i]);
++            }
++        }
++    } else {
++        for (uint i = lane; i < stride; i += WARP_SIZE) {
++            const vec4 x = cur[i];
++            [[unroll]] for (uint r = 0; r < rows_per_wg; ++r) {
++                sums[r] += dot(router[(row + r) * stride + i], x);
++            }
++        }
++    }
++    // one scalar subgroupAdd per row, as reduce_result() does in the mat-vec
++    [[unroll]] for (uint r = 0; r < rows_per_wg; ++r) {
++        sums[r] = subgroupAdd(sums[r]);
++    }
++}
++
++// topk_moe.comp softmax_warp_inplace with all 256 experts active
++void softmax_warp_inplace(inout float vals[experts_per_thread]) {
++    float max_val = -INFINITY;
++    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
++        max_val = max(max_val, vals[i]);
++    }
++    max_val = subgroupMax(max_val);
++
++    float sum = 0.0f;
++    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
++        const float val = exp(vals[i] - max_val);
++        vals[i] = val;
++        sum += val;
++    }
++    sum = subgroupAdd(sum);
++
++    const float inv_sum = 1.0f / sum;
++    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
++        vals[i] *= inv_sum;
++    }
++}
++
++void main() {
++    const uint lane = gl_SubgroupInvocationID;
++    const uint row = gl_WorkGroupID.x * rows_per_wg;
++
++    float sums[rows_per_wg];
++    router_dot(lane, row, sums);
++
++    uint ticket = 0;
++    if (lane == 0) {
++        [[unroll]] for (uint r = 0; r < rows_per_wg; ++r) {
++            logits[row + r] = sums[r];
++        }
++        // the RMW chain releases this workgroup's logits and acquires the earlier workgroups' logits
++        ticket = atomicAdd(done_counter, 1u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
++                           gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
++    }
++    if (subgroupBroadcastFirst(ticket) != n_wgs - 1) {
++        return;
++    }
++
++    // last workgroup: share lane 0's acquire with the other lanes before they read the logits
++    controlBarrier(gl_ScopeSubgroup, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
++                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
++    if (lane == 0) {
++        // ready for the next dispatch, which is ordered after this one by a pipeline barrier
++        atomicStore(done_counter, 0u, gl_ScopeQueueFamily, 0, gl_SemanticsRelaxed);
++    }
++
++    float probs[experts_per_thread];
++    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
++        probs[i] = logits[lane + i * WARP_SIZE];
++    }
++    softmax_warp_inplace(probs);
++
++    // no-bias, normalized early-softmax path of topk_moe.comp
++    float selection_probs[experts_per_thread] = probs;
++    float wt_sum = 0.0f;
++    float output_weights[experts_per_thread];
++    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
++        output_weights[i] = 0.0f;
++    }
++
++    for (uint k = 0; k < n_expert_used; ++k) {
++        float max_val = probs[0];
++        float max_val_s = selection_probs[0];
++        uint max_expert = lane;
++
++        [[unroll]] for (uint i = WARP_SIZE; i < n_experts; i += WARP_SIZE) {
++            const uint expert = i + lane;
++            if (selection_probs[i / WARP_SIZE] > max_val_s) {
++                max_val    = probs[i / WARP_SIZE];
++                max_val_s  = selection_probs[i / WARP_SIZE];
++                max_expert = expert;
++            }
++        }
++
++        [[unroll]] for (uint mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
++            const float val    = subgroupShuffleXor(max_val, mask);
++            const float val_s  = subgroupShuffleXor(max_val_s, mask);
++            const uint  expert = subgroupShuffleXor(max_expert, mask);
++            if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
++                max_val    = val;
++                max_val_s  = val_s;
++                max_expert = expert;
++            }
++        }
++
++        if ((k & (WARP_SIZE - 1)) == lane) {
++            output_weights[k / WARP_SIZE] = max_val;
++        }
++
++        if ((max_expert & (WARP_SIZE - 1)) == lane) {
++            selection_probs[max_expert / WARP_SIZE] = -INFINITY;
++            ids[k] = max_expert;
++            wt_sum += max_val;
++        }
++    }
++
++    wt_sum = subgroupAdd(wt_sum);
++    wt_sum = clamp(wt_sum, clamp_min, clamp_max) + norm_bias;
++    const float inv_sum = 1.0f / wt_sum;
++
++    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
++        output_weights[i] *= inv_sum;
++    }
++
++    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
++        const uint idx = i * WARP_SIZE + lane;
++        if (idx < n_expert_used) {
++            weights[idx] = output_scale * output_weights[i] + output_bias;
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 91deeab..9822c57 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1297,6 +1297,7 @@ void process_shaders() {
+     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
+ 
+     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
++    string_to_spv("mul_mat_vec_topk_moe_f32", "mul_mat_vec_topk_moe_f32.comp", {});
+ 
+     for (auto &c : compiles) {
+         c.wait();
+-- 
+2.56.0.windows.4
+

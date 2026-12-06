@@ -23,16 +23,16 @@
 
   <!-- Header -->
   <text x="36" y="48" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="24" font-weight="700">Qwen4-35B-A3B · AMD RX 7900 XTX (RDNA 3 Vulkan)</text>
-  <text x="36" y="72" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13">Patches 0001–0015 · UD-IQ4_XS + Q8_0 Engram PLE · --qsa-kv-host (100% GPU MoE, ncmoe=0) · 0.0000% PPL Delta · 0 Spills</text>
+  <text x="36" y="72" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13">Patches 0001–0016 · UD-IQ4_XS + Q8_0 Engram PLE · --qsa-kv-host (100% GPU MoE, ncmoe=0) · 0.0000% PPL Delta · 0 Spills</text>
   <rect x="970" y="26" width="194" height="32" rx="16" fill="#172554" stroke="#38bdf8" stroke-width="1"/>
-  <text x="1067" y="47" text-anchor="middle" fill="#7dd3fc" font-family="Consolas, monospace" font-size="12" font-weight="700">1,238 dispatches/tok (-590)</text>
+  <text x="1067" y="47" text-anchor="middle" fill="#7dd3fc" font-family="Consolas, monospace" font-size="12" font-weight="700">1,198 dispatches/tok (-630)</text>
 
   <!-- KPI Row -->
   <g transform="translate(36, 94)">
     <rect width="268" height="84" rx="10" fill="#131c2e" stroke="#1e293b"/>
     <text x="16" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="600">PEAK CODE DECODE (MTP-2)</text>
     <text x="16" y="57" fill="#fb923c" font-family="Consolas, monospace" font-size="28" font-weight="700">164.4 tok/s</text>
-    <text x="16" y="74" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11">0K Base: 151.1 t/s (+22%) · 128K: 127.8 t/s (+35%)</text>
+    <text x="16" y="74" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11">0K Base: 154.7 t/s (+25%) · 128K: 129.7 t/s (+37%)</text>
   </g>
   <g transform="translate(322, 94)">
     <rect width="268" height="84" rx="10" fill="#131c2e" stroke="#1e293b"/>
@@ -48,31 +48,31 @@
   </g>
   <g transform="translate(894, 94)">
     <rect width="270" height="84" rx="10" fill="#131c2e" stroke="#1e293b"/>
-    <text x="16" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="600">PATCH 0012–0015 TURBO</text>
-    <text x="16" y="57" fill="#e2e8f0" font-family="Consolas, monospace" font-size="28" font-weight="700">-590 disp</text>
-    <text x="16" y="74" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11">Dual-tile GLU (-89 µs) + Ramp-up Submit</text>
+    <text x="16" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="600">PATCH 0012–0016 TURBO</text>
+    <text x="16" y="57" fill="#e2e8f0" font-family="Consolas, monospace" font-size="28" font-weight="700">-630 disp</text>
+    <text x="16" y="74" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11">Fused MoE Router+TopK + Fast CPU Record</text>
   </g>
 
   <!-- Left Panel: Decode Throughput -->
   <rect x="36" y="198" width="554" height="392" rx="12" fill="#0f172a" stroke="#1e293b"/>
   <text x="56" y="228" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">Decode Throughput (tok/s · Higher is Better)</text>
-  <text x="56" y="246" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11">Gray = Stock / Pre-0005 Baseline · Colored = Custom RDNA 3 (Patches 0001–0015)</text>
+  <text x="56" y="246" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11">Gray = Stock / Pre-0005 Baseline · Colored = Custom RDNA 3 (Patches 0001–0016)</text>
 
   <!-- Bars Left (scale: max 175 tok/s -> 262px -> 1.50px per tok/s, x=212..474, labels x+6 up to 580) -->
   <g font-family="Segoe UI, Arial, sans-serif" font-size="12">
     <!-- 0K Base -->
-    <text x="56" y="278" fill="#cbd5e1" font-weight="600">0K Base (tg128, 0015)</text>
+    <text x="56" y="278" fill="#cbd5e1" font-weight="600">0K Base (tg128, 0016)</text>
     <rect x="212" y="264" width="186" height="10" rx="4" fill="#334155"/>
     <text x="404" y="273" fill="#94a3b8" font-family="Consolas, monospace" font-size="11">123.9</text>
-    <rect x="212" y="277" width="227" height="13" rx="4" fill="url(#barAccent)"/>
-    <text x="445" y="288" fill="#fb923c" font-family="Consolas, monospace" font-size="11.5" font-weight="700">151.1 (+22.0%)</text>
+    <rect x="212" y="277" width="232" height="13" rx="4" fill="url(#barAccent)"/>
+    <text x="450" y="288" fill="#fb923c" font-family="Consolas, monospace" font-size="11.5" font-weight="700">154.7 (+24.9%)</text>
 
     <!-- 128K Base -->
-    <text x="56" y="324" fill="#cbd5e1" font-weight="600">128K Base (tg128, 0015)</text>
+    <text x="56" y="324" fill="#cbd5e1" font-weight="600">128K Base (tg128, 0016)</text>
     <rect x="212" y="310" width="143" height="10" rx="4" fill="#334155"/>
     <text x="361" y="319" fill="#94a3b8" font-family="Consolas, monospace" font-size="11">95.0</text>
-    <rect x="212" y="323" width="192" height="13" rx="4" fill="url(#barAccent)"/>
-    <text x="410" y="334" fill="#fb923c" font-family="Consolas, monospace" font-size="11.5" font-weight="700">127.8 (+34.5%)</text>
+    <rect x="212" y="323" width="195" height="13" rx="4" fill="url(#barAccent)"/>
+    <text x="413" y="334" fill="#fb923c" font-family="Consolas, monospace" font-size="11.5" font-weight="700">129.7 (+36.5%)</text>
 
     <!-- 256K Q8_0 -->
     <text x="56" y="370" fill="#cbd5e1" font-weight="600">256K Q8_0 KV (ncmoe=0)</text>
