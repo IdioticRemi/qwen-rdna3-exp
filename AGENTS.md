@@ -54,7 +54,7 @@ Future agents cannot guess these constraints from the scripts alone — treat th
 
 ## Current Optimization State & Verified Baseline
 
-The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 16 patches in `patches/`:
+The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 17 patches in `patches/`:
 
 | Patch / Commit | Key Changes |
 |---|---|
@@ -74,14 +74,17 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 | `0014` (`6ca54c9`) | Dual-output `HC_POST_SIGMOID_RMS_NORM` (`13` VGPRs, `100%` occ, `-78` disp, `658 -> 288 µs`) + F32 `Q8_0` shared-expert `MUL_MAT_VEC_F32_GLU` (0 `Q8_1` barrier, `-80` disp) + `SIGMOID_DOT_MUL_ADD` (`14` VGPRs, `-40` disp): cuts 1M dispatches **`1,427 -> 1,238`** (`-590` vs `0011`) & GPU time **`8,251 -> 7,474 µs` (`-9.4%`)**, lifting decode to **`145.4 tok/s`** (`0K`, `+17.4%` vs stock), **`122.3 tok/s`** (`128K`, `+28.7%` vs stock), and **`114.2 tok/s`** (`1M q4_0`), `0.0000%` PPL, byte-exact! |
 | `0015` (`521b88f`) | Ramp-up command submission (`32 -> 160 -> 400` dispatches) + Dual-Tile Load-Overlapped Routed MoE `IQ4_XS` GLU (`rows=2`, `47` VGPRs, `100%` Wave64 occ, Waitcnt `238 -> 123`, `790 -> 701 µs`) + 2×-Wave `Q6_K_HC_PRE` (`57` VGPRs, `100%` Wave32 occ, Waitcnt `49 -> 25`, `407 -> 386 µs`): smashes **`151.1 tok/s`** (`0K`, **`+22.0%`** vs stock), **`127.8 tok/s`** (`128K`, **`+34.5%`** vs stock), and **`117.8 tok/s`** (`1M q4_0`, **`2.38×`** pre-0005), `0.0000%` PPL, byte-exact! |
 | `0016` (`830b33f`) | Fused MoE Router + TopK (`MUL_MAT_TOPK_MOE`, `51` VGPRs, `0` spills, `0 B` LDS, `-40` dispatches, `482.6 -> 337.1 µs`) + fast stateless CPU `record`/`elide` (empty-view fast-skip, integer-range hazard tracking, single-pass elision candidate collection): cuts `1M` dispatches to **`1,198`** (`-630` vs `0011`) and lifts decode to **`154.7 tok/s`** (`0K`, **`+24.9%`** vs stock) and **`129.7 tok/s`** (`128K`, **`+36.5%`** vs stock), `0.0000%` PPL, byte-exact! |
+| `0017` (`2e73741`) | Fixed-shape `0`-spill RDNA 3 GEMVs (`Q5_K K=2048` `43` VGPRs / Waitcnt `23`, `Q4_K K=512` Wave32 `53` VGPRs / Waitcnt `31`, routed `IQ4_XS` GLU `K=2048` `30` VGPRs / Waitcnt `87`) + hoisted QSA `FILL`s (`-18` disp) + final-head `Q6_K_HC_PRE` (`il >= -1`, `-7` disp) + single-token WDDM submit ramp: cuts `1M` dispatches to **`1,168`** (`-660` vs `0011`), lifts **`1M` prefill to `2,781 tok/s` (`2.42×`)**, **`1M` decode to `119.4 tok/s` (`2.41×`)**, and `draft-mtp` to `160.8` fresh / **`198.5–201.3 tok/s`** edit, `0.0000%` PPL, byte-exact! |
 
-**Current Verified Numbers (`0001–0016`, ALL `ncmoe = 0` via `--qsa-kv-host`):**
-- **Prefill:** `53K (256K ctx)` **`2,780 tok/s`** (`+47.9%` vs stock `1,880`), `128K` **`2,544 tok/s`** (**`3.26×`** stock `781`), `200K` **`2,242 tok/s`** (**`3.61×`** stock `622`), `512K` **`2,621 tok/s`**, `1M q4_0` **`2,621–2,626 tok/s`** (**`2.29×`** pre-0005), `1M Q8_0` **`2,263–2,313 tok/s`**.
-- **Decode:** `0K Base` **`154.7 tok/s`** (`+24.9%` vs stock `123.9`), `128K Base` **`129.7 tok/s`** (`+36.5%` vs stock `95.0`), `256K Q8 KV` **`113.5 tok/s`** (`19.5 GiB`), `512K q4` **`117.3 tok/s`** (`19.9 GiB`), `1M q4 / Q8 KV` **`116.4–117.8 / 105.8 tok/s`** (`20.9 GiB`, `2.38×` pre-0005), **Code Fixed MTP-2** **`164.4 tok/s`** (`154.8 tok/s` think+code w/ syskv), **Looped `T=2` / `T=3` (`128K`–`512K`)** **`97.0 / 77.1 tok/s`** (`62.9` @ `512K`, **`121.5 tok/s`** `T=3 + MTP-2`), **Multi-Agent `4×` (`256K`/`512K`/`1M`)** **`322.2 / 317.9 / 300.2 tok/s` agg** (`19.3–21.0 GiB`).
+**Current Verified Numbers (`0001–0017`, ALL `ncmoe = 0` via `--qsa-kv-host`):**
+- **Prefill:** `53K (256K ctx)` **`2,780 tok/s`** (`+47.9%` vs stock `1,880`), `128K` **`2,544 tok/s`** (**`3.26×`** stock `781`), `200K` **`2,242 tok/s`** (**`3.61×`** stock `622`), `512K` **`2,621 tok/s`**, `1M q4_0` **`2,781 tok/s`** (**`2.42×`** pre-0005), `1M Q8_0` **`2,263–2,313 tok/s`**.
+- **Decode:** `0K Base` **`154.7 tok/s`** (`+24.9%` vs stock `123.9`), `128K Base` **`129.7 tok/s`** (`+36.5%` vs stock `95.0`), `256K Q8 KV` **`113.5 tok/s`** (`19.5 GiB`), `512K q4` **`117.3 tok/s`** (`19.9 GiB`), `1M q4 / Q8 KV` **`119.4 / 105.8 tok/s`** (`20.9 GiB`, **`2.41×`** pre-0005), **Code Fixed MTP-2** **`164.4 tok/s`** (`198.5–201.3 tok/s` refactor edits), **Looped `T=2` / `T=3` (`128K`–`512K`)** **`97.0 / 77.1 tok/s`** (`62.9` @ `512K`, **`121.5 tok/s`** `T=3 + MTP-2`), **Multi-Agent `4×` (`256K`/`512K`/`1M`)** **`322.2 / 317.9 / 300.2 tok/s` agg** (`19.3–21.0 GiB`).
 - **Parity & ISA:** PPL `2.039 vs 2.039` (`0.0000%` delta; `+0.17%` at 24K long-ctx PPL), byte-exact Base/MTP-2/MTP-3 decode, 53K needle `0x7900XTX_A3B_42` recalled at `53K / 256K / 512K / 1M` and `128K–512K Looped T=3`, `VGPR_SPILLS=0`, `SCRATCH_MEM=0`.
 
 ### Known Dead Ends / Reverted Experiments (Do NOT Retry)
 
+- **Same-Queue Infinity Cache `prefetch_touch` / `prefetch_touch_id` (RDNA 3 Vulkan):** Live Gate B (`GGML_VK_PREFETCH_GATE=1`) proved L3 residency is real (`Q5_K` cold `24.25 µs ->` L3-warm `9.13 µs`, `2.65×` / `5,509 GFLOPS/s`), **however** emitting `prefetch_touch` on the same compute queue regressed all 13 tested configs (`141.3–153.6` vs `154.45 tok/s`) because same-queue `vkCmdPipelineBarrier` drains in-flight prefetch waves and extra CP/descriptor dispatches exceed `5–10 µs` trigger windows. True L3 prefetch overlap requires a separate Vulkan async compute queue or fused kernel epilogue.
+- **RDNA 3 `use_default_rows` (`rows=2` vs `rows=4`) for `N=5..8` (`Q5_K`/`Q8_0`/`IQ4_XS`):** Eliminated offline scratch spills, but regressed live multi-token `ngram-mod,draft-mtp` refactor decode (`193.8 -> 153.7 tok/s`) because `rows=4` amortizes `Q8_1` activation loads across 4 output rows.
 - **AMD `DMMV_WG_SIZE_LARGE` (`256` threads) on small-M/large-K (`m <= 512 && k >= 2048`):** Regressed `143.2 -> 142.2` (`0K`) and `121.5 -> 118.9` (`128K`) due to hybrid LDS reduction `barrier()` overhead on AMD Wave64.
 
 - **Shared-expert `Q8_0` `MUL_MAT_VEC_GLU` over `Q8_1`:** In `build_layer_ffn`, `ffn_down_exps` runs between routed MoE and shared-expert projections and overwrites `prealloc_y`; forcing `Q8_0` shared-expert onto `Q8_1` triggers 40 extra `quantize_q8_1` dispatches + pipeline barriers, costing `-3.0 tok/s` vs keeping shared-expert `Q8_0` on F32.
@@ -102,7 +105,7 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 |---|---|---|
 | `llama.cpp/` | Separate git repo (`rdna3-qwen4-opt` off `0570c97`) | **NEVER push to `ggml-org/llama.cpp`** — export commits to `patches/` instead |
 | `llama.cpp/build/` | Ninja/CMake build dir (`bin/`, `vulkan-shaders.spv/`) | Rebuild via `cmd /c "scripts\env.cmd && cmake --build llama.cpp\build --parallel"` (`llvm-mingw` needs `-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000000`) |
-| `patches/` | Exported `git format-patch` series (`0001..0016`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
+| `patches/` | Exported `git format-patch` series (`0001..0017`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
 | `bin-stock/` | Untouched stock reference binaries (`0570c97`) | **READ-ONLY — NEVER overwrite or modify** |
 | `models/` | Local GGUF weights + `Q8_0` Engram PLE + `dflash2` Q8_0 (gitignored) | Read-only |
 | `bench_data/` | Deterministic coding prompts, PPL corpus, 53K sparse needle | Read-only reference inputs |

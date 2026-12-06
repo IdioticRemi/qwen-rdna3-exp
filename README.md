@@ -12,11 +12,11 @@ Custom **AMD RDNA 3 (`gfx1100`) Vulkan compute shader & runtime optimizations** 
 
 ![Qwen4-35B-A3B RDNA 3 Vulkan 128K-1M Benchmark Showcase](assets/benchmark-showcase.svg)
 
-![Qwen4-35B-A3B Optimization Trajectory Across Patches 0001-0016](assets/optimization-trajectory.svg)
+![Qwen4-35B-A3B Optimization Trajectory Across Patches 0001-0017](assets/optimization-trajectory.svg)
 
 ![Qwen4-35B-A3B Multi-Agent Concurrency & Looped-Qwen4 Showcase](assets/multi-agent-showcase.svg)
 
-### Verified Benchmarks (Stock `llama.cpp` `0570c97` / Pre-Opt vs Custom RDNA 3 Patches `0001–0016`)
+### Verified Benchmarks (Stock `llama.cpp` `0570c97` / Pre-Opt vs Custom RDNA 3 Patches `0001–0017`)
 
 All measurements taken on the same RX 7900 XTX (`gfx1100`, Vulkan, Windows 11) with ReBAR enabled, overlay layers disabled, and verified zero WDDM spill:
 
@@ -26,15 +26,15 @@ All measurements taken on the same RX 7900 XTX (`gfx1100`, Vulkan, Windows 11) w
 | **Prompt Prefill (`pp512`)** | `128K` | `q8_0/q4_0`, `ncmoe=0` | `781 tok/s` *(stock)* | **`2,544 tok/s`** | **`3.26×`** |
 | **Prompt Prefill (`pp512`)** | `200K` | `q4_0/q4_0`, `ncmoe=0` | `622 tok/s` *(stock)* | **`2,242 tok/s`** | **`3.61×`** |
 | **Prompt Prefill (`53K` sparse)** | `512K` | `q4_0/q4_0`, `ncmoe=0` (`0013`) | `1,416 tok/s` *(pre-0005)* | **`2,621 tok/s`** | **`+85.1%`** |
-| **Prompt Prefill (`53K` sparse)** | **`1M`** | `q4_0/q4_0`, `ncmoe=0` (`0013`) | `1,147 tok/s` *(pre-0005)* | **`2,598–2,626 tok/s`** | **`2.29×`** |
+| **Prompt Prefill (`53K` sparse)** | **`1M`** | `q4_0/q4_0`, `ncmoe=0` (`0017`) | `1,147 tok/s` *(pre-0005)* | **`2,781 tok/s`** | **`2.42×`** |
 | **Prompt Prefill (`53K` sparse, Q8 KV)** | **`1M`** | **`q8_0/q8_0`**, `ncmoe=0` (`0013`) | — | **`2,263–2,313 tok/s`** | **100% GPU + Q8 KV!** |
 | **Base Decode (`tg128`, `0016`)** | `0K` | `q4_0/q4_0`, `ncmoe=0` | `123.9 tok/s` *(stock)* | **`154.7 tok/s`** | **`+24.9%`** |
 | **Base Decode (`tg128`, `0016`)** | `128K` | `q4_0/q4_0`, `ncmoe=0` | `95.0 tok/s` *(stock)* | **`129.7 tok/s`** | **`+36.5%`** |
 | **Full-GPU Decode (0K / 53K)** | `256K` | `q4_0/q4_0`, `ncmoe=0` | — | **`140+ / 122+ tok/s`** | **100% GPU** |
 | **Q8 KV Decode (`53K`, `0013`)** | `256K` | **`q8_0/q8_0`**, `ncmoe=0` | `85.7 tok/s` *(pre-0005)* | **`113.5 tok/s`** (`19.5 GiB`) | **`+32.4%`** |
 | **Half-Million Decode (`53K`, `0013`)** | `512K` | `q4_0/q4_0`, `ncmoe=0` | `80.3 tok/s` *(pre-0005)* | **`117.3 tok/s`** (`19.9 GiB`) | **`+46.0%`** |
-| **Native 1M Decode (`53K`, q4 / Q8 KV)** | **`1M`** | `ncmoe=0`, `--qsa-kv-host` (`0015`) | `49.6 tok/s` *(pre-0005)* | **`117.8 / 105.8 tok/s`** (`20.9 GiB`) | **`2.38×` (`ncmoe=0`!)** |
-| **Peak Code Decode (Fixed MTP-2)** | `128K` | `q4_0/q4_0`, `#33778` | `141.7 tok/s` *(stock)* | **`164.4 tok/s`** (`19.8 GiB` w/ `0010`) | **`+16.0%`** |
+| **Native 1M Decode (`53K`, q4 / Q8 KV)** | **`1M`** | `ncmoe=0`, `--qsa-kv-host` (`0017`) | `49.6 tok/s` *(pre-0005)* | **`119.4 / 105.8 tok/s`** (`20.9 GiB`) | **`2.41×` (`ncmoe=0`!)** |
+| **Peak Code Decode (Fixed MTP-2)** | `128K` | `q4_0/q4_0`, `#33778` (`0017`) | `141.7 tok/s` *(stock)* | **`164.4 tok/s`** (`198–201` edit) | **`+16.0%`** |
 | **Fixed MTP-3 / DFlash-2 Q8 (`n=3`)** | `128K` | `q4_0/q4_0`, 512 tok | `120.8 tok/s` *(stock)* | **`150.5 / 146.4 tok/s`** | **`+24.6%`** |
 | **Looped-Qwen4 `T=2` / `T=3` (`128K–512K`)** | `128K–512K` | `ncmoe=0`, `--qsa-kv-host` | `56 / 72` eff. layers | **`97.0 / 77.1`** (`62.9` @ `512K`!) | **100% GPU** |
 | **Looped-Qwen4 `T=3` + Fixed MTP-2** | `128K` | `q4_0/q4_0`, `ncmoe=0` | `72` eff. layers, `75%` acc | **`121.5 tok/s`** (thinking) | **`+57.6%` vs base `T=3`** |
@@ -65,7 +65,7 @@ Both launchers (`scripts/start_qwen4_tailnet.cmd` and `scripts/start_qwen4_serve
 | **`max` / `256k`** | **`256K`** | `q4_0/q4_0` | **`ncmoe=0`** (100% GPU) | `~19.5 GiB` | `~36 GB` | **`~2,650 t/s`** | **`~115–134 t/s`** | Full-GPU 256K |
 | **`256k-q8`** | **`256K`** | **`q8_0/q8_0`** (`idx=q4_0`) | **`ncmoe=0`** (100% GPU) | `~19.5 GiB` | `~38 GB` | **`2,326 t/s`** | **`113.5 t/s`** | Zero-KV-quant 256K at 100% GPU |
 | **`512k`** | **`512K`** | `q4_0/q4_0` | **`ncmoe=0`** (100% GPU) | `~19.9 GiB` | `~38 GB` | **`2,621 t/s`** | **`117.3 t/s`** | Half-million token repos at 100% GPU |
-| **`1m`** | **`1M`** | `q4_0/q4_0` | **`ncmoe=0`** (100% GPU!) | `~20.9 GiB` | `~41 GB` | **`2,623 t/s`** | **`117.8 t/s`** | Native `1,048,576` context, ZERO MoE offload! |
+| **`1m`** | **`1M`** | `q4_0/q4_0` | **`ncmoe=0`** (100% GPU!) | `~20.9 GiB` | `~41 GB` | **`2,781 t/s`** | **`119.4 t/s`** | Native `1,048,576` context, ZERO MoE offload! |
 | **`1m-q8`** | **`1M`** | **`q8_0/q8_0`** (`idx=q4_0`) | **`ncmoe=0`** (100% GPU!) | `~20.9 GiB` | `~43 GB` | **`2,263–2,313 t/s`** | **`105.8 t/s`** | Zero-KV-quant `1M` native context! |
 | **`agents`** | **`256K`** | `q4_0/q4_0` unified | **`-np 4`**, **`ncmoe=0`**, `-b 512` | **`~19.3 GiB`** | `~36 GB` | `~2,500 t/s` | **`322 t/s` agg** (`81` × 4) | 2 threads + 2 subagents (`3.8 GiB` headroom!) |
 | **`agents-512k`** | **`512K`** | `q4_0/q4_0` unified | **`-np 4`**, **`ncmoe=0`**, `-b 512` | **`~19.9 GiB`** | `~38 GB` | `~2,500 t/s` | **`318 t/s` agg** (`80` × 4) | Heavy 4-agent workflows (`~128K` avg/agent) |
@@ -103,7 +103,7 @@ Both launchers (`scripts/start_qwen4_tailnet.cmd` and `scripts/start_qwen4_serve
 
 ---
 
-## What Changed: The 16-Patch RDNA 3 Optimization Series
+## What Changed: The 17-Patch RDNA 3 Optimization Series
 
 The custom `llama.cpp` fork (`rdna3-qwen4-opt`, based on `ggml-org/llama.cpp` commit `0570c97`) is exported cleanly in [`patches/`](patches/):
 
@@ -123,6 +123,7 @@ The custom `llama.cpp` fork (`rdna3-qwen4-opt`, based on `ggml-org/llama.cpp` co
 14. **[`0014`](patches/0014-vulkan-rdna3-qwen4-fuse-HC_POST-RMS_NORM-F32-Q8_0-GL.patch)** — **Dual-output `HC_POST_SIGMOID_RMS_NORM` (`13` VGPRs, `100%` occ, `-78` disp, `658 -> 288 µs`), F32 `Q8_0` shared-expert `MUL_MAT_VEC_F32_GLU` (zero `Q8_1` barrier, `-80` disp), & `SIGMOID_DOT_MUL_ADD` (`14` VGPRs, `-40` disp):** slashes `1M` dispatches **`1,427 -> 1,238`** (`-590` vs `0011`, `-32.3%`) & GPU kernel time **`8,251 -> 7,474 µs` (`-9.4%`)**, lifting decode to **`145.4 tok/s`** (`0K`, `+17.4%` vs stock), **`122.3 tok/s`** (`128K`, `+28.7%` vs stock), and **`114.2 tok/s`** (`1M q4_0`), with `0.0000%` PPL delta and byte-exact greedy decode!
 15. **[`0015`](patches/0015-vulkan-rdna3-qwen4-ramp-up-submit-dual-tile-IQ4_XS-G.patch)** — **Ramp-up command submit (`32 -> 160 -> 400`), Dual-Tile Load-Overlapped Routed MoE `IQ4_XS` GLU (`rows=2`, `47` VGPRs, `100%` Wave64 occ, Waitcnt `238 -> 123`, `790 -> 701 µs`), & 2×-Wave `Q6_K_HC_PRE` (`57` VGPRs, `100%` Wave32 occ, Waitcnt `49 -> 25`, `407 -> 386 µs`):** smashes **`151.1 tok/s`** (`0K`, **`+22.0%`** vs stock), **`127.8 tok/s`** (`128K`, **`+34.5%`** vs stock), and **`117.8 tok/s`** (`1M q4_0`, **`2.38×`** pre-0005) with `0.0000%` PPL delta, byte-exact greedy decode, and `0` VGPR spills!
 16. **[`0016`](patches/0016-vulkan-fused-MUL_MAT_TOPK_MOE-router-topk-and-fast-C.patch)** — **Fused MoE Router + TopK (`MUL_MAT_TOPK_MOE`, `51` VGPRs, `0` spills, `0 B` LDS, `-40` dispatches, `482.6 -> 337.1 µs`) & Fast Stateless CPU `record`/`elide` (empty-view fast-skip, integer-range hazard tracking, single-pass elision candidate collection):** cuts `1M` dispatches to **`1,198`** (`-630` vs `0011`, `-34.5%`) and lifts decode to **`154.7 tok/s`** (`0K`, **`+24.9%`** vs stock) and **`129.7 tok/s`** (`128K`, **`+36.5%`** vs stock) with `0.0000%` PPL delta and byte-exact greedy decode!
+17. **[`0017`](patches/0017-vulkan-rdna3-qwen4-fixed-shape-Q5_K-Q4_K-IQ4_XS-GEMV.patch)** — **Fixed-Shape `0`-Spill RDNA 3 GEMVs (`Q5_K K=2048` `43` VGPRs / Waitcnt `23`, `Q4_K K=512` Wave32 `53` VGPRs / Waitcnt `31`, routed `IQ4_XS` GLU `K=2048` `30` VGPRs / Waitcnt `87`), Hoisted QSA `FILL`s (`-18` disp), Final-Head `Q6_K_HC_PRE` (`il >= -1`, `-7` disp), & Single-Token WDDM Submit Ramp:** cuts `1M` dispatches to **`1,168`** (`-660` vs `0011`, `-36.1%`), jumps **`1M` prefill to `2,781 tok/s` (`2.42×`)**, **`1M` decode to `119.4 tok/s` (`2.41×`)**, and lifts `draft-mtp (n=2)` by `+5.8 tok/s` fresh (`160.8 tok/s`) / **`198.5–201.3 tok/s`** on code edits, with `0.0000%` PPL delta and byte-exact greedy decode!
 
 ### Reproducing the Fork from Upstream `llama.cpp`
 
