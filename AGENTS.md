@@ -54,7 +54,7 @@ Future agents cannot guess these constraints from the scripts alone — treat th
 
 ## Current Optimization State & Verified Baseline
 
-The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 18 patches in `patches/`:
+The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 19 patches in `patches/`:
 
 | Patch / Commit | Key Changes |
 |---|---|
@@ -76,10 +76,11 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 | `0016` (`830b33f`) | Fused MoE Router + TopK (`MUL_MAT_TOPK_MOE`, `51` VGPRs, `0` spills, `0 B` LDS, `-40` dispatches, `482.6 -> 337.1 µs`) + fast stateless CPU `record`/`elide` (empty-view fast-skip, integer-range hazard tracking, single-pass elision candidate collection): cuts `1M` dispatches to **`1,198`** (`-630` vs `0011`) and lifts decode to **`154.7 tok/s`** (`0K`, **`+24.9%`** vs stock) and **`129.7 tok/s`** (`128K`, **`+36.5%`** vs stock), `0.0000%` PPL, byte-exact! |
 | `0017` (`2e73741`) | Fixed-shape `0`-spill RDNA 3 GEMVs (`Q5_K K=2048` `43` VGPRs / Waitcnt `23`, `Q4_K K=512` Wave32 `53` VGPRs / Waitcnt `31`, routed `IQ4_XS` GLU `K=2048` `30` VGPRs / Waitcnt `87`) + hoisted QSA `FILL`s (`-18` disp) + final-head `Q6_K_HC_PRE` (`il >= -1`, `-7` disp) + single-token WDDM submit ramp: cuts `1M` dispatches to **`1,168`** (`-660` vs `0011`), lifts **`1M` prefill to `2,781 tok/s` (`2.42×`)**, **`1M` decode to `119.4 tok/s` (`2.41×`)**, and `draft-mtp` to `160.8` fresh / **`198.5–201.3 tok/s`** edit, `0.0000%` PPL, byte-exact! |
 | `0018` (`db8e4d6`) | Generation-tagged VRAM QSA Row Mirror for `--qsa-kv-host` (`qsa_mirror_plan` `8` VGPRs, `qsa_mirror_update` `10` VGPRs, `flash_attn_cm1_mirror` `131–132` VGPRs, `0` spills, lazy `23.1 / 43.1 MiB` VRAM, exact `SET_ROWS` slot invalidation & bulk generation bumps): cuts `1M Q8_0` `FLASH_ATTN_EXT` `1,098 -> 801 µs` (`1.37×`), lifting **`1M Q8_0` steady decode to `118.4 tok/s`** (`2,491 pp`) and **`1M q4_0` to `120.2 tok/s`** (`2,802 pp`), `0.0000%` PPL, byte-exact (`GGML_VK_QSA_MIRROR=0` to disable)! |
+| `0019` (`bef99cc`) | One-Sync Fused MTP-1 (`blk.40` inside target KV, zero `ctx_dft`, zero catch-up decode, `build_post_sampling()`) + wide-vocab `argmax_wide.comp` (`22 / 11` VGPRs, `0` spills, `100%` Wave64 occ, replaces serial `argmax.comp` for `ne0 >= 16384`): lifts `draft-mtp (n=1)` from `157.8 -> 172.8` (host embd) and **`181.1 tok/s` fresh / `191.0 tok/s` edit** with `-ot ^token_embd\.weight$=Vulkan0` (`+23.4 tok/s` vs legacy `n=1`, `+20.2 tok/s` vs legacy `MTP-2`), `0.0000%` PPL (`LLAMA_MTP_FUSED=0` to toggle)! |
 
-**Current Verified Numbers (`0001–0018`, ALL `ncmoe = 0` via `--qsa-kv-host`):**
+**Current Verified Numbers (`0001–0019`, ALL `ncmoe = 0` via `--qsa-kv-host`):**
 - **Prefill:** `53K (256K ctx)` **`2,780 tok/s`** (`+47.9%` vs stock `1,880`), `128K` **`2,544 tok/s`** (**`3.26×`** stock `781`), `200K` **`2,242 tok/s`** (**`3.61×`** stock `622`), `512K` **`2,621 tok/s`**, `1M q4_0` **`2,802 tok/s`** (**`2.44×`** pre-0005), `1M Q8_0` **`2,491 tok/s`**.
-- **Decode:** `0K Base` **`154.7 tok/s`** (`+24.9%` vs stock `123.9`), `128K Base` **`129.7 tok/s`** (`+36.5%` vs stock `95.0`), `256K Q8 KV` **`113.5+ tok/s`** (`19.5 GiB`), `512K q4` **`117.3+ tok/s`** (`19.9 GiB`), `1M q4 / Q8 KV` **`120.2 / 118.4 tok/s`** (`20.9 GiB`, **`2.42×`** pre-0005, **`Q8 ≈ 98.5%` of `q4` speed!**), **Code Fixed MTP-2** **`164.4 tok/s`** (`198.5–201.3 tok/s` refactor edits), **Looped `T=2` / `T=3` (`128K`–`512K`)** **`97.0 / 77.1 tok/s`** (`62.9` @ `512K`, **`121.5 tok/s`** `T=3 + MTP-2`), **Multi-Agent `4×` (`256K`/`512K`/`1M`)** **`322.2 / 317.9 / 300.2 tok/s` agg** (`19.3–21.0 GiB`).
+- **Decode:** `0K Base` **`154.7 tok/s`** (`+24.9%` vs stock `123.9`), `128K Base` **`129.7 tok/s`** (`+36.5%` vs stock `95.0`), `256K Q8 KV` **`113.5+ tok/s`** (`19.5 GiB`), `512K q4` **`117.3+ tok/s`** (`19.9 GiB`), `1M q4 / Q8 KV` **`120.2 / 118.4 tok/s`** (`20.9 GiB`, **`2.42×`** pre-0005, **`Q8 ≈ 98.5%` of `q4` speed!**), **Code Fused MTP-1 (`-ot ^token_embd\.weight$=Vulkan0`)** **`181.1 tok/s`** fresh / **`191.0 tok/s`** edit (`MTP-2` `160.9` fresh / `201.4` edit), **Looped `T=2` / `T=3` (`128K`–`512K`)** **`97.0 / 77.1 tok/s`** (`62.9` @ `512K`, **`121.5 tok/s`** `T=3 + MTP-2`), **Multi-Agent `4×` (`256K`/`512K`/`1M`)** **`322.2 / 317.9 / 300.2 tok/s` agg** (`19.3–21.0 GiB`).
 - **Parity & ISA:** PPL `2.039 vs 2.039` (`0.0000%` delta; `+0.17%` at 24K long-ctx PPL), byte-exact Base/MTP-2/MTP-3 decode, 53K needle `0x7900XTX_A3B_42` recalled at `53K / 256K / 512K / 1M` and `128K–512K Looped T=3`, `VGPR_SPILLS=0`, `SCRATCH_MEM=0`.
 
 ### Known Dead Ends / Reverted Experiments (Do NOT Retry)
@@ -106,7 +107,7 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 |---|---|---|
 | `llama.cpp/` | Separate git repo (`rdna3-qwen4-opt` off `0570c97`) | **NEVER push to `ggml-org/llama.cpp`** — export commits to `patches/` instead |
 | `llama.cpp/build/` | Ninja/CMake build dir (`bin/`, `vulkan-shaders.spv/`) | Rebuild via `cmd /c "scripts\env.cmd && cmake --build llama.cpp\build --parallel"` (`llvm-mingw` needs `-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000000`) |
-| `patches/` | Exported `git format-patch` series (`0001..0018`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
+| `patches/` | Exported `git format-patch` series (`0001..0019`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
 | `bin-stock/` | Untouched stock reference binaries (`0570c97`) | **READ-ONLY — NEVER overwrite or modify** |
 | `models/` | Local GGUF weights + `Q8_0` Engram PLE + `dflash2` Q8_0 (gitignored) | Read-only |
 | `bench_data/` | Deterministic coding prompts, PPL corpus, 53K sparse needle | Read-only reference inputs |

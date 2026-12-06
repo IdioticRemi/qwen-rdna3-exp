@@ -6,7 +6,7 @@ VRAM profiles, --load-mode none, and automatic Q8_0 Engram PLE table (--ple) pic
 .PROFILES (-Profile)
   auto        : (Default) Inspects live WDDM free VRAM and picks balanced -> max -> safe automatically.
   safe        : 128K ctx (131072), q4_0/q4_0 KV, --qsa-kv-host, MTP=0, ncmoe=0, np=1 (~19.4 GiB).
-  balanced    : 128K ctx (131072), q4_0/q4_0 KV, --qsa-kv-host, MTP-2, ncmoe=0, np=1 (~19.8 GiB; ~154-164 tok/s coding).
+  balanced    : 128K ctx (131072), q4_0/q4_0 KV, --qsa-kv-host, Fused MTP-1 (+ GPU token_embd), ncmoe=0, np=1 (~20.0 GiB; 181-191 tok/s coding).
   max|256k    : 256K ctx (262144), q4_0/q4_0 KV, --qsa-kv-host, MTP=0, ncmoe=0, np=1 (~19.5 GiB; 100% GPU).
   256k-q8     : 256K ctx (262144), q8_0/q8_0 KV, --qsa-kv-host --idx-type q4_0, ncmoe=0 (~19.8 GiB).
   512k        : 512K ctx (524288), q4_0/q4_0 KV, --qsa-kv-host, ncmoe=0 (~19.9 GiB).
@@ -85,7 +85,7 @@ if ($LoopFile) {
 $WddmBudgetMiB = 23600.0
 $Profiles = @{
     "safe"        = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 512;  Np = 1; MinFree = 0     }
-    "balanced"    = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 2; NcMoe = 0; MoeCache = 0; Batch = 512;  Np = 1; MinFree = 20700 }
+    "balanced"    = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 1; NcMoe = 0; MoeCache = 0; Batch = 512;  Np = 1; MinFree = 20700 }
     "max"         = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 512;  Np = 1; MinFree = 20400 }
     "256k"        = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 512;  Np = 1; MinFree = 20400 }
     "256k-q8"     = @{ Ctx = 262144;  K = "q8_0"; V = "q8_0"; Idx = "q4_0"; KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 2048; Np = 1; MinFree = 20600 }
@@ -203,6 +203,7 @@ if ($DFlash2) {
     $ArgsList += @("-md", $DefaultDFlash2, "-ngld", "999", "--spec-type", "draft-dflash2", "--spec-draft-n-max", "$DFlashDraftMax", "--spec-draft-p-min", "0")
 } elseif ($FinalMtp -gt 0) {
     $ArgsList += @("--spec-type", "draft-mtp", "--spec-draft-n-max", "$FinalMtp", "-ctkd", $FinalK, "-ctvd", $FinalV)
+    if ($FinalMtp -eq 1) { $ArgsList += @("-ot", "^token_embd\.weight$=Vulkan0") }
 }
 if ($NoThinking) {
     $ArgsList += @("--temp", "0.7", "--top-p", "0.80", "--top-k", "20", "--min-p", "0.0", "--presence-penalty", "1.5", "--repeat-penalty", "1.0")

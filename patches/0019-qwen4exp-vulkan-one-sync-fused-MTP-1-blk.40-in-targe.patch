@@ -1,0 +1,1269 @@
+From bef99cc29451f17b896da3684b21cf13029703b8 Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Sun, 6 Dec 2026 22:06:43 +0100
+Subject: [PATCH] qwen4exp/vulkan: one-sync fused MTP-1 (blk.40 in target KV) +
+ wide-vocab argmax_wide.comp (181.1/191.0 t/s)
+
+---
+ common/common.cpp                             |  23 +-
+ common/common.h                               |   5 +
+ common/speculative.cpp                        | 150 ++++++++++++-
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   7 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  45 ++++
+ .../vulkan-shaders/argmax_wide.comp           | 117 ++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   1 +
+ include/llama.h                               |  26 +++
+ src/llama-context.cpp                         | 202 ++++++++++++++++++
+ src/llama-context.h                           |  16 ++
+ src/llama-cparams.h                           |  21 ++
+ src/llama-graph.cpp                           |   8 +
+ src/llama-graph.h                             |  16 +-
+ src/llama-model.cpp                           |  11 +-
+ src/models/models.h                           |  12 ++
+ src/models/qwen4exp.cpp                       | 187 ++++++++++++++++
+ tools/server/server-context.cpp               |  26 ++-
+ 18 files changed, 866 insertions(+), 8 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/argmax_wide.comp
+
+diff --git a/common/common.cpp b/common/common.cpp
+index abd5f3d..1a16a33 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1245,14 +1245,16 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+     COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
+ 
+     // the draft context is created from the same base params and follows the main context, fit both together
++    // the fused MTP cycle has no draft context: its NextN layer is part of the main context
+     const bool has_draft = params.speculative.has_dft();
+     const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+-        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
++        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() && !common_mtp_fused_requested(params);
+ 
+     common_params params_dft = common_base_params_to_speculative(params);
+ 
+     auto mparams_dft = common_model_params_to_llama(params_dft);
+     auto cparams_dft = common_context_params_to_llama(params_dft);
++    cparams_dft.mtp_fused = false;
+     if (spec_mtp) {
+         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+     }
+@@ -1743,6 +1745,24 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
+     return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
+ }
+ 
++bool common_mtp_fused_requested(const common_params & params) {
++    const auto & types = params.speculative.types;
++    if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) == types.end()) {
++        return false;
++    }
++    // a separate draft model or an embedding context has no NextN tail to fuse
++    if (params.speculative.has_dft() || params.embedding) {
++        return false;
++    }
++
++    const char * env = getenv("LLAMA_MTP_FUSED");
++    if (env != nullptr && *env != '\0') {
++        return atoi(env) != 0;
++    }
++
++    return params.speculative.draft.n_max == 1;
++}
++
+ struct llama_context_params common_context_params_to_llama(const common_params & params) {
+     auto cparams = llama_context_default_params();
+ 
+@@ -1785,6 +1805,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.qwen4_loop_cd_ref_prev = params.qwen4_loop_cd_ref_prev;
+     cparams.qsa_kv_host            = params.qsa_kv_host;
+     cparams.type_idx               = params.cache_type_idx;
++    cparams.mtp_fused              = common_mtp_fused_requested(params);
+ 
+     return cparams;
+ }
+diff --git a/common/common.h b/common/common.h
+index 007435d..e623b9c 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -1051,6 +1051,11 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+ struct llama_model_params   common_model_params_to_llama  (      common_params & params);
+ struct llama_context_params common_context_params_to_llama(const common_params & params);
+ 
++// Whether the target context should run the fused MTP cycle (llama_context_params::mtp_fused) for --spec-type draft-mtp.
++// env LLAMA_MTP_FUSED: 1 forces it (a draft length above 1 is then capped at 1), 0 keeps the separate MTP draft context.
++// Unset: on for --spec-draft-n-max 1. The context still turns it off for models other than Qwen4Exp with MTP.
++bool common_mtp_fused_requested(const common_params & params);
++
+ // apply --fit to mparams and cparams, no-op if params.fit_params is false
+ void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef..6180415 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2454,6 +2454,143 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     }
+ };
+ 
++// draft-mtp on a fused target context (llama_mtp_fused): every target decode already ran the NextN block on each of
++// its rows and kept the greedy draft of the output rows, so a draft is a lookup of the row of the last accepted token,
++// with no decode of its own. The NextN K/V lives in the target memory, which the server's rollback already trims.
++//
++// A row's draft is exact when the token its NextN row consumed is the token that was accepted after it. The context
++// feeds the greedy pick of the row's logits to the output rows of sequences in GPU-token mode (greedy samplers, see
++// llama_set_mtp_gpu_tokens), and the next batch token otherwise. When the consumed token is not the one accepted,
++// e.g. a stochastic sample that is not the greedy pick, this cycle drafts nothing: the target output never depends
++// on the draft, so this only costs one speculative step.
++struct common_speculative_impl_draft_mtp_fused : public common_speculative_impl {
++    common_params_speculative_draft params;
++
++    struct row {
++        llama_pos   pos;
++        llama_token tok_in; // token the NextN row consumed, LLAMA_TOKEN_NULL if not an output row
++        llama_token draft;  // greedy draft of the NextN logits, LLAMA_TOKEN_NULL if not an output row
++    };
++
++    std::vector<std::vector<row>> rows; // [n_seq] rows of the sequence in the last target decode that held it
++    std::vector<int32_t>          i_row; // [n_seq] row the next draft reads: the last one, or the accepted one
++
++    size_t n_miss = 0; // drafts skipped because the row consumed another token than the accepted one
++
++    common_speculative_impl_draft_mtp_fused(const common_params_speculative & params, uint32_t n_seq)
++        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, 1)
++        , params(params.draft)
++    {
++        GGML_ASSERT(this->params.ctx_tgt && llama_mtp_fused(this->params.ctx_tgt) && "fused MTP needs a fused target context");
++
++        if (this->params.n_max > 1) {
++            SPC_WRN("fused MTP drafts one token per target decode, capping the draft length %d to 1 (LLAMA_MTP_FUSED=0 restores the MTP draft context)\n",
++                    this->params.n_max);
++        }
++        this->params.n_max = 1;
++        this->n_max        = 1;
++
++        rows.assign(n_seq, {});
++        i_row.assign(n_seq, -1);
++
++        SPC_TRC("%s", "adding speculative implementation 'draft-mtp' (fused, one decode per cycle)\n");
++        SPC_TRC("- n_max=%d, n_min=%d\n", this->params.n_max, this->params.n_min);
++    }
++
++    ~common_speculative_impl_draft_mtp_fused() override {
++        if (n_miss > 0) {
++            SPC_DBG("fused MTP: %zu drafts skipped on a consumed-token mismatch\n", n_miss);
++        }
++    }
++
++    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
++    }
++
++    bool process(const common_batch & batch_in) override {
++        const int32_t n_tokens = batch_in.size();
++        if (n_tokens <= 0) {
++            return true;
++        }
++
++        auto * ctx_tgt = params.ctx_tgt;
++
++        std::vector<bool> seen(n_seq, false);
++
++        for (int32_t k = 0; k < n_tokens; ++k) {
++            const auto & t = batch_in.tokens[k];
++            const llama_seq_id seq_id = t.seq_id;
++            if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++                continue;
++            }
++
++            if (!seen[seq_id]) {
++                seen[seq_id] = true;
++                rows[seq_id].clear();
++            }
++
++            row r = { t.pos[0], LLAMA_TOKEN_NULL, LLAMA_TOKEN_NULL };
++            if (t.output) {
++                r.tok_in = llama_get_mtp_input_token_ith(ctx_tgt, k);
++                r.draft  = llama_get_mtp_draft_ith(ctx_tgt, k);
++            }
++            rows[seq_id].push_back(r);
++        }
++
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            if (seen[seq_id]) {
++                // a decode without a verify (prompt chunk, plain step) drafts from its last row
++                i_row[seq_id] = (int32_t) rows[seq_id].size() - 1;
++            }
++        }
++
++        return true;
++    }
++
++    void draft(common_speculative_draft_params_vec & dparams) override {
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            auto & dp = dparams[seq_id];
++            if (!dp.drafting) {
++                continue;
++            }
++
++            // greedy drafts carry no candidate distribution, so the verifier falls back to sample-and-match
++            dp.result_q = nullptr;
++
++            const int32_t ir = i_row[seq_id];
++            if (ir < 0 || ir >= (int32_t) rows[seq_id].size()) {
++                continue;
++            }
++
++            const row & r = rows[seq_id][ir];
++
++            // the row must sit right before the draft and have consumed the token that was accepted there
++            if (r.draft == LLAMA_TOKEN_NULL || r.pos + 1 != dp.pos0) {
++                continue;
++            }
++            if (r.tok_in != dp.id_last) {
++                n_miss++;
++                continue;
++            }
++
++            if (dp.n_max != 0 && params.n_min <= 1) {
++                dp.result->push_back(r.draft);
++            }
++
++            SPC_DBG(" - seq_id %d, fused draft at pos %d: %6d '%s'\n", seq_id, dp.pos0, r.draft,
++                    common_token_to_piece(params.ctx_tgt, r.draft).c_str());
++        }
++    }
++
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || rows[seq_id].empty()) {
++            return;
++        }
++
++        // the verify rows are [id_last, d_1 .. d_n]: the row of the last accepted draft holds the next draft
++        i_row[seq_id] = std::min<int32_t>(n_accepted, (int32_t) rows[seq_id].size() - 1);
++    }
++};
++
+ // state of self-speculation (simple implementation, not ngram-map)
+ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+     common_params_speculative_ngram_map params;
+@@ -3246,6 +3383,7 @@ common_speculative_init_result::common_speculative_init_result(
+     if (spec_mtp) {
+         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+     }
++    cparams.mtp_fused = false;
+ 
+     // the draft context holds as many tokens per sequence as the target context
+     cparams.n_ctx = llama_n_ctx(ctx_tgt);
+@@ -3275,6 +3413,8 @@ common_speculative_init_result::common_speculative_init_result(
+         }
+ 
+         pimpl->context.reset(ctx_dft);
++    } else if (spec_mtp && ctx_tgt != nullptr && llama_mtp_fused(ctx_tgt)) {
++        LOG_INF("%s: fused MTP: the target context drafts in its own decode, no MTP draft context\n", __func__);
+     } else if (spec_mtp) {
+         model_path = params.model.path;
+ 
+@@ -3350,7 +3490,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+ 
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
+-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      params.draft.ctx_dft != nullptr);
++        // a fused target context drafts in its own decode, without a draft context
++        const bool mtp_fused = params.draft.ctx_tgt != nullptr && llama_mtp_fused(params.draft.ctx_tgt);
++        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      params.draft.ctx_dft != nullptr || mtp_fused);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,   params.draft.ctx_dft != nullptr);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
+@@ -3372,7 +3514,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+                 break;
+             }
+             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
+-                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
++                if (config.params.draft.ctx_dft == nullptr) {
++                    impls.push_back(std::make_unique<common_speculative_impl_draft_mtp_fused>(config.params, n_seq));
++                } else {
++                    impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
++                }
+                 break;
+             }
+             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index ce2b9f2..05280fd 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -203,6 +203,13 @@ struct vk_op_push_constants {
+     float param4;
+ };
+ 
++struct vk_op_argmax_wide_push_constants {
++    uint32_t ncols;
++    uint32_t nrows;
++    uint32_t n_chunks;
++    uint32_t stride;
++};
++
+ struct vk_op_sleep_push_constants {
+     uint32_t ticks;
+ };
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index f92d760..a18eee9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1061,6 +1061,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_cumsum_multipass1_f32;
+     vk_pipeline pipeline_cumsum_multipass2_f32;
+     vk_pipeline pipeline_argmax_f32;
++    vk_pipeline pipeline_argmax_wide_f32[2]; // two-pass wide-row argmax: [0] chunk reduce, [1] fold
+     vk_pipeline pipeline_count_equal_i32;
+     vk_pipeline pipeline_dsv4_hc_comb_f32;
+     vk_pipeline pipeline_dsv4_hc_pre_f32;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 160218f..13cc65a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4359,6 +4359,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     }
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
++    // wide rows (vocab logits): 256 threads, 4096-element chunks, then one fold per row; needs full subgroups of >= 32 lanes
++    if (device->subgroup_arithmetic && device->subgroup_size >= 32 && device->subgroup_size <= 256) {
++        for (uint32_t pass = 0; pass < 2; ++pass) {
++            ggml_vk_create_pipeline(device, device->pipeline_argmax_wide_f32[pass], pass == 0 ? "argmax_wide_p0_f32" : "argmax_wide_p1_f32",
++                                    argmax_wide_f32_len, argmax_wide_f32_data, "main", 3, sizeof(vk_op_argmax_wide_push_constants), {1, 1, 1},
++                                    { 256, pass, 4096 }, 1, true, true, device->subgroup_size);
++        }
++    }
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_short_f32, "sum_rows_short_f32", sum_rows_short_f32_len, sum_rows_short_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {256, 1, 1}, { 256 }, 1, true);
+@@ -14562,6 +14570,43 @@ void ggml_vk_cross_entropy_loss_back(ggml_backend_vk_context * ctx, vk_context&
+ }
+ 
+ void ggml_vk_argmax(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
++    // The stock shader runs one workgroup per row with one dependent load per iteration, so a 248K vocab row
++    // serializes ~3.9K loads. Wide rows use two passes instead: 4096-element chunks reduced in parallel to
++    // (max, lowest index) pairs, then one fold per row. Ties go to the lowest index, like the CPU argmax.
++    constexpr uint32_t ARGMAX_WIDE_CHUNK = 4096;
++    const uint32_t ncols    = (uint32_t)src0->ne[0];
++    const uint32_t nrows    = (uint32_t)ggml_nrows(src0);
++    const uint32_t n_chunks = CEIL_DIV(ncols, ARGMAX_WIDE_CHUNK);
++    const auto & lim = ctx->device->properties.limits.maxComputeWorkGroupCount;
++    if (ctx->device->pipeline_argmax_wide_f32[0] && ncols >= 16384 && ggml_is_contiguous(src0) &&
++        n_chunks <= lim[0] && nrows <= lim[1]) {
++        vk_pipeline p0 = ctx->device->pipeline_argmax_wide_f32[0];
++        vk_pipeline p1 = ctx->device->pipeline_argmax_wide_f32[1];
++        ggml_pipeline_request_descriptor_sets(ctx, p0, 1);
++        ggml_pipeline_request_descriptor_sets(ctx, p1, 1);
++
++        const size_t scratch_size = sizeof(uint32_t) * 2 * (size_t)n_chunks * nrows;
++        if (ctx->prealloc_size_split_k < scratch_size) {
++            ctx->prealloc_size_split_k = scratch_size;
++            ggml_vk_preallocate_buffers(ctx, subctx);
++        }
++
++        vk_subbuffer src_buf     = ggml_vk_tensor_subbuffer(ctx, src0);
++        vk_subbuffer dst_buf     = ggml_vk_tensor_subbuffer(ctx, dst);
++        vk_subbuffer scratch_buf = { ctx->prealloc_split_k, 0, scratch_size };
++
++        if (ctx->prealloc_split_k_need_sync) {
++            ggml_vk_sync_buffers(ctx, subctx);
++        }
++
++        const vk_op_argmax_wide_push_constants pc = { ncols, nrows, n_chunks, (uint32_t)(src0->nb[1] / sizeof(float)) };
++        ggml_vk_dispatch_pipeline(ctx, subctx, p0, { src_buf, dst_buf, scratch_buf }, pc, { n_chunks, nrows, 1 });
++        ggml_vk_sync_buffers(ctx, subctx);
++        ggml_vk_dispatch_pipeline(ctx, subctx, p1, { src_buf, dst_buf, scratch_buf }, pc, { 1, nrows, 1 });
++
++        ctx->prealloc_split_k_need_sync = true;
++        return;
++    }
+     ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_ARGMAX, { (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], 0.0f, 0.0f, 0.0f, 0.0f });
+ }
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/argmax_wide.comp b/ggml/src/ggml-vulkan/vulkan-shaders/argmax_wide.comp
+new file mode 100644
+index 0000000..ff8c87b
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/argmax_wide.comp
+@@ -0,0 +1,117 @@
++#version 450
++
++// Two-pass wide row argmax for long rows (vocab logits, 248320 or a 64K shortlist).
++// PASS 0: grid (n_chunks, n_rows): each workgroup reduces CHUNK contiguous elements of one row
++//         to a (max, lowest index) pair in the scratch buffer P[row*n_chunks + chunk].
++// PASS 1: grid (1, n_rows): one workgroup folds the n_chunks pairs of its row into D[row].
++// Ties resolve to the lowest index (CPU ggml_argmax / greedy sampler order).
++// -inf entries never win unless the whole row is -inf; then index 0 is returned.
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++layout (constant_id = 0) const uint BLOCK_SIZE = 256;   // 4 x Wave64
++layout (constant_id = 1) const uint PASS       = 0;
++layout (constant_id = 2) const uint CHUNK      = 4096;  // elements per pass-0 workgroup, multiple of 4*BLOCK_SIZE
++
++layout (push_constant) uniform parameter {
++    uint ncols;     // row length (KX)
++    uint nrows;     // KY
++    uint n_chunks;  // ceil(ncols / CHUNK)
++    uint stride;    // elements between rows of A
++} p;
++
++layout (binding = 0) readonly  buffer A   { float data_a[]; };
++layout (binding = 0) readonly  buffer AV4 { vec4  data_a_v4[]; };
++layout (binding = 1) writeonly buffer D   { int   data_d[]; };
++layout (binding = 2)           buffer P   { uvec2 data_p[]; };   // (floatBits(max), index)
++
++const uint NO_IDX = 0xffffffffu;
++const float NEG_INF = uintBitsToFloat(0xff800000u);
++
++shared float sh_v[BLOCK_SIZE / 32];
++shared uint  sh_i[BLOCK_SIZE / 32];
++
++// fold (v, i) over the workgroup: max value, then the lowest index holding it
++void wg_reduce(inout float v, inout uint i) {
++    const float sv = subgroupMax(v);
++    const uint  si = subgroupMin(v == sv ? i : NO_IDX);
++    if (subgroupElect()) {
++        sh_v[gl_SubgroupID] = sv;
++        sh_i[gl_SubgroupID] = si;
++    }
++    barrier();
++    v = sh_v[0];
++    i = sh_i[0];
++    for (uint s = 1; s < gl_NumSubgroups; ++s) {
++        const float ov = sh_v[s];
++        const uint  oi = sh_i[s];
++        if (ov > v || (ov == v && oi < i)) {
++            v = ov;
++            i = oi;
++        }
++    }
++}
++
++void main() {
++    const uint row = gl_WorkGroupID.y;
++    const uint tid = gl_LocalInvocationID.x;
++    if (row >= p.nrows) {
++        return;
++    }
++
++    float best_v = NEG_INF;
++    uint  best_i = NO_IDX;
++
++    if (PASS == 0) {
++        const uint c0   = gl_WorkGroupID.x * CHUNK;
++        const uint base = row * p.stride;
++        const bool vec_ok = (base % 4) == 0 && c0 + CHUNK <= p.ncols;
++        if (vec_ok) {
++            // CHUNK/(4*BLOCK_SIZE) independent 16 B loads per thread, all issued before the compares
++            const uint NV = CHUNK / (4 * BLOCK_SIZE);
++            vec4 x[NV];
++            [[unroll]] for (uint k = 0; k < NV; ++k) {
++                x[k] = data_a_v4[(base + c0) / 4 + k * BLOCK_SIZE + tid];
++            }
++            [[unroll]] for (uint k = 0; k < NV; ++k) {
++                const uint e = c0 + 4 * (k * BLOCK_SIZE + tid);
++                [[unroll]] for (uint l = 0; l < 4; ++l) {
++                    // strictly greater: within a thread the indices only grow, so this keeps the lowest
++                    if (x[k][l] > best_v) {
++                        best_v = x[k][l];
++                        best_i = e + l;
++                    }
++                }
++            }
++        } else {
++            for (uint e = c0 + tid; e < min(c0 + CHUNK, p.ncols); e += BLOCK_SIZE) {
++                const float v = data_a[base + e];
++                if (v > best_v) {
++                    best_v = v;
++                    best_i = e;
++                }
++            }
++        }
++        wg_reduce(best_v, best_i);
++        if (tid == 0) {
++            data_p[row * p.n_chunks + gl_WorkGroupID.x] = uvec2(floatBitsToUint(best_v), best_i);
++        }
++    } else {
++        for (uint c = tid; c < p.n_chunks; c += BLOCK_SIZE) {
++            const uvec2 e = data_p[row * p.n_chunks + c];
++            const float v = uintBitsToFloat(e.x);
++            if (v > best_v || (v == best_v && e.y < best_i)) {
++                best_v = v;
++                best_i = e.y;
++            }
++        }
++        wg_reduce(best_v, best_i);
++        if (tid == 0) {
++            data_d[row] = best_i == NO_IDX ? 0 : int(best_i);
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 9ed6782..5c4a700 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1149,6 +1149,7 @@ void process_shaders() {
+     string_to_spv("topk_radix_select_f32_subgroup", "topk_radix_select.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUPS", "1"}});
+ 
+     string_to_spv("argmax_f32", "argmax.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "int"}}));
++    string_to_spv("argmax_wide_f32", "argmax_wide.comp", {});
+     string_to_spv("sum_rows_f32", "sum_rows.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("sum_rows_short_f32", "sum_rows_short.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("cross_entropy_loss_f32", "cross_entropy_loss.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+diff --git a/include/llama.h b/include/llama.h
+index a208b3e..ac3aa1d 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -446,6 +446,10 @@ extern "C" {
+         // requires a backend exposing "ggml_backend_dev_sysmem_buffer_type" (Vulkan), ignored otherwise
+         bool  qsa_kv_host;
+         enum ggml_type type_idx; // Qwen4Exp QSA indexer cache type, or GGML_TYPE_COUNT to inherit type_k
++
++        // [EXPERIMENTAL] Qwen4Exp fused MTP: run the NextN block on the tail of every decode and cache it in this
++        // context's own memory, so one decode verifies and drafts the next token (needs model_params.load_mtp)
++        bool  mtp_fused;
+     };
+ 
+     struct llama_model_tensor_override {
+@@ -1239,6 +1243,28 @@ extern "C" {
+     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
+     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
+ 
++    //
++    // fused MTP (llama_context_params::mtp_fused) [EXPERIMENTAL]
++    //
++    // Each decode runs the NextN block after the LM head. Row k of a sequence pairs h_k with the token that follows
++    // it: the next batch token of the sequence, the look-ahead token, or the greedy pick of the row's own logits.
++    // Its K/V is cached in this context at the row's position, so a rollback with llama_memory_seq_rm also drops it.
++
++    // Whether the context runs the fused NextN tail.
++    LLAMA_API bool        llama_mtp_fused(const struct llama_context * ctx);
++
++    // For output i of the last decode (a batch index, as for llama_get_logits_ith): the token its NextN row consumed,
++    // and the greedy draft of its NextN logits. Both return LLAMA_TOKEN_NULL when the row has none.
++    LLAMA_API llama_token llama_get_mtp_input_token_ith(struct llama_context * ctx, int32_t i);
++    LLAMA_API llama_token llama_get_mtp_draft_ith      (struct llama_context * ctx, int32_t i);
++
++    // Output rows of seq_id feed the greedy pick of their own logits to the NextN block, even when the next batch
++    // token is known. Use it when the sampler is greedy: a rejected draft then still leaves a valid draft behind.
++    LLAMA_API void        llama_set_mtp_gpu_tokens(struct llama_context * ctx, llama_seq_id seq_id, bool value);
++
++    // The token after the last token of seq_id in the next decode (e.g. the next prompt chunk), used once.
++    LLAMA_API void        llama_set_mtp_lookahead(struct llama_context * ctx, llama_seq_id seq_id, llama_token token);
++
+     //
+     // backend sampling API [EXPERIMENTAL]
+     // note: use only if the llama_context was created with at least one llama_sampler_seq_config
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 9ec1449..100ddda 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -360,6 +360,51 @@ llama_context::llama_context(
+     cparams.qsa_kv_host            = params.qsa_kv_host;
+     cparams.type_idx               = params.type_idx;
+ 
++    // fused MTP: the target context runs the NextN block on the tail of every decode and caches it in its own memory
++    // decided before the memory is created, which then gets the NextN layer
++    cparams.mtp_fused = false;
++    cparams.mtp_state = nullptr;
++    if (params.mtp_fused) {
++        const uint32_t il = hparams.n_layer();
++        const bool ok =
++            model.arch == LLM_ARCH_QWEN4EXP &&
++            params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
++            !params.embeddings &&
++            hparams.n_layer_nextn == 1 &&
++            hparams.n_embd_out() == hparams.n_embd*hparams.dsv4_hc_mult &&
++            model.layers.size() > il && model.layers[il].nextn.eh_proj != nullptr;
++        if (ok) {
++            // n_batch is resolved further down, size for the larger of the two
++            const uint32_t n_rows = std::max<uint32_t>({ params.n_batch, params.n_ubatch, 1u });
++
++            auto * buft = ggml_backend_cpu_buffer_type();
++            auto * output_dev = model.dev_output();
++            auto * output_dev_host_buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
++            if (output_dev_host_buft) {
++                buft = output_dev_host_buft;
++            }
++            buf_mtp_out.reset(ggml_backend_buft_alloc_buffer(buft, 2*sizeof(int32_t)*n_rows));
++            if (!buf_mtp_out) {
++                throw std::runtime_error("failed to allocate the fused MTP output buffer");
++            }
++            ggml_backend_buffer_clear(buf_mtp_out.get(), 0xff);
++
++            mtp_state = std::make_unique<llama_mtp_fused_state>();
++            mtp_state->tok_out   = (int32_t *) ggml_backend_buffer_get_base(buf_mtp_out.get());
++            mtp_state->draft_out = mtp_state->tok_out + n_rows;
++            mtp_state->n_out_max = n_rows;
++            mtp_state->out_row.assign(n_rows, -1);
++            mtp_state->next_by_batch_idx.reserve(n_rows);
++
++            cparams.mtp_fused = true;
++            cparams.mtp_state = mtp_state.get();
++
++            LLAMA_LOG_INFO("%s: fused MTP: the NextN block (layer %u) runs on the tail of every decode\n", __func__, il);
++        } else {
++            LLAMA_LOG_WARN("%s: fused MTP needs a Qwen4Exp target context with its MTP block loaded, ignored\n", __func__);
++        }
++    }
++
+     // resolved after flash attention, see resolve_fused_ops()
+     {
+         cparams.fused_kv_rows = false;
+@@ -2280,6 +2325,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     output_swaps.clear();
+     embd_batch_idxs.clear();
+ 
++    if (mtp_state) {
++        mtp_prepare(balloc->get_batch(), n_tokens_all);
++    }
++
+     sched_reserve();
+ 
+     bool did_optimize = false;
+@@ -2557,6 +2606,34 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+         }
+ 
++        // fused MTP: the consumed token and the draft of each output row, and where the batch index lands
++        if (mtp_state && res->t_mtp_draft && res->t_mtp_tok && n_outputs > 0) {
++            GGML_ASSERT(n_outputs_prev + n_outputs <= (int64_t) mtp_state->n_out_max);
++            GGML_ASSERT(res->t_mtp_draft->ne[0] == n_outputs && res->t_mtp_tok->ne[0] == n_outputs);
++
++            ggml_backend_t backend_mtp = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_mtp_draft);
++            GGML_ASSERT(backend_mtp != nullptr);
++            ggml_backend_tensor_get_async(backend_mtp, res->t_mtp_draft, mtp_state->draft_out + n_outputs_prev, 0, n_outputs*sizeof(int32_t));
++
++            backend_mtp = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_mtp_tok);
++            GGML_ASSERT(backend_mtp != nullptr);
++            ggml_backend_tensor_get_async(backend_mtp, res->t_mtp_tok, mtp_state->tok_out + n_outputs_prev, 0, n_outputs*sizeof(int32_t));
++
++            if (ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens) {
++                int32_t o = 0;
++                for (uint32_t k = 0; k < ubatch.n_tokens; ++k) {
++                    if (!ubatch.output[k]) {
++                        continue;
++                    }
++                    const int32_t bi = ubatch.data->batch_idxs[k];
++                    if (bi >= 0 && (size_t) bi < mtp_state->out_row.size()) {
++                        mtp_state->out_row[bi] = (int32_t) n_outputs_prev + o;
++                    }
++                    ++o;
++                }
++            }
++        }
++
+         if (has_samplers) {
+             const auto stride = n_vocab;
+ 
+@@ -2651,6 +2728,110 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     return 0;
+ }
+ 
++//
++// fused MTP
++//
++
++void llama_context::mtp_prepare(const llama_batch & batch, uint32_t n_tokens) {
++    auto & st = *mtp_state;
++
++    GGML_ASSERT(n_tokens <= st.out_row.size());
++
++    st.n_tokens = n_tokens;
++    std::fill(st.out_row.begin(), st.out_row.begin() + n_tokens, -1);
++
++    // the token at (seq, pos + 1), from the batch when it holds one, else the look-ahead token for the
++    // sequence's last batch token. batches list a sequence in order, so the next entry is checked first
++    st.next_by_batch_idx.assign(n_tokens, LLAMA_TOKEN_NULL);
++
++    if (batch.token != nullptr) {
++        std::array<llama_pos, LLAMA_MAX_SEQ> pos_max;
++        pos_max.fill(-1);
++
++        std::unordered_map<uint64_t, llama_token> by_pos;
++        auto key = [](llama_seq_id s, llama_pos p) { return ((uint64_t) (uint32_t) s << 32) | (uint32_t) p; };
++
++        bool need_map = false;
++        for (uint32_t i = 0; i < n_tokens; ++i) {
++            const llama_seq_id s = batch.seq_id[i][0];
++            const llama_pos    p = batch.pos[i];
++            if (s >= 0 && s < LLAMA_MAX_SEQ) {
++                pos_max[s] = std::max(pos_max[s], p);
++            }
++            if (i + 1 < n_tokens && batch.seq_id[i + 1][0] == s && batch.pos[i + 1] == p + 1) {
++                st.next_by_batch_idx[i] = batch.token[i + 1];
++            } else {
++                need_map = true;
++            }
++        }
++
++        if (need_map) {
++            by_pos.reserve(n_tokens);
++            for (uint32_t i = 0; i < n_tokens; ++i) {
++                by_pos[key(batch.seq_id[i][0], batch.pos[i])] = batch.token[i];
++            }
++            for (uint32_t i = 0; i < n_tokens; ++i) {
++                if (st.next_by_batch_idx[i] != LLAMA_TOKEN_NULL) {
++                    continue;
++                }
++                const llama_seq_id s = batch.seq_id[i][0];
++                const llama_pos    p = batch.pos[i];
++                auto it = by_pos.find(key(s, p + 1));
++                if (it != by_pos.end()) {
++                    st.next_by_batch_idx[i] = it->second;
++                } else if (s >= 0 && s < LLAMA_MAX_SEQ && p == pos_max[s]) {
++                    st.next_by_batch_idx[i] = st.lookahead[s];
++                }
++            }
++        }
++    }
++
++    // a look-ahead token belongs to the decode that follows it
++    st.lookahead.fill(LLAMA_TOKEN_NULL);
++}
++
++int32_t llama_context::mtp_out_row(int32_t i) const {
++    if (!mtp_state || i < 0 || (uint32_t) i >= mtp_state->n_tokens) {
++        return -1;
++    }
++
++    return mtp_state->out_row[i];
++}
++
++llama_token llama_context::get_mtp_input_token_ith(int32_t i) {
++    const int32_t r = mtp_out_row(i);
++    if (r < 0) {
++        return LLAMA_TOKEN_NULL;
++    }
++
++    synchronize();
++
++    return mtp_state->tok_out[r];
++}
++
++llama_token llama_context::get_mtp_draft_ith(int32_t i) {
++    const int32_t r = mtp_out_row(i);
++    if (r < 0) {
++        return LLAMA_TOKEN_NULL;
++    }
++
++    synchronize();
++
++    return mtp_state->draft_out[r];
++}
++
++void llama_context::set_mtp_gpu_tokens(llama_seq_id seq_id, bool value) {
++    if (mtp_state && seq_id >= 0 && seq_id < LLAMA_MAX_SEQ) {
++        mtp_state->gpu_tokens[seq_id] = value;
++    }
++}
++
++void llama_context::set_mtp_lookahead(llama_seq_id seq_id, llama_token token) {
++    if (mtp_state && seq_id >= 0 && seq_id < LLAMA_MAX_SEQ) {
++        mtp_state->lookahead[seq_id] = token;
++    }
++}
++
+ //
+ // output
+ //
+@@ -4505,6 +4686,7 @@ llama_context_params llama_context_default_params() {
+         /*.qwen4_loop_cd_ref_prev      =*/ false,
+         /*.qsa_kv_host                 =*/ false,
+         /*.type_idx                    =*/ GGML_TYPE_COUNT,
++        /*.mtp_fused                   =*/ false,
+     };
+ 
+     return result;
+@@ -5254,3 +5436,23 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+ llama_context * llama_get_ctx_other(struct llama_context * ctx) {
+     return ctx->get_cparams().ctx_other;
+ }
++
++bool llama_mtp_fused(const struct llama_context * ctx) {
++    return ctx->get_cparams().mtp_fused;
++}
++
++llama_token llama_get_mtp_input_token_ith(struct llama_context * ctx, int32_t i) {
++    return ctx->get_mtp_input_token_ith(i);
++}
++
++llama_token llama_get_mtp_draft_ith(struct llama_context * ctx, int32_t i) {
++    return ctx->get_mtp_draft_ith(i);
++}
++
++void llama_set_mtp_gpu_tokens(struct llama_context * ctx, llama_seq_id seq_id, bool value) {
++    ctx->set_mtp_gpu_tokens(seq_id, value);
++}
++
++void llama_set_mtp_lookahead(struct llama_context * ctx, llama_seq_id seq_id, llama_token token) {
++    ctx->set_mtp_lookahead(seq_id, token);
++}
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..20eee12 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -241,7 +241,19 @@ struct llama_context {
+             int64_t                          ndata_in_loop,
+             int64_t                          t_loop_start);
+ 
++    // fused MTP (cparams.mtp_fused), see llama_mtp_fused()
++    llama_token get_mtp_input_token_ith(int32_t i);
++    llama_token get_mtp_draft_ith(int32_t i);
++    void        set_mtp_gpu_tokens(llama_seq_id seq_id, bool value);
++    void        set_mtp_lookahead(llama_seq_id seq_id, llama_token token);
++
+ private:
++    // fused MTP: output row of batch index i of the last decode, or -1
++    int32_t mtp_out_row(int32_t i) const;
++
++    // fused MTP: the next token of every batch token, for the NextN tail, see llm_graph_input_mtp_fused
++    void mtp_prepare(const llama_batch & batch, uint32_t n_tokens);
++
+     //
+     // output
+     //
+@@ -493,6 +505,10 @@ private:
+     bool ev_h_nextn_written_recorded = false;
+     bool ev_h_nextn_read_recorded    = false;
+ 
++    // fused MTP state, null unless cparams.mtp_fused, and its host readback buffer
++    std::unique_ptr<llama_mtp_fused_state> mtp_state;
++    ggml_backend_buffer_ptr                buf_mtp_out;
++
+     // keep copies of the per-sequence memory on the device
+     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+ 
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 17afb9d..cc80182 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -2,11 +2,29 @@
+ 
+ #include "llama.h"
+ 
++#include <array>
+ #include <cstdint>
+ #include <vector>
+ 
+ #define LLAMA_MAX_SEQ 256
+ 
++// fused MTP (qwen4exp): what the NextN tail of a decode reads and writes, owned by the context
++struct llama_mtp_fused_state {
++    llama_mtp_fused_state() { lookahead.fill(LLAMA_TOKEN_NULL); }
++
++    std::vector<llama_token> next_by_batch_idx;     // token after each batch token in its sequence, LLAMA_TOKEN_NULL if unknown
++    std::array<bool, LLAMA_MAX_SEQ> gpu_tokens{};   // output rows feed the greedy pick of their logits, see llama_set_mtp_gpu_tokens()
++    std::array<llama_token, LLAMA_MAX_SEQ> lookahead; // token after a sequence's last batch token, used by one decode
++
++    // host copies in pinned memory, in decode output order: the token each NextN row consumed and its greedy draft
++    // a pageable destination would make the readback of a mapped device buffer wait for the whole queue
++    int32_t * tok_out   = nullptr; // [n_out_max]
++    int32_t * draft_out = nullptr; // [n_out_max]
++    uint32_t  n_out_max = 0;
++    std::vector<int32_t> out_row; // output row of each batch index of the last decode, -1 if none
++    uint32_t n_tokens = 0;        // batch size of the last decode
++};
++
+ struct llama_cparams {
+     uint32_t n_ctx;           // context size used during inference
+     uint32_t n_ctx_seq;       // context for a single sequence
+@@ -63,6 +81,9 @@ struct llama_cparams {
+     bool   qsa_kv_host;            // sparse (QSA) attention K/V in GPU-accessible system memory
+     ggml_type type_idx;
+ 
++    bool   mtp_fused = false;          // qwen4exp: NextN tail on every decode, cached in this context's memory
++    llama_mtp_fused_state * mtp_state = nullptr; // owned by the context, null unless mtp_fused
++
+     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
+     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e14fd2a..fe54898 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1626,6 +1626,8 @@ void llm_graph_result::reset() {
+     t_embd_pooled = nullptr;
+     t_embd_span   = nullptr;
+     t_h_nextn     = nullptr;
++    t_mtp_tok     = nullptr;
++    t_mtp_draft   = nullptr;
+ 
+     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
+     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
+@@ -1683,6 +1685,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
+     if (t_h_nextn != nullptr) {
+         ggml_set_output(t_h_nextn);
+     }
++    if (t_mtp_tok != nullptr) {
++        ggml_set_output(t_mtp_tok);
++    }
++    if (t_mtp_draft != nullptr) {
++        ggml_set_output(t_mtp_draft);
++    }
+     {
+         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
+         for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4406399..ac15e58 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1063,6 +1063,10 @@ public:
+     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
+     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+ 
++    // fused MTP tail (cparams.mtp_fused), one entry per output row
++    ggml_tensor * t_mtp_tok     = nullptr; // I32 [n_outputs] token the NextN row consumed
++    ggml_tensor * t_mtp_draft   = nullptr; // I32 [n_outputs] greedy draft of the NextN logits
++
+     std::vector<ggml_tensor *> t_layer_inp;
+ 
+     std::vector<ggml_tensor *> t_sampled;
+@@ -1191,14 +1195,19 @@ struct llm_graph_context {
+ 
+     void cb(ggml_tensor * cur, const char * name, int il) const;
+ 
++    // the graph needs the nextn hidden state of every batch row: unmasked extraction, or the fused MTP tail
++    bool nextn_all_rows() const {
++        return cparams.mtp_fused || (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked);
++    }
++
+     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
+     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {
+-        return inp_out_ids != nullptr && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
++        return inp_out_ids != nullptr && !nextn_all_rows();
+     }
+ 
+     // true when the nextn hidden state must be narrowed to the output rows after it is captured
+     bool crop_after_nextn(const ggml_tensor * inp_out_ids) const {
+-        return inp_out_ids != nullptr && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
++        return inp_out_ids != nullptr && nextn_all_rows();
+     }
+ 
+     //
+@@ -1607,6 +1616,9 @@ struct llm_graph_context {
+ 
+     void build_sampling() const;
+ 
++    // ops after the LM head and the backend samplers, e.g. the qwen4exp fused MTP tail
++    virtual void build_post_sampling() {}
++
+     // write enabled layer inputs into layer_inp_dev at their batch rows
+     void build_layer_inp_dev() const;
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 7558a69..9f3746c 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3455,8 +3455,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             };
+                             filter_recr = [&](uint32_t)    { return false; };
+                         } else {
+-                            filter_attn = [&](uint32_t il) {
+-                                return (il < hparams.n_layer() || il >= hparams.n_layer_physical()) && !hparams.is_recr(il);
++                            // mtp_fused: the NextN block caches in the trunk memory as layer n_layer(), so a rollback,
++                            // the prompt cache and the state files cover it with the trunk. off: no extra layer at all
++                            const bool nextn_kv = arch == LLM_ARCH_QWEN4EXP && cparams.mtp_fused;
++                            filter_attn = [&, nextn_kv](uint32_t il) {
++                                const bool nextn = nextn_kv && il >= hparams.n_layer() && il < hparams.n_layer_physical();
++                                return (il < hparams.n_layer() || il >= hparams.n_layer_physical() || nextn) && !hparams.is_recr(il);
+                             };
+                             filter_recr = [&](uint32_t il) {
+                                 return (il < hparams.n_layer() || il >= hparams.n_layer_physical()) && hparams.is_recr(il);
+@@ -3662,6 +3666,9 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+     // add backend sampling layers (if any)
+     llm->build_sampling();
+ 
++    // ops that read the final logits, e.g. the fused MTP tail
++    llm->build_post_sampling();
++
+     // if the gguf model was converted with --sentence-transformers-dense-modules
+     // there will be two additional dense projection layers
+     // dense linear projections are applied after pooling
+diff --git a/src/models/models.h b/src/models/models.h
+index 31d75d6..be400bd 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3157,7 +3157,19 @@ struct llama_model_qwen4exp : public llama_model_base {
+ 
+     struct graph : public llm_build_delta_net_base {
+         graph(const llm_graph_params & params);
++
++        // cparams.mtp_fused: the NextN block on the trunk's rows, see build_mtp_tail()
++        void build_post_sampling() override;
+     protected:
++        // the trunk inputs the fused NextN block reuses, null in graph_mtp
++        llm_graph_input_attn_kv               * tail_inp_attn  = nullptr;
++        const llama_memory_hybrid_idx_context * tail_mctx      = nullptr;
++        llm_graph_input_kpool                 * tail_inp_kpool = nullptr;
++        ggml_tensor                           * tail_inp_pos   = nullptr;
++        ggml_tensor                           * tail_out_ids   = nullptr;
++
++        void build_mtp_tail();
++
+         // the helpers alone, graph_mtp builds its own body
+         struct no_build {};
+         graph(const llm_graph_params & params, no_build) :
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 646bb6d..8139e11 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -649,6 +649,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     ggml_tensor * inp_pos     = build_inp_pos();
+     ggml_tensor * inp_out_ids = build_inp_out_ids();
+ 
++    // the fused NextN block reuses the trunk's memory inputs, see build_mtp_tail()
++    tail_inp_attn  = inp->get_attn();
++    tail_mctx      = mctx_hyb;
++    tail_inp_kpool = inp_kpool;
++    tail_inp_pos   = inp_pos;
++    tail_out_ids   = inp_out_ids;
++
+     // the wide residual starts as hc identical copies of the embedding
+     ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
+             ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
+@@ -881,6 +888,186 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     res->t_logits = cur;
+ }
+ 
++// Fused MTP: the token each NextN row of the trunk batch consumes. Row k at position p pairs h_p with the token at
++// p + 1: the next batch token of its sequence, or the look-ahead token, both known on the host. An output row takes
++// the greedy pick of its own logits instead when the host does not know the next token, or when its sequence asks
++// for it (llama_set_mtp_gpu_tokens): with a greedy sampler that pick is the token the sampler will choose.
++namespace {
++class llm_graph_input_mtp_fused : public llm_graph_input_i {
++public:
++    llm_graph_input_mtp_fused(const llama_mtp_fused_state * st, uint32_t n_tokens, int64_t n_out, int64_t n_vocab) :
++        st(st), n_tokens(n_tokens), n_out(n_out), n_vocab(n_vocab) {}
++    virtual ~llm_graph_input_mtp_fused() = default;
++
++    void set_input(const llama_ubatch * ubatch) override {
++        GGML_ASSERT(ubatch->n_tokens == n_tokens);
++
++        std::vector<int32_t> next(n_tokens);
++        std::vector<int32_t> sel (n_tokens);
++
++        const bool has_idxs = ubatch->data && ubatch->data->batch_idxs.size() == n_tokens;
++
++        uint32_t o = 0;
++        for (uint32_t k = 0; k < n_tokens; ++k) {
++            llama_token t = LLAMA_TOKEN_NULL;
++            if (has_idxs) {
++                const int32_t bi = ubatch->data->batch_idxs[k];
++                if (bi >= 0 && (size_t) bi < st->next_by_batch_idx.size()) {
++                    t = st->next_by_batch_idx[bi];
++                }
++            }
++
++            // the embedding gather reads row t, so anything outside the vocab counts as unknown
++            if (t < 0 || t >= n_vocab) {
++                t = LLAMA_TOKEN_NULL;
++            }
++
++            // a row without a known next token still writes finite K/V, with its own token as the filler
++            const llama_token own = ubatch->token ? ubatch->token[k] : 0;
++            next[k] = t != LLAMA_TOKEN_NULL ? t : (own >= 0 && own < n_vocab ? own : 0);
++            sel[k]  = (int32_t) k;
++
++            if (ubatch->output && ubatch->output[k]) {
++                const llama_seq_id s = ubatch->seq_id[k][0];
++                const bool greedy = t == LLAMA_TOKEN_NULL || (s >= 0 && s < LLAMA_MAX_SEQ && st->gpu_tokens[s]);
++                if (greedy) {
++                    sel[k] = (int32_t) (n_tokens + o);
++                }
++                ++o;
++            }
++        }
++
++        ggml_backend_tensor_set(inp_next, next.data(), 0, n_tokens*sizeof(int32_t));
++        if (inp_sel) {
++            ggml_backend_tensor_set(inp_sel, sel.data(), 0, n_tokens*sizeof(int32_t));
++        }
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        return params.cparams.mtp_state == st && params.ubatch.n_tokens == n_tokens && (int64_t) params.n_outputs == n_out;
++    }
++
++    ggml_tensor * inp_next = nullptr; // I32 [1, n_tokens] the host-known next token of each row
++    ggml_tensor * inp_sel  = nullptr; // I32 [n_tokens]    row of [next | greedy] each row reads, null without outputs
++
++    const llama_mtp_fused_state * st;
++    const uint32_t n_tokens;
++    const int64_t  n_out;
++    const int64_t  n_vocab;
++};
++} // namespace
++
++void llama_model_qwen4exp::graph::build_post_sampling() {
++    // graph_mtp leaves the trunk inputs unset
++    if (!cparams.mtp_fused || cparams.mtp_state == nullptr || tail_inp_attn == nullptr || res->t_h_nextn == nullptr) {
++        return;
++    }
++
++    build_mtp_tail();
++}
++
++// The NextN block (graph_mtp) on every row of the trunk batch, as layer n_layer() of the trunk memory. Each row writes
++// its blk.40 K/V and indexer key into its own cell, so the existing rollback keeps exactly the rows of the accepted
++// tokens. Only the output rows go on past the attention, to the greedy draft of the NextN logits.
++void llama_model_qwen4exp::graph::build_mtp_tail() {
++    GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
++
++    const int64_t hc = hparams.dsv4_hc_mult;
++    const int     il = hparams.n_layer();
++
++    const auto & layer = model.layers[il];
++
++    GGML_ASSERT(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm && layer.nextn.hc_head_norm &&
++            "fused MTP needs the MTP block, load the model with MTP enabled");
++    GGML_ASSERT(res->t_h_nextn->ne[0] == n_embd*hc && res->t_h_nextn->ne[1] == n_tokens &&
++            "fused MTP needs the hc-wide residual of every batch row");
++
++    const int64_t n_out = res->t_logits ? res->t_logits->ne[1] : 0;
++
++    auto inp = std::make_unique<llm_graph_input_mtp_fused>(cparams.mtp_state, (uint32_t) n_tokens, n_out, model.tok_embd->ne[1]);
++
++    inp->inp_next = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_tokens);
++    ggml_set_input(inp->inp_next);
++
++    ggml_tensor * tok = nullptr;
++    if (n_out > 0) {
++        inp->inp_sel = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
++        ggml_set_input(inp->inp_sel);
++
++        // the greedy pick of the target logits, lowest index on ties like the greedy sampler
++        ggml_tensor * tok_greedy = ggml_argmax(ctx0, res->t_logits);
++        cb(tok_greedy, "mtp_tok_greedy", il);
++
++        ggml_tensor * cand = ggml_concat(ctx0, inp->inp_next, ggml_reshape_2d(ctx0, tok_greedy, 1, n_out), 1);
++        tok = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, cand, inp->inp_sel), n_tokens);
++    } else {
++        tok = ggml_reshape_1d(ctx0, inp->inp_next, n_tokens);
++    }
++    cb(tok, "mtp_tok", il);
++
++    res->add_input(std::move(inp));
++
++    // == graph_mtp, on the trunk's rows and memory inputs ==
++    ggml_tensor * tok_embd = ggml_get_rows(ctx0, model.tok_embd, tok);
++    cb(tok_embd, "mtp_tok_embd", il);
++
++    ggml_tensor * h_norm = build_norm(res->t_h_nextn, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
++    h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
++    cb(h_norm, "mtp_hnorm", il);
++
++    ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
++    e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
++    cb(e_norm, "mtp_enorm", il);
++
++    // one matmul over all hc*n_tokens rows (upstream #33702)
++    ggml_tensor * eh_in  = ggml_concat(ctx0, e_norm, h_norm, 0); // [2*n_embd, hc, n_tokens]
++    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_reshape_2d(ctx0, eh_in, 2*n_embd, hc*n_tokens));
++    res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
++    cb(res_hc, "mtp_eh_proj", il);
++
++    hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
++    ggml_tensor * cur = build_layer_attn(tail_inp_attn, tail_mctx, tail_inp_kpool, attn_mix.cur, tail_inp_pos, il);
++
++    if (n_out == 0) {
++        // no draft to make: the rows only fill their cells
++        ggml_build_forward_expand(gf, cur);
++        return;
++    }
++
++    if (n_out < n_tokens) {
++        // everything below is per row, so drop the rows that produce no draft
++        cur             = ggml_get_rows(ctx0, cur, tail_out_ids);
++        attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, tail_out_ids);
++
++        res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
++        res_hc = ggml_get_rows(ctx0, res_hc, tail_out_ids);
++        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_out);
++
++        tok = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, tok, 1, n_tokens), tail_out_ids), n_out);
++    }
++
++    res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
++
++    hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
++    cur    = build_layer_ffn(ffn_mix.cur, il);
++    res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
++    cb(res_hc, "mtp_h", il);
++
++    hc_mix head_mix = build_hc_mix(res_hc, layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
++            nullptr, nullptr, il);
++    cb(head_mix.cur, "mtp_result_norm", il);
++
++    ggml_tensor * logits = build_lora_mm(model.output, head_mix.cur);
++    cb(logits, "mtp_result_output", il);
++
++    res->t_mtp_tok   = tok;
++    res->t_mtp_draft = ggml_argmax(ctx0, logits);
++    cb(res->t_mtp_draft, "mtp_draft", il);
++
++    ggml_build_forward_expand(gf, res->t_mtp_tok);
++    ggml_build_forward_expand(gf, res->t_mtp_draft);
++}
++
+ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
+                 ggml_tensor * input,
+                         int   il) {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 038cf3d..ea2c8a1 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1387,7 +1387,13 @@ private:
+                     return false;
+                 }
+ 
+-                if (ctx_dft == nullptr) {
++                // fused MTP: the target context drafts in its own decode (env LLAMA_MTP_FUSED=0 for the draft context)
++                const bool mtp_fused = spec_mtp && !has_draft && llama_mtp_fused(ctx_tgt);
++                if (mtp_fused) {
++                    SRV_INF("%s", "fused MTP: one target decode verifies and drafts, no MTP draft context\n");
++                }
++
++                if (ctx_dft == nullptr && !mtp_fused) {
+                     SRV_ERR("%s", "failed to create MTP context\n");
+                     return false;
+                 }
+@@ -2075,6 +2081,16 @@ private:
+                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
+             }
+ 
++            // fused MTP: a greedy sampler picks the argmax, so the NextN rows can consume it before the sampler runs and a
++            // rejected draft still leaves the next draft behind. other samplers feed the batch tokens to the NextN rows
++            if (llama_mtp_fused(ctx_tgt)) {
++                const auto & sp = task.params.sampling;
++                const bool greedy = sp.temp <= 0.0f &&
++                    sp.penalty_repeat == 1.0f && sp.penalty_freq == 0.0f && sp.penalty_present == 0.0f &&
++                    sp.dry_multiplier == 0.0f && sp.logit_bias.empty();
++                llama_set_mtp_gpu_tokens(ctx_tgt, slot.id, greedy);
++            }
++
+             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
+             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());
+ 
+@@ -4537,6 +4553,14 @@ private:
+                         if (!is_user_start && !near_prompt_end) {
+                             do_checkpoint = false;
+                         }
++
++                        // fused MTP: the NextN row of the chunk's last token pairs with the first token of the next chunk
++                        if (n_tokens_cur > 0 && llama_mtp_fused(ctx_tgt)) {
++                            const llama_token tok_next = input_tokens[slot.prompt.n_tokens()];
++                            if (tok_next != LLAMA_TOKEN_NULL) {
++                                llama_set_mtp_lookahead(ctx_tgt, slot.id, tok_next);
++                            }
++                        }
+                     }
+ 
+                     const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+-- 
+2.56.0.windows.4
+
