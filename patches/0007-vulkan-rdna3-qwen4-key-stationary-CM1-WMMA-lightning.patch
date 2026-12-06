@@ -1,7 +1,7 @@
 From 7e734bd3f652e3e64535577a0c609d65fc4b85d4 Mon Sep 17 00:00:00 2001
 From: zefoks <github.sandpit974@passmail.com>
 Date: Sat, 5 Dec 2026 14:37:55 +0100
-Subject: [PATCH 07/12] vulkan(rdna3/qwen4): key-stationary CM1 WMMA
+Subject: [PATCH 07/13] vulkan(rdna3/qwen4): key-stationary CM1 WMMA
  lightning_indexer (4.7x faster) and 3x/4x sparse QSA crossover
 
 ---

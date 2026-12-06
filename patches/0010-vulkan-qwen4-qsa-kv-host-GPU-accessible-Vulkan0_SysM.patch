@@ -1,7 +1,7 @@
 From 0563c216abe3813f0ed4d4b2bc51e93940808786 Mon Sep 17 00:00:00 2001
 From: zefoks <github.sandpit974@passmail.com>
 Date: Sun, 6 Dec 2026 14:15:04 +0100
-Subject: [PATCH 10/12] vulkan(qwen4): --qsa-kv-host GPU-accessible
+Subject: [PATCH 10/13] vulkan(qwen4): --qsa-kv-host GPU-accessible
  Vulkan0_SysMem sparse QSA KV cache (1M ncmoe=0)
 
 ---
