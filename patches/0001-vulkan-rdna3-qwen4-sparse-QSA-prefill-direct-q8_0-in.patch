@@ -1,7 +1,7 @@
 From bf53730ac4920160045a567fb25dba0cadf33877 Mon Sep 17 00:00:00 2001
 From: zefoks <github.sandpit974@passmail.com>
 Date: Fri, 4 Dec 2026 20:56:00 +0100
-Subject: [PATCH 01/14] vulkan(rdna3/qwen4): sparse QSA prefill, direct q8_0
+Subject: [PATCH 01/15] vulkan(rdna3/qwen4): sparse QSA prefill, direct q8_0
  indexer, radix TOP_K
 
 ---

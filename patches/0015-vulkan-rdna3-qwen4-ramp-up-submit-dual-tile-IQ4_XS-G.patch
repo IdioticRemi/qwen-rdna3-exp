@@ -1,0 +1,173 @@
+From 521b88f86e08fd7a45f8368d89fc9093e8ecab5c Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Sun, 6 Dec 2026 17:07:51 +0100
+Subject: [PATCH 15/15] vulkan(rdna3,qwen4): ramp-up submit, dual-tile IQ4_XS
+ GLU overlap, 2x-wave Q6_K HC_PRE
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 15 +++++++-----
+ .../mul_mat_vec_q6_k_hc_pre.comp              | 24 +++++++++----------
+ .../vulkan-shaders/mul_mat_vecq.comp          | 16 +++++++++----
+ 3 files changed, 32 insertions(+), 23 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 9e51386..2aee979 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3557,9 +3557,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 if (i == 0) {
+                     ggml_vk_create_pipeline(device, device->pipeline_mat_vec_q6_k_short_silu, "mul_mat_vec_q6_k_short_silu_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16],
+                                             "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {32, 2, 1, 1, 1}, 1, true, true, 32);
+-                    // two d per workgroup, one per half-wave
++                    // one output per workgroup, with two HC streams per half-wave
+                     ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q6_k_hc_pre, "mul_mat_vec_q6_k_hc_pre_f32", mul_mat_vec_q6_k_hc_pre_f32_len, mul_mat_vec_q6_k_hc_pre_f32_data,
+-                                            "main", 4, sizeof(vk_op_q6_k_hc_pre_push_constants), {2, 1, 1}, {}, 1, true, true, 32);
++                                            "main", 4, sizeof(vk_op_q6_k_hc_pre_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
+                 }
+             }
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F32 ][i], "mul_mat_vec_f32_f32_f32",  arr_dmmv_f32_f32_f32_len[reduc],  arr_dmmv_f32_f32_f32_data[reduc],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {wg_size_subgroup, 1, i+1}, 1, false, use_subgroups, force_subgroup_size);
+@@ -3717,7 +3717,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             }
+             if (device->architecture == AMD_RDNA3 && device->integer_dot_signed &&
+                 use_subgroups && w == DMMV_WG_SIZE_SUBGROUP) {
+-                const uint32_t rows_id = rm_id(rm_stdq_int);
++                const uint32_t rows_id = 2;
+                 ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_id_iq4_xs_q8_1_glu, "mul_mat_vec_id_iq4_xs_q8_1_f32_glu_subgroup",
+                                         mul_mat_vec_id_iq4_xs_q8_1_f32_glu_subgroup_len, mul_mat_vec_id_iq4_xs_q8_1_f32_glu_subgroup_data,
+                                         "main", 5, sizeof(vk_mat_vec_id_push_constants), {rows_id, 1, 1}, {subgroup_size_int, rows_id, 1},
+@@ -8785,7 +8785,7 @@ static void ggml_vk_mul_mat_vec_q6_k_hc_pre(ggml_backend_vk_context * ctx, vk_co
+ 
+     const ggml_tensor * w = mm->src[0];
+     const uint32_t n_embd = (uint32_t)xn->ne[0];
+-    GGML_ASSERT(w->type == GGML_TYPE_Q6_K && w->ne[0] == 256 && w->ne[1] == 4 * xn->ne[0] && xn->ne[1] == 4 && n_embd % 2 == 0);
++    GGML_ASSERT(w->type == GGML_TYPE_Q6_K && w->ne[0] == 256 && w->ne[1] == 4 * xn->ne[0] && xn->ne[1] == 4);
+ 
+     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+ 
+@@ -17546,7 +17546,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 const ggml_tensor * rs = pre->src[1];
+                 const int64_t n_embd = xn->ne[0];
+                 if (xn->type != GGML_TYPE_F32 || !vk_buf(xn) || !ggml_is_contiguous(xn) || xn->ne[1] != 4 || xn->ne[2] != 1 || xn->ne[3] != 1 ||
+-                    n_embd % 2 != 0 || (uint64_t) (n_embd / 2) > ctx->device->properties.limits.maxComputeWorkGroupCount[0]) {
++                    (uint64_t) n_embd > ctx->device->properties.limits.maxComputeWorkGroupCount[0]) {
+                     continue;
+                 }
+                 // the gate reaches the op through a reshape of the MUL_MAT
+@@ -18240,7 +18240,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
+         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
+-        bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
++        const uint32_t submit_node_limit = (submit_count == 0) ? std::min(32u, ctx->device->max_nodes_per_submit) :
++                                           (submit_count == 1) ? std::min(160u, ctx->device->max_nodes_per_submit) :
++                                                                 ctx->device->max_nodes_per_submit;
++        bool submit = (submitted_nodes >= submit_node_limit) ||
+                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
+                       (i + ctx->num_additional_fused_ops >= last_node) ||
+                       (almost_ready && !ctx->almost_ready_fence_pending);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k_hc_pre.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k_hc_pre.comp
+index c187d60..a0f34df 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k_hc_pre.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k_hc_pre.comp
+@@ -12,8 +12,8 @@
+ //   gate[r]  = sum_k w_up[r, k] * silu(x[k])           (Q6_K, K = 256, r = c*n_embd + d)
+ //   dst[d]   = scale * sum_c xn[c*n_embd + d] * sigmoid(gate[c*n_embd + d])
+ //
+-// Wave32: each half-wave does one d for all 4 streams. The Q6_K math and the reduction
+-// are the same as mul_mat_vec_q6_k.comp with SHORT_K = 1, B_SILU = 1, so the result matches.
++// Wave32: one output d per wave, with the two half-waves handling even and odd streams.
++// Keep the Q6_K math and masked half-wave reductions used by the short-K mat-vec.
+ 
+ layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+ 
+@@ -30,14 +30,11 @@ layout(binding = 1) readonly buffer BV4 {vec4 data_b_v4[];};
+ layout(binding = 2) readonly buffer X {float data_x[];};
+ layout(binding = 3) writeonly buffer D {float data_d[];};
+ 
+-const uint HC = 4;
+-
+ void main() {
+     const uint tid  = gl_LocalInvocationID.x;
+     const uint ix   = tid / 16;
+     const uint itid = tid % 16;
+-    // host checks n_embd is even, so d < n_embd
+-    const uint d = 2 * gl_WorkGroupID.x + ix;
++    const uint d = gl_WorkGroupID.x;
+ 
+     const uint v_im = itid / 8;
+     const uint v_in = itid - 8 * v_im;
+@@ -49,7 +46,7 @@ void main() {
+     const uint s_offset  =  8 * v_im + is;
+     const uint y_offset  = 128 * v_im + l0;
+ 
+-    // silu(x) once for all 4 streams
++    // Reuse silu(x) across both streams handled by this half-wave.
+     vec4 by0  = data_b_v4[y_offset / 4     ];
+     vec4 by32 = data_b_v4[y_offset / 4 +  8];
+     vec4 by64 = data_b_v4[y_offset / 4 + 16];
+@@ -61,7 +58,8 @@ void main() {
+ 
+     float result = 0.0f;
+ 
+-    [[unroll]] for (uint c = 0; c < HC; ++c) {
++    [[unroll]] for (uint c0 = 0; c0 < 4; c0 += 2) {
++        const uint c = c0 + ix;
+         const uint ib0 = c * p.n_embd + d;
+ 
+         const uint32_t ql0_u32  = uint32_t(data_a_packed16[ib0].ql[ql_offset / 2])      | (uint32_t(data_a_packed16[ib0].ql[ql_offset / 2 + 1]) << 16);
+@@ -106,14 +104,14 @@ void main() {
+         // one full-wave add per row, the other half-wave adds zeros (as the 2-row mat-vec does)
+         const float g0 = subgroupAdd(ix == 0 ? v : 0.0f);
+         const float g1 = subgroupAdd(ix == 1 ? v : 0.0f);
+-        const float g  = ix == 0 ? g0 : g1;
+-
+-        if (itid == 0) {
+-            result = fma(data_x[p.x_offset + c * p.n_embd + d], 1.0f / (1.0f + exp(-g)), result);
++        if (tid == 0) {
++            const uint x = p.x_offset + c0 * p.n_embd + d;
++            result = fma(data_x[x], 1.0f / (1.0f + exp(-g0)), result);
++            result = fma(data_x[x + p.n_embd], 1.0f / (1.0f + exp(-g1)), result);
+         }
+     }
+ 
+-    if (itid == 0) {
++    if (tid == 0) {
+         data_d[p.d_offset + d] = p.scale * result;
+     }
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
+index 1fd4e83..f466207 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
+@@ -93,16 +93,24 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS],
+         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+             temp[j][n] += dot_a_tile(a_tiles[n]);
+         }
++#elif defined(FUSED_GLU)
++        a_tile gate_tiles[NUM_ROWS];
++        a_tile up_tiles[NUM_ROWS];
++        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
++            const uint a_block_idx = ((first_row + n)*p.ncols + col)/QUANT_K_Q8_1 + a_offset;
++            gate_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);
++            up_tiles[n] = load_up_tile(a_block_idx, b_qs_idx);
++        }
++        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
++            temp[j][n] += dot_a_tile(gate_tiles[n]);
++            temp_up[n] += dot_a_tile(up_tiles[n]);
++        }
+ #else
+         uint ibi = first_row*p.ncols;
+         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+             const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
+             ibi += p.ncols;
+             temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);
+-#ifdef FUSED_GLU
+-            // Reuse the activation block and finish each weight tile before loading the next.
+-            temp_up[n] += dot_a_tile(load_up_tile(a_block_idx, b_qs_idx));
+-#endif
+         }
+ #endif
+     }
+-- 
+2.56.0.windows.4
+
