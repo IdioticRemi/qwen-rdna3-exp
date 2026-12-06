@@ -22,7 +22,7 @@
   <rect x="1" y="1" width="1198" height="758" rx="15" fill="none" stroke="#1f2937" stroke-width="2"/>
 
   <!-- Title -->
-  <text x="36" y="46" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="22" font-weight="700">Optimization Trajectory Across Patches (Stock 0570c97 → Patch 0017)</text>
+  <text x="36" y="46" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="22" font-weight="700">Optimization Trajectory Across Patches (Stock 0570c97 → Patch 0018)</text>
   <text x="36" y="68" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="12.5">RX 7900 XTX (gfx1100, Vulkan, Windows 11) · Qwen4-35B-A3B UD-IQ4_XS · Verified Parity (0.0000% PPL Delta) &amp; 0 VGPR Spills</text>
 
   <!-- ================= PANEL 1: DECODE TRAJECTORY (TOP LEFT) ================= -->
@@ -60,7 +60,7 @@
     <text x="326" y="375">0005-06</text>
     <text x="405" y="375">0007-08</text>
     <text x="485" y="375">0010-11</text>
-    <text x="564" y="375">0012-17</text>
+    <text x="564" y="375">0012-18</text>
   </g>
   <g fill="#475569" font-family="Segoe UI, Arial, sans-serif" font-size="9" text-anchor="middle">
     <text x="167" y="390">QSA/W32</text>
@@ -68,7 +68,7 @@
     <text x="326" y="390">MoE/TopK</text>
     <text x="405" y="390">WMMA/MTP</text>
     <text x="485" y="390">SysKV</text>
-    <text x="564" y="390">Fuse+FixK</text>
+    <text x="564" y="390">Mirror</text>
   </g>
 
   <!-- Series 1: 128K MTP-2 Code: 141.7, 152.0, 157.5, 157.5, 164.4, 164.4, 164.4 -->
@@ -102,16 +102,16 @@
   <text x="92" y="290" fill="#a78bfa" font-family="Consolas, monospace" font-size="10">95.0</text>
   <text x="556" y="222" text-anchor="end" fill="#a78bfa" font-family="Consolas, monospace" font-size="11" font-weight="700">129.7</text>
 
-  <!-- Series 4: 1M Native (53K): 49.6 (pre-0005), 49.6, 49.6, 67.9, 67.9, 108.4, 119.4 -->
+  <!-- Series 4: 1M Native (53K): 49.6 (pre-0005), 49.6, 49.6, 67.9, 67.9, 108.4, 120.2 -->
   <polyline fill="none" stroke="#34d399" stroke-width="2.75"
-    points="88,341 167,341 247,341 326,315 405,315 485,257 564,242"/>
+    points="88,341 167,341 247,341 326,315 405,315 485,257 564,240"/>
   <g fill="#34d399">
     <circle cx="88" cy="341" r="3.5"/><circle cx="247" cy="341" r="3.5"/><circle cx="326" cy="315" r="4"/>
-    <circle cx="405" cy="315" r="3.5"/><circle cx="485" cy="257" r="4"/><circle cx="564" cy="242" r="4.5"/>
+    <circle cx="405" cy="315" r="3.5"/><circle cx="485" cy="257" r="4"/><circle cx="564" cy="240" r="4.5"/>
   </g>
   <text x="92" y="335" fill="#34d399" font-family="Consolas, monospace" font-size="10">49.6 (ncmoe=20)</text>
   <text x="326" y="332" text-anchor="middle" fill="#34d399" font-family="Consolas, monospace" font-size="10">67.9</text>
-  <text x="564" y="269" text-anchor="end" fill="#34d399" font-family="Consolas, monospace" font-size="11" font-weight="700">119.4 (ncmoe=0)</text>
+  <text x="564" y="269" text-anchor="end" fill="#34d399" font-family="Consolas, monospace" font-size="11" font-weight="700">120.2 (Q8: 118.4)</text>
 
   <!-- ================= PANEL 2: PREFILL TRAJECTORY (TOP RIGHT) ================= -->
   <rect x="610" y="88" width="554" height="320" rx="12" fill="#0f172a" stroke="#1e293b"/>
@@ -148,7 +148,7 @@
     <text x="900" y="375">0005-06</text>
     <text x="979" y="375">0007-08</text>
     <text x="1059" y="375">0010-11</text>
-    <text x="1138" y="375">0012-17</text>
+    <text x="1138" y="375">0012-18</text>
   </g>
   <g fill="#475569" font-family="Segoe UI, Arial, sans-serif" font-size="9" text-anchor="middle">
     <text x="741" y="390">SparseQSA</text>
@@ -156,7 +156,7 @@
     <text x="900" y="390">TopKCells</text>
     <text x="979" y="390">CM1 WMMA</text>
     <text x="1059" y="390">SysKV</text>
-    <text x="1138" y="390">Fuse+FixK</text>
+    <text x="1138" y="390">Mirror</text>
   </g>
 
   <!-- 256K 53K sparse: 1880, 2350, 2380, 2380, 2780, 2780, 2780 -->
@@ -179,16 +179,16 @@
   <text x="668" y="348" fill="#38bdf8" font-family="Consolas, monospace" font-size="10">781</text>
   <text x="1136" y="209" text-anchor="end" fill="#38bdf8" font-family="Consolas, monospace" font-size="11" font-weight="700">2,544 (3.26×)</text>
 
-  <!-- 1M 53K sparse: 1147 (pre-0005), 1147, 1147, 1267, 1381, 2626, 2781 -->
+  <!-- 1M 53K sparse: 1147 (pre-0005), 1147, 1147, 1267, 1381, 2626, 2802 -->
   <polyline fill="none" stroke="#34d399" stroke-width="2.75"
-    points="662,303 741,303 821,303 900,294 979,285 1059,185 1138,173"/>
+    points="662,303 741,303 821,303 900,294 979,285 1059,185 1138,171"/>
   <g fill="#34d399">
     <circle cx="662" cy="303" r="3.5"/><circle cx="900" cy="294" r="4"/><circle cx="979" cy="285" r="4"/>
-    <circle cx="1059" cy="185" r="4.5"/><circle cx="1138" cy="173" r="4.5"/>
+    <circle cx="1059" cy="185" r="4.5"/><circle cx="1138" cy="171" r="4.5"/>
   </g>
   <text x="780" y="319" text-anchor="middle" fill="#34d399" font-family="Consolas, monospace" font-size="10">1,147 (ncmoe=20)</text>
   <text x="979" y="302" text-anchor="middle" fill="#34d399" font-family="Consolas, monospace" font-size="10">1,381</text>
-  <text x="1032" y="238" text-anchor="end" fill="#34d399" font-family="Consolas, monospace" font-size="11" font-weight="700">2,781 (2.42×)</text>
+  <text x="1032" y="238" text-anchor="end" fill="#34d399" font-family="Consolas, monospace" font-size="11" font-weight="700">2,802 (2.44×)</text>
 
   <!-- ================= PANEL 3: DISPATCHES / TOK & GPU LATENCY (BOTTOM FULL WIDTH) ================= -->
   <rect x="36" y="428" width="1128" height="302" rx="12" fill="#0f172a" stroke="#1e293b"/>
@@ -233,11 +233,11 @@
 
   <g transform="translate(706, 592)">
     <rect width="432" height="68" rx="8" fill="#06281e" stroke="#10b981"/>
-    <text x="14" y="22" fill="#6ee7b7" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700">PATCH 0012–0017 FUSED + FIXED-K (1M, ncmoe=0)</text>
-    <text x="14" y="45" fill="#34d399" font-family="Consolas, monospace" font-size="17" font-weight="700">1,168 dispatches · 119.4 t/s (2.41×)</text>
-    <text x="14" y="61" fill="#a7f3d0" font-family="Consolas, monospace" font-size="11">-660 disp (-36.1%) · 1M PP: 2,781 (2.42×) · MTP-2: 201 t/s</text>
+    <text x="14" y="22" fill="#6ee7b7" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700">PATCH 0012–0018 + QSA ROW MIRROR (1M, ncmoe=0)</text>
+    <text x="14" y="45" fill="#34d399" font-family="Consolas, monospace" font-size="17" font-weight="700">120.2 q4 / 118.4 Q8 tok/s (2.42×)</text>
+    <text x="14" y="61" fill="#a7f3d0" font-family="Consolas, monospace" font-size="11">1,168 disp (-36%) · 1M PP: 2,802 q4 / 2,491 Q8</text>
   </g>
 
-  <text x="706" y="688" fill="#94a3b8" font-family="Consolas, monospace" font-size="11">Q5_K K=2048 (43 VGPRs) · Q4_K K=512 (53) · IQ4_XS GLU (30)</text>
-  <text x="706" y="706" fill="#94a3b8" font-family="Consolas, monospace" font-size="11">Hoisted QSA fills (-18) · head_mix HC (-7) · 0 VGPR spills</text>
+  <text x="706" y="688" fill="#94a3b8" font-family="Consolas, monospace" font-size="11">QSA Row Mirror: 1M Q8 FA 1,098→801 µs (1.37×, 43 MiB VRAM)</text>
+  <text x="706" y="706" fill="#94a3b8" font-family="Consolas, monospace" font-size="11">0.0000% PPL delta · Byte-exact decode · 0 VGPR/SGPR spills</text>
 </svg>

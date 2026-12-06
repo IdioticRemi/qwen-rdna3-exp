@@ -1,0 +1,1082 @@
+From db8e4d620e4f53fa50ff701bf45770d976fdf4ee Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Sun, 6 Dec 2026 21:30:21 +0100
+Subject: [PATCH] vulkan(rdna3,qwen4): generation-tagged VRAM QSA row mirror
+ for --qsa-kv-host (1M Q8: 118.4 t/s, 1M q4: 120.2 t/s)
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp  |  55 +++++
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h     |   3 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  31 +++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 213 ++++++++++++++++--
+ .../vulkan-shaders/copy_to_quant.comp         |  11 +
+ .../vulkan-shaders/flash_attn.comp            |  26 +--
+ .../vulkan-shaders/flash_attn_base.glsl       |  18 +-
+ .../vulkan-shaders/flash_attn_cm1.comp        |  16 +-
+ .../vulkan-shaders/flash_attn_dequant.glsl    |  26 +++
+ .../vulkan-shaders/flash_attn_mmq_funcs.glsl  |  28 +--
+ .../vulkan-shaders/qsa_mirror.glsl            |  15 ++
+ .../vulkan-shaders/qsa_mirror_plan.comp       |  57 +++++
+ .../vulkan-shaders/qsa_mirror_update.comp     |  32 +++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |  22 +-
+ 14 files changed, 498 insertions(+), 55 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/qsa_mirror.glsl
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/qsa_mirror_plan.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/qsa_mirror_update.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 6c3e789..b4ba300 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -287,6 +287,7 @@ vk_buffer ggml_vk_create_buffer_sysmem(vk_device& device, size_t size) {
+         throw e;
+     }
+ 
++    buf->sysmem = true;
+     if (buf->size > 0) {
+         GGML_ASSERT(!(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal));
+ 
+@@ -313,6 +314,33 @@ vk_buffer ggml_vk_create_buffer_sysmem(vk_device& device, size_t size) {
+     return buf;
+ }
+ 
++// Transfers and arbitrary graph writes invalidate each overlapping cache in O(1)
++// per layer, without clearing its VRAM. A small SET_ROWS can instead update the
++// matching tag table in the same dispatch as its quantized write.
++std::shared_ptr<vk_qsa_mirror> ggml_vk_qsa_mirror_write(
++        vk_buffer_struct & buffer, size_t offset, size_t size, const ggml_backend_vk_context * row_writer) {
++    if (!buffer.qsa_mirror_registered.load(std::memory_order_acquire) || size == 0) {
++        return {};
++    }
++    std::lock_guard<std::mutex> lock(buffer.qsa_mirror_mutex);
++    std::shared_ptr<vk_qsa_mirror> row_mirror;
++    for (const auto & region : buffer.qsa_mirror_regions) {
++        if (offset >= region.offset + region.size || region.offset >= offset + size) {
++            continue;
++        }
++        auto mirror = region.mirror.lock();
++        if (!mirror) {
++            continue;
++        }
++        if (!row_mirror && row_writer == mirror->owner && offset == region.offset && size == region.size) {
++            row_mirror = std::move(mirror);
++        } else {
++            mirror->generation.fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++    return row_mirror;
++}
++
+ void ggml_vk_destroy_buffer(vk_buffer& buf) {
+     if (buf == nullptr) {
+         return;
+@@ -597,6 +625,9 @@ void ggml_vk_flush_transfer_writes(vk_context & ctx) {
+ 
+ bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height, bool sync_staging) {
+     VK_LOG_DEBUG("ggml_vk_buffer_write_2d_async(" << width << ", " << height << ")");
++    if (dst->sysmem && width && height) {
++        ggml_vk_qsa_mirror_write(*dst, offset, (height - 1) * dpitch + width);
++    }
+     // Check if src is pinned memory
+     vk_buffer buf = nullptr;
+     size_t buf_offset = 0;
+@@ -697,6 +728,9 @@ void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, si
+                 memcpy((uint8_t *)dst->ptr + offset + i * dpitch, (const uint8_t *) src + i * spitch, width);
+             }
+         }
++        if (dst->sysmem && width && height) {
++            ggml_vk_qsa_mirror_write(*dst, offset, (height - 1) * dpitch + width);
++        }
+     } else {
+         std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
+ 
+@@ -838,6 +872,9 @@ void ggml_vk_buffer_copy_async(vk_context& ctx, vk_buffer& dst, size_t dst_offse
+     // Make sure both buffers are on same device
+     GGML_ASSERT(src->device == dst->device);
+ 
++    if (dst->sysmem) {
++        ggml_vk_qsa_mirror_write(*dst, dst_offset, size);
++    }
+     VkBufferCopy bc{ src_offset, dst_offset, size };
+ 
+     vkCmdCopyBuffer(ctx->s->buffer->buf, (VkBuffer)src->buffer, (VkBuffer)dst->buffer, 1, &bc);
+@@ -865,6 +902,9 @@ void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size
+ 
+ void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset, uint32_t c, size_t size) {
+     VK_LOG_DEBUG("ggml_vk_buffer_memset_async(" << offset << ", " << c << ", " << size << ")");
++    if (dst->sysmem) {
++        ggml_vk_qsa_mirror_write(*dst, offset, size);
++    }
+ 
+     if (dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible &&
+         dst->device->uma) {
+@@ -878,6 +918,9 @@ void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset,
+ 
+ void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t size) {
+     VK_LOG_DEBUG("ggml_vk_buffer_memset(" << offset << ", " << c << ", " << size << ")");
++    if (dst->sysmem) {
++        ggml_vk_qsa_mirror_write(*dst, offset, size);
++    }
+ 
+     if (dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible &&
+         dst->device->uma) {
+@@ -937,6 +980,9 @@ size_t ggml_vk_buffer_write_n_async(vk_context& subctx, const vk_buffer_region *
+         ggml_vk_host_get(r.buf->device, r.host, pinned, pinned_offset);
+ 
+         if (pinned != nullptr) {
++            if (r.buf->sysmem) {
++                ggml_vk_qsa_mirror_write(*r.buf, r.offset, r.size);
++            }
+             subctx->s->buffer->buf.copyBuffer(pinned->buffer, r.buf->buffer, { vk::BufferCopy{ pinned_offset, r.offset, r.size } });
+             continue;
+         }
+@@ -945,6 +991,9 @@ size_t ggml_vk_buffer_write_n_async(vk_context& subctx, const vk_buffer_region *
+             break;
+         }
+ 
++        if (r.buf->sysmem) {
++            ggml_vk_qsa_mirror_write(*r.buf, r.offset, r.size);
++        }
+         subctx->s->buffer->buf.copyBuffer((*staging)->buffer, r.buf->buffer, { vk::BufferCopy{ *staging_offset, r.offset, r.size } });
+         deferred_memcpy((uint8_t *) (*staging)->ptr + *staging_offset, r.host, r.size, &subctx->in_memcpys);
+         *staging_offset += r.size;
+@@ -988,6 +1037,9 @@ void ggml_vk_buffer_copy_n_async(vk_context& subctx, const vk_buffer_copy_region
+     for (size_t i = 0; i < n; i++) {
+         const vk_buffer_copy_region & r = regions[i];
+         GGML_ASSERT(r.src->device == r.dst->device);
++        if (r.dst->sysmem) {
++            ggml_vk_qsa_mirror_write(*r.dst, r.dst_offset, r.size);
++        }
+         subctx->s->buffer->buf.copyBuffer(r.src->buffer, r.dst->buffer, { vk::BufferCopy{ r.src_offset, r.dst_offset, r.size } });
+     }
+ }
+@@ -1004,6 +1056,9 @@ void ggml_vk_buffer_write_n(const vk_buffer_region * regions, size_t n) {
+         if (r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
+             GGML_ASSERT(r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
+             memcpy((uint8_t *) r.buf->ptr + r.offset, r.host, r.size);
++            if (r.buf->sysmem) {
++                ggml_vk_qsa_mirror_write(*r.buf, r.offset, r.size);
++            }
+             continue;
+         }
+         GGML_ASSERT(pending.empty() || r.buf->device == pending[0].buf->device);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 0edc95b..effcfca 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -42,6 +42,9 @@ bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_f
+ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type k_type = GGML_TYPE_F16, ggml_type v_type = GGML_TYPE_F16);
+ 
+ // buffers
++std::shared_ptr<vk_qsa_mirror> ggml_vk_qsa_mirror_write(
++        vk_buffer_struct & buffer, size_t offset, size_t size, const ggml_backend_vk_context * row_writer = nullptr);
++
+ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::MemoryPropertyFlags req_flags, vk::MemoryPropertyFlags fallback_flags = vk::MemoryPropertyFlags(0));
+ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size);
+ vk_buffer ggml_vk_create_buffer_sysmem(vk_device& device, size_t size);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index d41b6c4..f92d760 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1129,6 +1129,8 @@ struct vk_device_struct {
+     std::map<std::pair<uint32_t, uint32_t>, vk_pipeline> pipeline_fa_mask_opt;
+ 
+     vk_pipeline pipeline_fa_sparse_compact;
++    vk_pipeline pipeline_qsa_mirror_plan, pipeline_qsa_mirror_update;
++    vk_pipeline pipeline_qsa_mirror_set_rows[GGML_TYPE_COUNT];
+     vk_pipeline pipeline_fa_sparse_compact_subgroup;
+     bool fa_sparse_compact_use_subgroups;
+ 
+@@ -1189,7 +1191,33 @@ inline void vk_command_pool::destroy(vk::Device& device) {
+     cmd_buffers.clear();
+ }
+ 
++struct ggml_backend_vk_context;
++
++static constexpr uint32_t VK_QSA_MIRROR_SLOTS = 4096;
++static constexpr uint32_t VK_QSA_MIRROR_MAX_TOKENS = 4;
++static constexpr uint32_t VK_QSA_MIRROR_TAG_BYTES = 3 * sizeof(uint32_t); // qsa_mirror_tag in GLSL
++
++struct vk_qsa_mirror {
++    const ggml_backend_vk_context * owner;
++    std::weak_ptr<vk_buffer_struct> host_k, host_v;
++    size_t k_offset, v_offset, row_bytes;
++    uint32_t n_cells;
++    vk_buffer storage;
++    // Generation zero is reserved for the initial zeroed tags.
++    std::atomic<uint64_t> generation {1};
++};
++
++struct vk_qsa_mirror_region {
++    size_t offset, size;
++    std::weak_ptr<vk_qsa_mirror> mirror;
++};
++
+ struct vk_buffer_struct {
++    bool sysmem {};
++    std::atomic<bool> qsa_mirror_registered {false};
++    std::mutex qsa_mirror_mutex;
++    std::vector<vk_qsa_mirror_region> qsa_mirror_regions;
++
+     vk::Buffer buffer = VK_NULL_HANDLE;
+     vk::DeviceMemory device_memory = VK_NULL_HANDLE;
+     vk::MemoryPropertyFlags memory_property_flags;
+@@ -1442,6 +1470,9 @@ struct ggml_backend_vk_context {
+     // logits + ticket counter of the fused router TopK, see mul_mat_vec_topk_moe_f32.comp
+     vk_buffer topk_moe_scratch;
+     bool topk_moe_scratch_need_sync {};
++    std::vector<std::shared_ptr<vk_qsa_mirror>> qsa_mirrors;
++    vk_buffer qsa_mirror_scratch;
++    const char * qsa_mirror_profile_name {};
+     vk::Fence fence, almost_ready_fence;
+     bool submit_pending {};
+     bool almost_ready_fence_pending {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 6e37bd6..160218f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1517,6 +1517,13 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk,
+ static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
+ // the I32 mask is the sparse index list, see CELL_LIST in flash_attn_base.glsl
+ static constexpr uint32_t FA_FLAG_CELL_LIST = 1024;
++// Selects the mirror SPIR-V, which reuses the two indexed-bias descriptors.
++static constexpr uint32_t FA_FLAG_QSA_MIRROR = 2048;
++
++static bool ggml_vk_qsa_mirror_enabled(const vk_device & device) {
++    static const char * env = getenv("GGML_VK_QSA_MIRROR");
++    return device->architecture == AMD_RDNA3 && (!env || strcmp(env, "0") != 0);
++}
+ 
+ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
+                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
+@@ -2513,36 +2520,45 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         const void * spv_data = nullptr;
+         size_t spv_size = 0;
+         const char *name = nullptr;
++        const bool mirror = (fa.first.flags & FA_FLAG_QSA_MIRROR) != 0;
++#define FA_SCALAR_SPV(variant) \
++        spv_data = mirror ? variant ## _mirror_data : variant ## _data; \
++        spv_size = mirror ? variant ## _mirror_len : variant ## _len
+         if (bf16_kv) {
+             spv_data = flash_attn_f32_f16_fp32_data;
+             spv_size = flash_attn_f32_f16_fp32_len;
+             name = aligned ? "flash_attn_f32_bf16_aligned" : "flash_attn_f32_bf16";
+         } else if (use_mmq) {
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+-            if (device->fp16) {
+-                if (f32acc) { spv_data = flash_attn_f32_f16_int8_data;        spv_size = flash_attn_f32_f16_int8_len; }
+-                else        { spv_data = flash_attn_f32_f16_f16acc_int8_data; spv_size = flash_attn_f32_f16_f16acc_int8_len; }
++            if (!device->fp16) {
++                FA_SCALAR_SPV(flash_attn_f32_f16_fp32_int8);
++            } else if (f32acc) {
++                FA_SCALAR_SPV(flash_attn_f32_f16_int8);
+             } else {
+-                spv_data = flash_attn_f32_f16_fp32_int8_data;
+-                spv_size = flash_attn_f32_f16_fp32_int8_len;
++                FA_SCALAR_SPV(flash_attn_f32_f16_f16acc_int8);
+             }
+ #endif
+             name = aligned ? "flash_attn_f32_f16_aligned" : "flash_attn_f32_f16";
+         } else {
+-            if (device->fp16) {
+-                if (device->dot2_f16) {
+-                    if (f32acc) { spv_data = flash_attn_f32_f16_dot2_data;        spv_size = flash_attn_f32_f16_dot2_len; }
+-                    else        { spv_data = flash_attn_f32_f16_dot2_f16acc_data; spv_size = flash_attn_f32_f16_dot2_f16acc_len; }
++            if (!device->fp16) {
++                FA_SCALAR_SPV(flash_attn_f32_f16_fp32);
++            } else if (device->dot2_f16) {
++                if (f32acc) {
++                    FA_SCALAR_SPV(flash_attn_f32_f16_dot2);
+                 } else {
+-                    if (f32acc) { spv_data = flash_attn_f32_f16_data;        spv_size = flash_attn_f32_f16_len; }
+-                    else        { spv_data = flash_attn_f32_f16_f16acc_data; spv_size = flash_attn_f32_f16_f16acc_len; }
++                    FA_SCALAR_SPV(flash_attn_f32_f16_dot2_f16acc);
+                 }
++            } else if (f32acc) {
++                FA_SCALAR_SPV(flash_attn_f32_f16);
+             } else {
+-                spv_data = flash_attn_f32_f16_fp32_data;
+-                spv_size = flash_attn_f32_f16_fp32_len;
++                FA_SCALAR_SPV(flash_attn_f32_f16_f16acc);
+             }
+             name = aligned ? "flash_attn_f32_f16_aligned" : "flash_attn_f32_f16";
+         }
++#undef FA_SCALAR_SPV
++        if (mirror) {
++            name = use_mmq ? "FLASH_ATTN_EXT_MIRROR_SCALAR_MMQ" : "FLASH_ATTN_EXT_MIRROR_SCALAR";
++        }
+         ggml_vk_create_pipeline(device, fa.second, name, spv_size, spv_data, "main", 10,
+                                 sizeof(vk_flash_attn_push_constants), {Br, 1, 1},
+                                 get_fa_spec_constants(fa.first), aligned ? Bc : 1, true,
+@@ -2590,6 +2606,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 else        { spv_data = flash_attn_f32_f16_f16acc_cm1_data; spv_size = flash_attn_f32_f16_f16acc_cm1_len; }
+                 name = aligned ? "flash_attn_f32_f16_aligned_cm1" : "flash_attn_f32_f16_cm1";
+             }
++            if (fa.first.flags & FA_FLAG_QSA_MIRROR) {
++                spv_data = f32acc ? flash_attn_f32_f16_cm1_mirror_data : flash_attn_f32_f16_f16acc_cm1_mirror_data;
++                spv_size = f32acc ? flash_attn_f32_f16_cm1_mirror_len : flash_attn_f32_f16_f16acc_cm1_mirror_len;
++                name = "FLASH_ATTN_EXT_MIRROR_CM1";
++            }
+             ggml_vk_create_pipeline(device, fa.second, name, spv_size, spv_data, "main", 10,
+                                     sizeof(vk_flash_attn_push_constants), {Br, 1, 1},
+                                     get_fa_spec_constants(fa.first), aligned ? Bc : 1, true,
+@@ -3871,6 +3892,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, 2 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_matmul_stream_k_fixup, "stream_k_fixup", stream_k_fixup_len, stream_k_fixup_data, "main", 2, sizeof(vk_mat_mat_stream_k_fixup_push_constants), {1, 32, 1}, {}, 1);
++    if (ggml_vk_qsa_mirror_enabled(device)) {
++        ggml_vk_create_pipeline(device, device->pipeline_qsa_mirror_plan, "QSA_MIRROR_PLAN",
++            qsa_mirror_plan_len, qsa_mirror_plan_data, "main", 4, 4 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_qsa_mirror_update, "QSA_MIRROR_UPDATE",
++            qsa_mirror_update_len, qsa_mirror_update_data, "main", 6, 3 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_qsa_mirror_set_rows[GGML_TYPE_Q4_0], "set_rows_f32_q4_0_i64_mirror",
++            set_rows_f32_q4_0_i64_mirror_len, set_rows_f32_q4_0_i64_mirror_data, "main", 4,
++            sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_qsa_mirror_set_rows[GGML_TYPE_Q8_0], "set_rows_f32_q8_0_i64_mirror",
++            set_rows_f32_q8_0_i64_mirror_len, set_rows_f32_q8_0_i64_mirror_data, "main", 4,
++            sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1);
++    }
+     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size}, 1, true);
+ 
+ #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+@@ -9869,6 +9902,64 @@ static bool ggml_vk_flash_attn_cm2_bias_stage_shmem_support(const vk_device& dev
+     return uint64_t(bias_sh) + iq_shmem + device->coopmat2_reserved_shmem <= device->properties.limits.maxComputeSharedMemorySize;
+ }
+ 
++static vk_subbuffer ggml_vk_qsa_mirror_tags(const vk_qsa_mirror & mirror) {
++    const size_t size = VK_QSA_MIRROR_SLOTS * VK_QSA_MIRROR_TAG_BYTES;
++    return { mirror.storage, 2 * VK_QSA_MIRROR_SLOTS * mirror.row_bytes, size };
++}
++
++static void ggml_vk_register_qsa_mirror(const vk_subbuffer & host, size_t size,
++                                       const std::shared_ptr<vk_qsa_mirror> & mirror) {
++    std::lock_guard<std::mutex> lock(host.buffer->qsa_mirror_mutex);
++    auto & regions = host.buffer->qsa_mirror_regions;
++    regions.erase(std::remove_if(regions.begin(), regions.end(),
++        [](const vk_qsa_mirror_region & region) { return region.mirror.expired(); }), regions.end());
++    regions.push_back({ host.offset, size, mirror });
++    host.buffer->qsa_mirror_registered.store(true, std::memory_order_release);
++}
++
++static const vk_qsa_mirror * ggml_vk_get_qsa_mirror(ggml_backend_vk_context * ctx, vk_context & subctx,
++                                                   const vk_subbuffer & k, const vk_subbuffer & v,
++                                                   size_t row_bytes, uint32_t n_cells) {
++    auto & mirrors = ctx->qsa_mirrors;
++    for (const auto & mirror : mirrors) {
++        if (mirror->host_k.lock() == k.buffer && mirror->host_v.lock() == v.buffer &&
++            mirror->k_offset == k.offset && mirror->v_offset == v.offset &&
++            mirror->row_bytes == row_bytes && mirror->n_cells == n_cells) {
++            return mirror.get();
++        }
++    }
++
++    auto mirror = std::make_shared<vk_qsa_mirror>();
++    mirror->owner = ctx;
++    mirror->host_k = k.buffer;
++    mirror->host_v = v.buffer;
++    mirror->k_offset = k.offset;
++    mirror->v_offset = v.offset;
++    mirror->row_bytes = row_bytes;
++    mirror->n_cells = n_cells;
++    const auto local = vk::MemoryPropertyFlagBits::eDeviceLocal;
++    try {
++        mirror->storage = ggml_vk_create_buffer_check(ctx->device,
++            VK_QSA_MIRROR_SLOTS * (2 * row_bytes + VK_QSA_MIRROR_TAG_BYTES), local, local);
++        if (!ctx->qsa_mirror_scratch) {
++            ctx->qsa_mirror_scratch = ggml_vk_create_buffer_check(ctx->device,
++                2 * VK_QSA_MIRROR_MAX_TOKENS * VK_QSA_MIRROR_SLOTS * sizeof(uint32_t), local, local);
++        }
++    } catch (const vk::OutOfDeviceMemoryError &) {
++        return nullptr;
++    }
++
++    mirrors.erase(std::remove_if(mirrors.begin(), mirrors.end(), [](const auto & entry) {
++        return entry->host_k.expired() || entry->host_v.expired();
++    }), mirrors.end());
++    mirrors.push_back(mirror);
++    const vk_subbuffer tags = ggml_vk_qsa_mirror_tags(*mirror);
++    ggml_vk_buffer_memset_async(subctx, mirror->storage, tags.offset, 0, tags.size);
++    ggml_vk_register_qsa_mirror(k, row_bytes * n_cells, mirror);
++    ggml_vk_register_qsa_mirror(v, row_bytes * n_cells, mirror);
++    return mirror.get();
++}
++
+ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
+     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
+     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
+@@ -10172,6 +10263,31 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     if (cell_list) {
+         fa_pipeline_state.flags |= FA_FLAG_CELL_LIST;
+     }
++
++    const vk_qsa_mirror * mirror = nullptr;
++    if (neq1 <= VK_QSA_MIRROR_MAX_TOKENS && use_sparse && cell_list &&
++        (mask->view_src ? mask->view_src : mask)->op == GGML_OP_TOP_K_CELLS &&
++        neq3 == 1 && nek3 == 1 && nev3 == 1 &&
++        HSK == 256 && HSV == 256 && nek2 == 2 && nev2 == 2 &&
++        k->type == v->type && (k->type == GGML_TYPE_Q4_0 || k->type == GGML_TYPE_Q8_0) &&
++        !ggml_flash_attn_ext_has_bias(dst) && tuning_params.path != FA_COOPMAT2 &&
++        nem0 <= VK_QSA_MIRROR_SLOTS && nem1 == neq1 && nem2 == 1 && nem3 == 1 &&
++        ggml_is_contiguous(mask) && is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
++        ggml_vk_qsa_mirror_enabled(ctx->device)) {
++        const vk_subbuffer kb = ggml_vk_tensor_subbuffer(ctx, k);
++        const vk_subbuffer vb = ggml_vk_tensor_subbuffer(ctx, v);
++        // nb[3] is the full per-stream span even when the visible KV prefix grows.
++        const size_t capacity = nbk3 / nbk1;
++        if (kb.buffer->sysmem && vb.buffer->sysmem && nbk3 == nbv3 &&
++            nbk3 % nbk1 == 0 && capacity < (UINT32_C(1) << 31) && capacity >= KV &&
++            nbk3 <= kb.buffer->size - kb.offset && nbv3 <= vb.buffer->size - vb.offset &&
++            nbk1 % 16 == 0 && nbk1 <= 64 * 16 && (kb.offset | vb.offset) % 16 == 0) {
++            mirror = ggml_vk_get_qsa_mirror(ctx, subctx, kb, vb, nbk1, static_cast<uint32_t>(capacity));
++            if (mirror) {
++                fa_pipeline_state.flags |= FA_FLAG_QSA_MIRROR;
++            }
++        }
++    }
+     // GQA rows share one index row, the per-element bias is cheaper there
+     if (bias_bins && gqa_ratio == 1 && !use_kv_rows && tuning_params.path == FA_COOPMAT2 &&
+         ggml_vk_flash_attn_cm2_bias_stage_shmem_support(ctx->device, tuning_params, f32acc)) {
+@@ -10394,6 +10510,38 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     if (use_sparse) {
+         indices_buf = cell_list ? mask_buf : ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0);
+     }
++    if (mirror) {
++        if (vk_perf_logger_enabled) {
++            ctx->qsa_mirror_profile_name = pipeline->name.c_str();
++        }
++        const size_t side_bytes = mirror->row_bytes * VK_QSA_MIRROR_SLOTS;
++        const size_t scratch_side = VK_QSA_MIRROR_MAX_TOKENS * VK_QSA_MIRROR_SLOTS * sizeof(uint32_t);
++        const uint32_t n = nem0 * nem1;
++        const size_t list_bytes = n * sizeof(uint32_t);
++        const vk_subbuffer tags = ggml_vk_qsa_mirror_tags(*mirror);
++        const vk_subbuffer admit = { ctx->qsa_mirror_scratch, scratch_side, list_bytes };
++        indices_buf = { ctx->qsa_mirror_scratch, 0, list_bytes };
++        bias_buf = { mirror->storage, 0, side_bytes };
++        bias_idxs_buf = { mirror->storage, side_bytes, side_bytes };
++
++        const uint64_t generation = mirror->generation.load(std::memory_order_relaxed);
++        const uint32_t gen_lo = static_cast<uint32_t>(generation);
++        const uint32_t gen_hi = static_cast<uint32_t>(generation >> 32);
++        auto & plan = ctx->device->pipeline_qsa_mirror_plan;
++        auto & update = ctx->device->pipeline_qsa_mirror_update;
++        ggml_pipeline_request_descriptor_sets(ctx, plan, 1);
++        ggml_pipeline_request_descriptor_sets(ctx, update, 1);
++        // The graph tracks the host K/V and cell list. Also scope the dependencies
++        // on the hidden tag, row-list and mirror buffers, including across graphs.
++        ggml_vk_sync_buffers(ctx, subctx);
++        const std::array<uint32_t, 4> plan_pc = { n, KV, gen_lo, gen_hi };
++        ggml_vk_dispatch_pipeline(ctx, subctx, plan, { mask_buf, tags, indices_buf, admit }, plan_pc, { 1, 1, 1 });
++        ggml_vk_sync_buffers(ctx, subctx);
++        const std::array<uint32_t, 3> update_pc = { static_cast<uint32_t>(mirror->row_bytes / 16), gen_lo, gen_hi };
++        ggml_vk_dispatch_pipeline(ctx, subctx, update, { k_buf, v_buf, admit, bias_buf, bias_idxs_buf, tags },
++                                  update_pc, { n, 1, 1 });
++        ggml_vk_sync_buffers(ctx, subctx);
++    }
+     if (use_mask_opt || (use_sparse && !cell_list)) {
+         // the mask opt bits and the sparse index list overwrite a matmul input converted into prealloc_y
+         ctx->prealloc_y_last_pipeline_used = nullptr;
+@@ -11653,7 +11801,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+ }
+ 
+ template<typename PC>
+-static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst, ggml_op op, PC&& pc, vk_pipeline pipeline_override = nullptr) {
++static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst, ggml_op op, PC&& pc, vk_pipeline pipeline_override = nullptr, const vk_subbuffer * qsa_tags = nullptr) {
+     VK_LOG_DEBUG("ggml_vk_op_f32((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
+     if (src1 != nullptr) {
+         std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << src1->type << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
+@@ -12173,6 +12321,8 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
+         ggml_vk_buffer_memset_async(subctx, dst_buf.buffer, dst_buf.offset, 0, dst_buf.size);
+         ggml_vk_sync_buffers(ctx, subctx);
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, dst_buf }, pc, elements);
++    } else if (qsa_tags) {
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, dst_buf, *qsa_tags }, pc, elements);
+     } else if (op == GGML_OP_OPT_STEP_SGD) {
+         // OPT_STEP_SGD works on src0, it does not need dst
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, src2_buf }, pc, elements);
+@@ -13344,6 +13494,26 @@ void ggml_vk_set_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const g
+         return;
+     }
+ 
++    vk_pipeline pipeline;
++    vk_subbuffer tags {};
++    const auto & dst_buffer = static_cast<ggml_backend_vk_buffer_context *>(dst->buffer->context)->dev_buffer;
++    if (dst_buffer->sysmem) {
++        // Qwen4 writes whole flattened rows using a one-dimensional I64 index tensor.
++        // Partial rows, multi-stream layouts and large writes use a generation bump.
++        const bool small = src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_I64 &&
++                           src0->ne[1] <= VK_QSA_MIRROR_MAX_TOKENS && src0->ne[2] == 1 && src0->ne[3] == 1 &&
++                           src1->ne[0] == src0->ne[1] && ggml_nrows(src1) == 1 &&
++                           dst->ne[0] == 512 && dst->ne[2] == 1 && dst->ne[3] == 1 &&
++                           src0->ne[0] == dst->ne[0] && ggml_is_contiguous(dst) &&
++                           ctx->device->pipeline_qsa_mirror_set_rows[dst->type];
++        auto mirror = ggml_vk_qsa_mirror_write(*dst_buffer, vk_tensor_offset(dst) + dst->view_offs,
++                                              ggml_nbytes(dst), small ? ctx : nullptr);
++        if (mirror) {
++            pipeline = ctx->device->pipeline_qsa_mirror_set_rows[dst->type];
++            tags = ggml_vk_qsa_mirror_tags(*mirror);
++        }
++    }
++
+     ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SET_ROWS, {
+         (uint32_t)ggml_nelements(src0),
+         (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], (uint32_t)src0->ne[2],(uint32_t)src0->ne[3], (uint32_t)src0->nb[0] / src0_type_size, (uint32_t)src0->nb[1] / src0_type_size, (uint32_t)src0->nb[2] / src0_type_size, (uint32_t)src0->nb[3] / src0_type_size,
+@@ -13351,7 +13521,7 @@ void ggml_vk_set_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const g
+         (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2],(uint32_t) dst->ne[3], (uint32_t) dst->nb[0] /  dst_type_size, (uint32_t) dst->nb[1] /  dst_type_size, (uint32_t) dst->nb[2] /  dst_type_size, (uint32_t) dst->nb[3] /  dst_type_size,
+         0,
+         0.0f, 0.0f, 0,
+-    });
++    }, pipeline, tags.buffer ? &tags : nullptr);
+ }
+ 
+ void ggml_vk_silu_back(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+@@ -15119,7 +15289,12 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
+             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
+             // Multiple outputs could be written, e.g. in topk_moe. Add them all to the list.
+             if (ctx->fused_ops_write_mask & (1 << i)) {
+-                ctx->unsynced_nodes_written.push_back(range_of(cur_node));
++                const hazard_range range = range_of(cur_node);
++                ctx->unsynced_nodes_written.push_back(range);
++                const auto & buffer = static_cast<ggml_backend_vk_buffer_context *>(cur_node->buffer->context)->dev_buffer;
++                if (buffer->sysmem && (ctx->num_additional_fused_ops || cur_node->op != GGML_OP_SET_ROWS)) {
++                    ggml_vk_qsa_mirror_write(*buffer, range.base, range.size);
++                }
+             }
+             if (i == 0 && delayed_inputs[0]) {
+                 for (const ggml_tensor * raw : delayed_inputs) {
+@@ -18510,16 +18685,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         bool enqueued = ggml_vk_build_graph<prefetch_gate>(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
+ 
+         if (vk_perf_logger_enabled && enqueued) {
++            const char * profile_name = ctx->qsa_mirror_profile_name ? ctx->qsa_mirror_profile_name : fusion_string;
++            ctx->qsa_mirror_profile_name = nullptr;
+             compute_ctx = ggml_vk_get_compute_ctx(ctx);
+             if (!vk_perf_logger_concurrent) {
+                 // track a single node/fusion for the current query
+                 ctx->query_nodes[ctx->query_idx] = cgraph->nodes[i];
+-                ctx->query_fusion_names[ctx->query_idx] = fusion_string;
++                ctx->query_fusion_names[ctx->query_idx] = profile_name;
+                 compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
+                 ggml_vk_sync_buffers(ctx, compute_ctx);
+             } else {
+                 // track a fusion string and number of fused ops for the current node_idx
+-                ctx->query_fusion_names[i] = fusion_string;
++                ctx->query_fusion_names[i] = profile_name;
+                 ctx->query_fusion_node_count[i] = ctx->num_additional_fused_ops;
+             }
+         }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/copy_to_quant.comp b/ggml/src/ggml-vulkan/vulkan-shaders/copy_to_quant.comp
+index 776e9b8..0ade507 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/copy_to_quant.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/copy_to_quant.comp
+@@ -17,6 +17,11 @@ layout (binding = 0) readonly buffer S {S_TYPE data_s[];};
+ layout (binding = 1) readonly buffer C {B_TYPE data_i[];};
+ layout (binding = 2) writeonly buffer Q {A_TYPE data_q[];};
+ 
++#ifdef QSA_MIRROR_SET_ROWS
++#include "qsa_mirror.glsl"
++layout (binding = 3, std430) restrict buffer Tags { qsa_mirror_tag tags[]; };
++#endif
++
+ #if B_SIZE == 64
+ #define DATA_I_SWIZZLE .x
+ #else
+@@ -325,6 +330,12 @@ void main() {
+     uint src0_idx = src0_idx(i00, i01, i02, i03) + get_aoffset();
+     uint dst_idx = dst_idx(i00 / QUANT_K, i1, i02, i03) + get_doffset();
+ 
++#ifdef QSA_MIRROR_SET_ROWS
++    // Exactly one invocation per row. K and V can invalidate the same tag concurrently.
++    if (i00 == 0u) {
++        atomicCompSwap(tags[i1 & QSA_MIRROR_SLOT_MASK].cell, i1, QSA_MIRROR_INVALID);
++    }
++#endif
+     quantize(dst_idx, src0_idx);
+ }
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+index 0c5de29..0152f90 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+@@ -295,8 +295,8 @@ void main() {
+                     uint32_t kcol;
+                     if (fa_kv_index(j * Bc + c, kcol)) {
+                         if (USE_DECODE_K) {
+-                            uint coord = kcol * k_stride * BLOCK_SIZE_K + 4 * d;
+-                            uint ib = coord / BLOCK_SIZE_K;
++                            uint coord = fa_row_cell(kcol) * k_stride * BLOCK_SIZE_K + 4 * d;
++                            uint ib = fa_row_block(kcol, coord / BLOCK_SIZE_K);
+                             uint iqs = (coord % BLOCK_SIZE_K);
+                             K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
+                         } else {
+@@ -319,7 +319,7 @@ void main() {
+                     const uint buf_ib = c * qf_stride + block;
+                     uint32_t kcol;
+                     if (fa_kv_index(j * Bc + c, kcol)) {
+-                        const uint global_ib = kcol * k_stride + block;
++                        const uint global_ib = fa_row_block(kcol, fa_row_cell(kcol) * k_stride + block);
+                         k_block_to_shmem(buf_ib, global_ib, iqs, k_offset);
+                     } else {
+                         k_block_to_shmem_zero(buf_ib, iqs);
+@@ -351,8 +351,8 @@ void main() {
+                     if (SHMEM_STAGING != 0) {
+                         K_Tf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
+                     } else if (USE_DECODE_K) {
+-                        uint coord = kcol * k_stride * BLOCK_SIZE_K + 4 * (d * D_split + d_tid);
+-                        uint ib = coord / BLOCK_SIZE_K;
++                        uint coord = fa_row_cell(kcol) * k_stride * BLOCK_SIZE_K + 4 * (d * D_split + d_tid);
++                        uint ib = fa_row_block(kcol, coord / BLOCK_SIZE_K);
+                         uint iqs = (coord % BLOCK_SIZE_K);
+                         K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
+                     } else {
+@@ -377,8 +377,8 @@ void main() {
+                     if (SHMEM_STAGING != 0) {
+                         K_Tf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
+                     } else if (USE_DECODE_K) {
+-                        uint coord = kcol * k_stride * BLOCK_SIZE_K + 4 * (d * D_split + d_tid);
+-                        uint ib = coord / BLOCK_SIZE_K;
++                        uint coord = fa_row_cell(kcol) * k_stride * BLOCK_SIZE_K + 4 * (d * D_split + d_tid);
++                        uint ib = fa_row_block(kcol, coord / BLOCK_SIZE_K);
+                         uint iqs = (coord % BLOCK_SIZE_K);
+                         K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
+                     } else {
+@@ -437,8 +437,8 @@ void main() {
+                         }
+                     }
+                 } else {
+-                    const uint coord = kcol * k_stride * BLOCK_SIZE_K + 4 * (d_tid * (HSK_per_thread / 4) + d_block);
+-                    const uint ib = coord / BLOCK_SIZE_K;
++                    const uint coord = fa_row_cell(kcol) * k_stride * BLOCK_SIZE_K + 4 * (d_tid * (HSK_per_thread / 4) + d_block);
++                    const uint ib = fa_row_block(kcol, coord / BLOCK_SIZE_K);
+                     const uint iqs = (coord % BLOCK_SIZE_K);
+ 
+                     k_dm = ACC_TYPEV2(get_k_scale(ib, k_offset));
+@@ -539,8 +539,8 @@ void main() {
+                     uint32_t vcol;
+                     if (fa_kv_index(j * Bc + c, vcol)) {
+                         if (USE_DECODE_V) {
+-                            uint coord = vcol * v_stride * BLOCK_SIZE_V + 4 * d;
+-                            uint ib = coord / BLOCK_SIZE_V;
++                            uint coord = fa_row_cell(vcol) * v_stride * BLOCK_SIZE_V + 4 * d;
++                            uint ib = fa_row_block(vcol, coord / BLOCK_SIZE_V);
+                             uint iqs = (coord % BLOCK_SIZE_V);
+                             V_Tf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
+                         } else {
+@@ -572,8 +572,8 @@ void main() {
+                 if (SHMEM_STAGING != 0) {
+                     Vf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
+                 } else if (USE_DECODE_V) {
+-                    uint coord = vcol * v_stride * BLOCK_SIZE_V + 4 * (d * D_split + d_tid);
+-                    uint ib = coord / BLOCK_SIZE_V;
++                    uint coord = fa_row_cell(vcol) * v_stride * BLOCK_SIZE_V + 4 * (d * D_split + d_tid);
++                    uint ib = fa_row_block(vcol, coord / BLOCK_SIZE_V);
+                     uint iqs = (coord % BLOCK_SIZE_V);
+                     Vf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
+                 } else {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+index 25fa2ed..a8a82f9 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+@@ -1,4 +1,3 @@
+-
+ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+ 
+ layout (constant_id =  0) const uint32_t WorkGroupSize = 128;
+@@ -38,6 +37,19 @@ const bool USE_BIAS        = BiasBins != 0;
+ const bool USE_KV_ROWS     = (Flags & 512) != 0;
+ // Sparse with a cell list: binding 7 is the I32 mask itself, every listed cell has a zero mask
+ const bool CELL_LIST       = (Flags & 1024) != 0;
++#ifdef FA_QSA_MIRROR
++#include "qsa_mirror.glsl"
++uint fa_row_cell(uint row) {
++    return (row & QSA_MIRROR_BIT) != 0u ? row & QSA_MIRROR_SLOT_MASK : row;
++}
++uint fa_row_block(uint row, uint block) {
++    return block | (row & QSA_MIRROR_BIT);
++}
++#else
++#define fa_row_cell(row) (row)
++#define fa_row_block(row, block) (block)
++#endif
++
+ const bool GATHER_KV       = USE_SPARSE || USE_KV_ROWS;
+ 
+ // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
+@@ -282,7 +294,11 @@ bool fa_kv_index(uint lin, out uint kv_col) {
+             return false;
+         }
+         uint idx = uint(data_kv_indices[kv_indices_base + lin]);
++#ifdef FA_QSA_MIRROR
++        bool valid = (idx & ~QSA_MIRROR_BIT) < p.n_kv_cache;
++#else
+         bool valid = idx < p.n_kv_cache;
++#endif
+         kv_col = valid ? idx : 0;
+         return valid;
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
+index 4217e63..4d54e2a 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp
+@@ -369,8 +369,8 @@ void main() {
+                     if (kv_active && (HSK == HSK_pad || d < HSK / 4)) {
+ #if !defined(BFLOAT16)
+                         if (USE_DECODE_K) {
+-                            uint coord = kcol * k_stride * BLOCK_SIZE_K + 4 * d;
+-                            uint ib = coord / BLOCK_SIZE_K;
++                            uint coord = fa_row_cell(kcol) * k_stride * BLOCK_SIZE_K + 4 * d;
++                            uint ib = fa_row_block(kcol, coord / BLOCK_SIZE_K);
+                             uint iqs = (coord % BLOCK_SIZE_K);
+                             K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
+                         } else
+@@ -428,8 +428,8 @@ void main() {
+                         if (kv_active && (HSK == HSK_pad || d * 16 + col_vec * 4 < HSK)) {
+ #if !defined(BFLOAT16)
+                             if (USE_DECODE_K) {
+-                                uint coord = kcol * k_stride * BLOCK_SIZE_K + d * 16 + col_vec * 4;
+-                                uint ib = coord / BLOCK_SIZE_K;
++                                uint coord = fa_row_cell(kcol) * k_stride * BLOCK_SIZE_K + d * 16 + col_vec * 4;
++                                uint ib = fa_row_block(kcol, coord / BLOCK_SIZE_K);
+                                 uint iqs = (coord % BLOCK_SIZE_K);
+                                 K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
+                             } else
+@@ -569,8 +569,8 @@ void main() {
+                     if (kv_active && (HSV == HSV_pad || d < HSV / 4)) {
+ #if !defined(BFLOAT16)
+                         if (USE_DECODE_V) {
+-                            uint coord = v_row * v_stride * BLOCK_SIZE_V + 4 * d;
+-                            uint ib = coord / BLOCK_SIZE_V;
++                            uint coord = fa_row_cell(v_row) * v_stride * BLOCK_SIZE_V + 4 * d;
++                            uint ib = fa_row_block(v_row, coord / BLOCK_SIZE_V);
+                             uint iqs = (coord % BLOCK_SIZE_V);
+                             V_Tf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
+                         } else
+@@ -629,8 +629,8 @@ void main() {
+                     }
+                     const uint v_col = hsv_tile * MatBc * row_split + col * 4;
+ 
+-                    const uint coord = v_row * v_stride * BLOCK_SIZE_V + v_col;
+-                    const uint ib = coord / BLOCK_SIZE_V;
++                    const uint coord = fa_row_cell(v_row) * v_stride * BLOCK_SIZE_V + v_col;
++                    const uint ib = fa_row_block(v_row, coord / BLOCK_SIZE_V);
+                     const uint iqs = coord % BLOCK_SIZE_V;
+ 
+                     if (kv_active && v_col < HSV) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl
+index 4fcf7c1..a037163 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl
+@@ -38,6 +38,20 @@ layout (binding = 2) readonly buffer V_PACKED_BF16 { u16vec4 data[]; } v_packed_
+ layout (binding = 1) readonly buffer K_PACKED_Q4_1_P32 { block_q4_1_packed32 data[]; } k_packed_q4_1_p32;
+ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 data[]; } k_packed_q5_1_p32;
+ 
++// The mirror variant excludes indexed bias and uses its two bindings for raw K/V rows.
++#ifdef FA_QSA_MIRROR
++layout (binding = 8) readonly buffer MK4 { block_q4_0_packed16 data[]; } mirror_k4;
++layout (binding = 8) readonly buffer MK8 { block_q8_0_packed16 data[]; } mirror_k8;
++layout (binding = 9) readonly buffer MV4 { block_q4_0_packed16 data[]; } mirror_v4;
++layout (binding = 9) readonly buffer MV8 { block_q8_0_packed16 data[]; } mirror_v8;
++
++#define FA_K4(ib, field, T) (((ib) & QSA_MIRROR_BIT) != 0u ? T(mirror_k4.data[a_offset + ((ib) & ~QSA_MIRROR_BIT)].field) : T(k_packed_q4_0.data[a_offset + (ib)].field))
++#define FA_K8(ib, field, T) (((ib) & QSA_MIRROR_BIT) != 0u ? T(mirror_k8.data[a_offset + ((ib) & ~QSA_MIRROR_BIT)].field) : T(k_packed_q8_0.data[a_offset + (ib)].field))
++#else
++#define FA_K4(ib, field, T) T(k_packed_q4_0.data[a_offset + (ib)].field)
++#define FA_K8(ib, field, T) T(k_packed_q8_0.data[a_offset + (ib)].field)
++#endif
++
+ // Per-quant decode bodies are expanded once for the K view set and once for
+ // the V view set. The macros take the buffer name as a parameter.
+ #define FA_DEQUANT4_F32(BUF) \
+@@ -119,6 +133,18 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
+     return FLOAT_TYPEV4(bf16_to_fp32(uvec4(BUF.data[(a_offset + ib) / 4])));
+ 
+ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
++#ifdef FA_QSA_MIRROR
++    if ((ib & QSA_MIRROR_BIT) != 0u) {
++        ib &= ~QSA_MIRROR_BIT;
++        if (binding_idx == BINDING_IDX_K) {
++            if (FaTypeK == GGML_TYPE_Q4_0) FA_DEQUANT4_Q4_0(mirror_k4)
++            if (FaTypeK == GGML_TYPE_Q8_0) FA_DEQUANT4_Q8_0(mirror_k8)
++        } else {
++            if (FaTypeV == GGML_TYPE_Q4_0) FA_DEQUANT4_Q4_0(mirror_v4)
++            if (FaTypeV == GGML_TYPE_Q8_0) FA_DEQUANT4_Q8_0(mirror_v8)
++        }
++    }
++#endif
+     if (binding_idx == BINDING_IDX_K) {
+         switch (FaTypeK) {
+             case GGML_TYPE_F32:  FA_DEQUANT4_F32 (k_packed_f32)
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_mmq_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_mmq_funcs.glsl
+index 49900aa..ca61d4b 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_mmq_funcs.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_mmq_funcs.glsl
+@@ -5,8 +5,8 @@
+ int32_t get_k_qs(uint ib, uint iqs, uint a_offset) {
+     switch (FaTypeK) {
+         case GGML_TYPE_Q4_0: {
+-            uint vui = pack32(u16vec2(k_packed_q4_0.data[a_offset + ib].qs[(iqs & 0xF) / 2 + 0],
+-                                      k_packed_q4_0.data[a_offset + ib].qs[(iqs & 0xF) / 2 + 1]));
++            uint vui = pack32(u16vec2(FA_K4(ib, qs[(iqs & 0xF) / 2 + 0], uint16_t),
++                                      FA_K4(ib, qs[(iqs & 0xF) / 2 + 1], uint16_t)));
+             uint shift = (iqs & 0x10) >> 2;
+             vui >>= shift;
+             return int32_t(vui & 0x0F0F0F0F);
+@@ -36,8 +36,8 @@ int32_t get_k_qs(uint ib, uint iqs, uint a_offset) {
+             return int32_t(vui & 0x0F0F0F0F) | int32_t((qh_bits * 0x02040810u) & 0x10101010u);
+         }
+         case GGML_TYPE_Q8_0: {
+-            return pack32(i16vec2(k_packed_q8_0.data[a_offset + ib].qs[iqs / 2],
+-                                  k_packed_q8_0.data[a_offset + ib].qs[iqs / 2 + 1]));
++            return pack32(i16vec2(FA_K8(ib, qs[iqs / 2], int16_t),
++                                  FA_K8(ib, qs[iqs / 2 + 1], int16_t)));
+         }
+         default: return 0;
+     }
+@@ -47,11 +47,11 @@ int32_t get_k_qs(uint ib, uint iqs, uint a_offset) {
+ // return (d, 0) so call sites always see the same shape.
+ FLOAT_TYPEV2 get_k_scale(uint ib, uint a_offset) {
+     switch (FaTypeK) {
+-        case GGML_TYPE_Q4_0: return FLOAT_TYPEV2(FLOAT_TYPE(k_packed_q4_0.data[a_offset + ib].d), 0.0);
++        case GGML_TYPE_Q4_0: return FLOAT_TYPEV2(FA_K4(ib, d, FLOAT_TYPE), 0.0);
+         case GGML_TYPE_Q4_1: return FLOAT_TYPEV2(k_packed_q4_1_p32.data[a_offset + ib].dm);
+         case GGML_TYPE_Q5_0: return FLOAT_TYPEV2(FLOAT_TYPE(k_packed_q5_0.data[a_offset + ib].d), 0.0);
+         case GGML_TYPE_Q5_1: return FLOAT_TYPEV2(k_packed_q5_1_p32.data[a_offset + ib].dm);
+-        case GGML_TYPE_Q8_0: return FLOAT_TYPEV2(FLOAT_TYPE(k_packed_q8_0.data[a_offset + ib].d), 0.0);
++        case GGML_TYPE_Q8_0: return FLOAT_TYPEV2(FA_K8(ib, d, FLOAT_TYPE), 0.0);
+         default: return FLOAT_TYPEV2(0);
+     }
+ }
+@@ -62,8 +62,8 @@ void k_block_to_shmem(const uint buf_ib, const uint global_ib, const uint iqs, c
+     // signed/unsigned interpretation happens downstream in the dot product.
+     switch (FaTypeK) {
+         case GGML_TYPE_Q4_0: {
+-            kblocksh[buf_ib].qs[iqs] = int32_t(pack32(u16vec2(k_packed_q4_0.data[a_offset + global_ib].qs[iqs * 2],
+-                                                              k_packed_q4_0.data[a_offset + global_ib].qs[iqs * 2 + 1])));
++            kblocksh[buf_ib].qs[iqs] = int32_t(pack32(u16vec2(FA_K4(global_ib, qs[iqs * 2], uint16_t),
++                                                              FA_K4(global_ib, qs[iqs * 2 + 1], uint16_t))));
+             break;
+         }
+         case GGML_TYPE_Q4_1: {
+@@ -87,8 +87,8 @@ void k_block_to_shmem(const uint buf_ib, const uint global_ib, const uint iqs, c
+             break;
+         }
+         case GGML_TYPE_Q8_0: {
+-            kblocksh[buf_ib].qs[iqs] = pack32(i16vec2(k_packed_q8_0.data[a_offset + global_ib].qs[iqs * 2],
+-                                                      k_packed_q8_0.data[a_offset + global_ib].qs[iqs * 2 + 1]));
++            kblocksh[buf_ib].qs[iqs] = pack32(i16vec2(FA_K8(global_ib, qs[iqs * 2], int16_t),
++                                                      FA_K8(global_ib, qs[iqs * 2 + 1], int16_t)));
+             break;
+         }
+     }
+@@ -96,11 +96,11 @@ void k_block_to_shmem(const uint buf_ib, const uint global_ib, const uint iqs, c
+     if (iqs == 0) {
+         // Q4_0/Q5_0/Q8_0 store dm.x = d; Q4_1/Q5_1 store dm = (d, m) pair.
+         switch (FaTypeK) {
+-            case GGML_TYPE_Q4_0: kblocksh[buf_ib].dm = FLOAT_TYPEV2(FLOAT_TYPE(k_packed_q4_0.data[a_offset + global_ib].d), 0.0); break;
++            case GGML_TYPE_Q4_0: kblocksh[buf_ib].dm = FLOAT_TYPEV2(FA_K4(global_ib, d, FLOAT_TYPE), 0.0); break;
+             case GGML_TYPE_Q4_1: kblocksh[buf_ib].dm = FLOAT_TYPEV2(k_packed_q4_1_p32.data[a_offset + global_ib].dm); break;
+             case GGML_TYPE_Q5_0: kblocksh[buf_ib].dm = FLOAT_TYPEV2(FLOAT_TYPE(k_packed_q5_0.data[a_offset + global_ib].d), 0.0); break;
+             case GGML_TYPE_Q5_1: kblocksh[buf_ib].dm = FLOAT_TYPEV2(k_packed_q5_1_p32.data[a_offset + global_ib].dm); break;
+-            case GGML_TYPE_Q8_0: kblocksh[buf_ib].dm = FLOAT_TYPEV2(FLOAT_TYPE(k_packed_q8_0.data[a_offset + global_ib].d), 0.0); break;
++            case GGML_TYPE_Q8_0: kblocksh[buf_ib].dm = FLOAT_TYPEV2(FA_K8(global_ib, d, FLOAT_TYPE), 0.0); break;
+         }
+     }
+ }
+@@ -132,8 +132,8 @@ fa_k_qs_block8 get_k_qs_block8(uint ib, uint a_offset) {
+         uint vui = 0;
+         switch (FaTypeK) {
+             case GGML_TYPE_Q4_0: { // packed16
+-                vui = pack32(u16vec2(k_packed_q4_0.data[a_offset + ib].qs[d * 2 + 0],
+-                                     k_packed_q4_0.data[a_offset + ib].qs[d * 2 + 1]));
++                vui = pack32(u16vec2(FA_K4(ib, qs[d * 2 + 0], uint16_t),
++                                     FA_K4(ib, qs[d * 2 + 1], uint16_t)));
+                 break;
+             }
+             case GGML_TYPE_Q4_1: { // packed32 alias
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/qsa_mirror.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/qsa_mirror.glsl
+new file mode 100644
+index 0000000..3cc9a92
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/qsa_mirror.glsl
+@@ -0,0 +1,15 @@
++#ifndef QSA_MIRROR_GLSL
++#define QSA_MIRROR_GLSL
++
++const uint QSA_MIRROR_SLOTS = 4096u;
++const uint QSA_MIRROR_SLOT_MASK = QSA_MIRROR_SLOTS - 1u;
++const uint QSA_MIRROR_BIT = 0x80000000u;
++const uint QSA_MIRROR_INVALID = 0xffffffffu;
++
++struct qsa_mirror_tag {
++    uint cell;
++    uint generation_lo;
++    uint generation_hi;
++};
++
++#endif
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/qsa_mirror_plan.comp b/ggml/src/ggml-vulkan/vulkan-shaders/qsa_mirror_plan.comp
+new file mode 100644
+index 0000000..9620f32
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/qsa_mirror_plan.comp
+@@ -0,0 +1,57 @@
++#version 450
++
++#include "qsa_mirror.glsl"
++
++layout(local_size_x = 256) in;
++layout(binding = 0, std430) readonly restrict buffer Cells { int cells[]; };
++layout(binding = 1, std430) readonly restrict buffer Tags { qsa_mirror_tag tags[]; };
++layout(binding = 2, std430) writeonly restrict buffer Rows { uint rows[]; };
++layout(binding = 3, std430) writeonly restrict buffer Admit { uint admit[]; };
++layout(push_constant) uniform Params {
++    uint n;
++    uint kv;
++    uint generation_lo;
++    uint generation_hi;
++} pc;
++
++shared uint winner[QSA_MIRROR_SLOTS];
++
++void main() {
++    const uint tid = gl_LocalInvocationIndex;
++    for (uint slot = tid; slot < QSA_MIRROR_SLOTS; slot += gl_WorkGroupSize.x) {
++        winner[slot] = 0u;
++    }
++    barrier();
++
++    // Choose one owner per slot across all tokens. Give existing hits precedence
++    // over colliding misses, so the update pass never overwrites a live hit.
++    for (uint i = tid; i < pc.n; i += gl_WorkGroupSize.x) {
++        const uint cell = uint(cells[i]);
++        if (cell < pc.kv) {
++            const uint slot = cell & QSA_MIRROR_SLOT_MASK;
++            const qsa_mirror_tag tag = tags[slot];
++            const bool hit = tag.cell == cell && tag.generation_lo == pc.generation_lo &&
++                             tag.generation_hi == pc.generation_hi;
++            atomicMax(winner[slot], (i + 1u) | (hit ? QSA_MIRROR_BIT : 0u));
++        }
++    }
++    barrier();
++
++    for (uint i = tid; i < pc.n; i += gl_WorkGroupSize.x) {
++        const uint cell = uint(cells[i]);
++        uint row = QSA_MIRROR_INVALID;
++        uint copy_cell = QSA_MIRROR_INVALID;
++        if (cell < pc.kv) {
++            const uint key = winner[cell & QSA_MIRROR_SLOT_MASK];
++            const uint chosen = uint(cells[(key & ~QSA_MIRROR_BIT) - 1u]);
++            // Repeated cells across tokens share the same copied row. Colliding
++            // cells still read their original host row, in the original order.
++            row = cell | (cell == chosen ? QSA_MIRROR_BIT : 0u);
++            if (key == i + 1u) {
++                copy_cell = cell;
++            }
++        }
++        rows[i] = row;
++        admit[i] = copy_cell;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/qsa_mirror_update.comp b/ggml/src/ggml-vulkan/vulkan-shaders/qsa_mirror_update.comp
+new file mode 100644
+index 0000000..a92de2f
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/qsa_mirror_update.comp
+@@ -0,0 +1,32 @@
++#version 450
++
++#include "qsa_mirror.glsl"
++
++layout(local_size_x = 64) in;
++layout(binding = 0, std430) readonly restrict buffer HostK { uvec4 host_k[]; };
++layout(binding = 1, std430) readonly restrict buffer HostV { uvec4 host_v[]; };
++layout(binding = 2, std430) readonly restrict buffer Admit { uint admit[]; };
++layout(binding = 3, std430) writeonly restrict buffer MirrorK { uvec4 mirror_k[]; };
++layout(binding = 4, std430) writeonly restrict buffer MirrorV { uvec4 mirror_v[]; };
++layout(binding = 5, std430) writeonly restrict buffer Tags { qsa_mirror_tag tags[]; };
++layout(push_constant) uniform Params {
++    uint row_vecs;
++    uint generation_lo;
++    uint generation_hi;
++} pc;
++
++void main() {
++    const uint cell = admit[gl_WorkGroupID.x];
++    if (cell == QSA_MIRROR_INVALID) {
++        return;
++    }
++    const uint slot = cell & QSA_MIRROR_SLOT_MASK;
++    const uint lane = gl_LocalInvocationIndex;
++    if (lane < pc.row_vecs) {
++        mirror_k[slot * pc.row_vecs + lane] = host_k[cell * pc.row_vecs + lane];
++        mirror_v[slot * pc.row_vecs + lane] = host_v[cell * pc.row_vecs + lane];
++    }
++    if (lane == 0u) {
++        tags[slot] = qsa_mirror_tag(cell, pc.generation_lo, pc.generation_hi);
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index c87db9e..9ed6782 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -756,6 +756,9 @@ void process_shaders() {
+                 string_to_spv("flash_attn_f32_f16", "flash_attn_cm1.comp",
+                     merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
+ 
++                string_to_spv("flash_attn_f32_f16", "flash_attn_cm1.comp",
++                    merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}, {"FA_QSA_MIRROR", "1"}}), fp16, true, false, f16acc, "_mirror");
++
+                 std::map<std::string, std::string> fa_flip_dict = fa_base_dict;
+                 fa_flip_dict.erase("DATA_A_IQ4_NL");
+                 string_to_spv("flash_attn_f32_f16_flip", "flash_attn_cm1_flip.comp",
+@@ -765,15 +768,21 @@ void process_shaders() {
+ 
+             string_to_spv("flash_attn_f32_f16", "flash_attn.comp",
+                 merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}}), fp16, false, false, f16acc);
++            string_to_spv("flash_attn_f32_f16", "flash_attn.comp",
++                merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"FA_QSA_MIRROR", "1"}}), fp16, false, false, f16acc, "_mirror");
+ 
+             if (fp16) {
+                 string_to_spv("flash_attn_f32_f16_dot2", "flash_attn.comp",
+                     merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"DOT2_F16", "1"}}), fp16, false, false, f16acc);
++                string_to_spv("flash_attn_f32_f16_dot2", "flash_attn.comp",
++                    merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"DOT2_F16", "1"}, {"FA_QSA_MIRROR", "1"}}), fp16, false, false, f16acc, "_mirror");
+             }
+ 
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+             string_to_spv("flash_attn_f32_f16", "flash_attn.comp",
+                 merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"MMQ", "1"}, {"FA_MMQ_MIXED", "1"}}), fp16, false, false, f16acc, "_int8");
++            string_to_spv("flash_attn_f32_f16", "flash_attn.comp",
++                merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"MMQ", "1"}, {"FA_MMQ_MIXED", "1"}, {"FA_QSA_MIRROR", "1"}}), fp16, false, false, f16acc, "_int8_mirror");
+ #endif
+         }
+     }
+@@ -965,7 +974,16 @@ void process_shaders() {
+     for (auto src : {std::pair{"f32", "float"}, std::pair{"f16", "float16_t"}}) {
+         for (std::string dst : {"f32", "f16", "bf16", "q1_0", "q2_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl"}) {
+             string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i32", "copy_to_quant.comp", {{"SET_ROWS", "1"}, {"DATA_A_" + to_uppercase(dst), "1"}, {"B_TYPE", "uint"}, {"B_SIZE", "32"}, {"S_TYPE", src.second}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
+-            string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i64", "copy_to_quant.comp", {{"SET_ROWS", "1"}, {"DATA_A_" + to_uppercase(dst), "1"}, {"B_TYPE", "uvec2"}, {"B_SIZE", "64"}, {"S_TYPE", src.second}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
++            const std::map<std::string, std::string> set_rows_i64 = {
++                {"SET_ROWS", "1"}, {"DATA_A_" + to_uppercase(dst), "1"}, {"B_TYPE", "uvec2"}, {"B_SIZE", "64"},
++                {"S_TYPE", src.second}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"},
++            };
++            const std::string set_rows_name = "set_rows_" + std::string(src.first) + "_" + dst + "_i64";
++            string_to_spv(set_rows_name, "copy_to_quant.comp", set_rows_i64);
++            if (std::string(src.first) == "f32" && (dst == "q4_0" || dst == "q8_0")) {
++                string_to_spv(set_rows_name + "_mirror", "copy_to_quant.comp",
++                    merge_maps(set_rows_i64, {{"QSA_MIRROR_SET_ROWS", "1"}}));
++            }
+         }
+     }
+ 
+@@ -1014,6 +1032,8 @@ void process_shaders() {
+     string_to_spv("fa_prefill", "flash_attn_prefill.comp", {}, true, true, false, false);
+ #endif
+ 
++    string_to_spv("qsa_mirror_plan", "qsa_mirror_plan.comp", {});
++    string_to_spv("qsa_mirror_update", "qsa_mirror_update.comp", {});
+     string_to_spv("fa_sparse_compact", "flash_attn_sparse_compact.comp", {});
+     string_to_spv("fa_sparse_compact_subgroup", "flash_attn_sparse_compact.comp", {{"USE_SUBGROUPS", "1"}});
+     string_to_spv("fa_kv_rows_copy", "flash_attn_kv_rows_copy.comp", {});
+-- 
+2.56.0.windows.4
+
