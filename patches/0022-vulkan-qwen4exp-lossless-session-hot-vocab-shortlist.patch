@@ -1,0 +1,839 @@
+From 92ac73c168756afe24836859626f4316f884664b Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Sun, 6 Dec 2026 23:22:16 +0100
+Subject: [PATCH 22/22] vulkan/qwen4exp: lossless session hot-vocab shortlist
+ (SPEC 2, 183.1/201.2 t/s) & RDNA 3 Q8_0 N>=5 spill fix
+
+---
+ ggml/include/ggml.h                           |  10 +
+ ggml/src/ggml-cpu/ggml-cpu.c                  |  47 +++++
+ ggml/src/ggml-cpu/ggml-cpu.cpp                |   2 +
+ ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp    |   2 +
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   7 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  69 ++++++-
+ .../mul_mat_vec_q6_k_shortlist.comp           | 178 ++++++++++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   2 +
+ ggml/src/ggml.c                               |  24 ++-
+ src/llama-context.cpp                         | 133 +++++++++++++
+ src/llama-context.h                           |   3 +
+ src/llama-cparams.h                           |   1 +
+ src/llama-memory-hybrid-idx.cpp               |   1 +
+ src/llama-memory-hybrid-idx.h                 |   2 +
+ src/models/qwen4exp.cpp                       |  14 +-
+ 16 files changed, 487 insertions(+), 9 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k_shortlist.comp
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 5248616..85e7044 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -436,6 +436,8 @@ extern "C" {
+ 
+         GGML_OP_SIGMOID_BACK,
+ 
++        GGML_OP_MUL_MAT_ROWS,
++
+         GGML_OP_COUNT,
+     };
+ 
+@@ -1348,6 +1350,14 @@ extern "C" {
+             struct ggml_tensor  * b,
+             struct ggml_tensor  * ids);
+ 
++    // a: Q6_K [K,M], b: F32 [K,N], rows: I32 [R]. Returns F32 [R,N].
++    // Negative row IDs produce -INFINITY. Other IDs must be less than M.
++    GGML_API struct ggml_tensor * ggml_mul_mat_rows(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * a,
++            struct ggml_tensor  * b,
++            struct ggml_tensor  * rows);
++
+     // indirect matrix multiplication with optional quantization scales
+     // scale_as: F32, [1], [n_as] or [n_out, n_as], selected by ids
+     // scale_b:  F32, [1] or [n_as], selected by ids
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index f6e81f6..d289e9d 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1690,6 +1690,44 @@ static void ggml_compute_forward_mul_mat_id_scale(
+     }
+ }
+ 
++static void ggml_compute_forward_mul_mat_rows(
++        const struct ggml_compute_params * params,
++        struct ggml_tensor * dst) {
++    const struct ggml_tensor * a = dst->src[0];
++    const struct ggml_tensor * b = dst->src[1];
++    const int32_t * rows = dst->src[2]->data;
++    const int64_t k = a->ne[0];
++    const int64_t n_rows = dst->ne[0];
++    const int64_t n_cols = dst->ne[1];
++    const size_t quant_row_size = ggml_row_size(GGML_TYPE_Q8_K, k);
++    char * quant = params->wdata;
++    GGML_ASSERT(params->wsize >= quant_row_size * n_cols);
++
++    for (int64_t col = params->ith; col < n_cols; col += params->nth) {
++        const float * input = (const float *) ((const char *) b->data + col*b->nb[1]);
++        type_traits_cpu[GGML_TYPE_Q8_K].from_float(input, quant + col*quant_row_size, k);
++    }
++    ggml_barrier(params->threadpool);
++
++    const int64_t rows_per_thread = (n_rows + params->nth - 1) / params->nth;
++    const int64_t begin = params->ith * rows_per_thread;
++    const int64_t end = MIN(begin + rows_per_thread, n_rows);
++    for (int64_t col = 0; col < n_cols; ++col) {
++        float * logits = (float *) ((char *) dst->data + col*dst->nb[1]);
++        const char * input = quant + col*quant_row_size;
++        for (int64_t row = begin; row < end; ++row) {
++            const int32_t id = rows[row];
++            if (id < 0) {
++                logits[row] = -INFINITY;
++                continue;
++            }
++            GGML_ASSERT(id < a->ne[1]);
++            const char * weight = (const char *) a->data + id*a->nb[1];
++            type_traits_cpu[GGML_TYPE_Q6_K].vec_dot(k, logits + row, 0, weight, 0, input, 0, 1);
++        }
++    }
++}
++
+ static void ggml_compute_forward_mul_mat_id(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst) {
+@@ -2028,6 +2066,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_mul_mat_id(params, tensor);
+             } break;
++        case GGML_OP_MUL_MAT_ROWS:
++            {
++                ggml_compute_forward_mul_mat_rows(params, tensor);
++            } break;
+         case GGML_OP_OUT_PROD:
+             {
+                 ggml_compute_forward_out_prod(params, tensor);
+@@ -2524,6 +2566,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_CONCAT:
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
++        case GGML_OP_MUL_MAT_ROWS:
+         case GGML_OP_OUT_PROD:
+         case GGML_OP_SET_ROWS:
+             {
+@@ -3050,6 +3093,10 @@ struct ggml_cplan ggml_graph_plan(
+                         cur = GGML_PAD(cur, 64);
+                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                     } break;
++                case GGML_OP_MUL_MAT_ROWS:
++                    {
++                        cur = ggml_row_size(GGML_TYPE_Q8_K, ggml_nelements(node->src[1]));
++                    } break;
+                 case GGML_OP_MUL_MAT_ID:
+                     {
+                         cur = 0;
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index c251c6b..3d11853 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -469,6 +469,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
+                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
+                    (src1->type == GGML_TYPE_F16 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
++        case GGML_OP_MUL_MAT_ROWS:
++            return src0->type == GGML_TYPE_Q6_K && src1->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_I32;
+         case GGML_OP_MUL_MAT_ID:
+             // src1 is converted to vec_dot_type from F32 or BF16 only
+             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
+index ae80d0d..413d4ae 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
+@@ -1027,6 +1027,8 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+         } else if (tensor->op == GGML_OP_MUL_MAT_ID) {
+             tensor_clone = src_clone[3] ? ggml_mul_mat_id_ext(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3], nullptr)
+                                         : ggml_mul_mat_id(ggml_ctx, src_clone[0], src_clone[1], src_clone[2]);
++        } else if (tensor->op == GGML_OP_MUL_MAT_ROWS) {
++            tensor_clone = ggml_mul_mat_rows(ggml_ctx, src_clone[0], src_clone[1], src_clone[2]);
+         } else if (tensor->op == GGML_OP_SUB) {
+             tensor_clone = ggml_sub(ggml_ctx, src_clone[0], src_clone[1]);
+         } else if (tensor->op == GGML_OP_MUL) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 05280fd..5c3c128 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -57,6 +57,13 @@ struct vk_op_mul_mat_scale_push_constants {
+     uint32_t ne_0mp;   uint32_t ne_0L;
+ };
+ 
++struct vk_mat_vec_shortlist_push_constants {
++    uint32_t ncols;
++    uint32_t stride_b;
++    uint32_t stride_d;
++    uint32_t n_rows;
++};
++
+ struct vk_mat_vec_push_constants {
+     uint32_t ncols;
+     uint32_t stride_a;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index a18eee9..a02a034 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -920,6 +920,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_mat_vec_q6_k_short_silu;
+     // Q6_K (K = 256) x silu(x) feeding a gated DSV4_HC_PRE (hc = 4), one dispatch
+     vk_pipeline pipeline_mul_mat_vec_q6_k_hc_pre;
++    std::array<vk_pipeline, mul_mat_vec_max_cols> pipeline_mul_mat_vec_q6_k_shortlist;
+     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 13cc65a..7b840e7 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3561,11 +3561,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     const bool rdna3_wave32 = device->architecture == AMD_RDNA3 &&
+                              use_subgroups16 && device->subgroup_size_control && device->subgroup_require_full_support &&
+                              device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
+-#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+     const bool rdna3_wave64 = device->architecture == AMD_RDNA3 &&
+                              use_subgroups && device->subgroup_size_control && device->subgroup_require_full_support &&
+                              device->subgroup_min_size <= 64 && device->subgroup_max_size >= 64;
+-#endif
++
++    if (rdna3_wave64) {
++        for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
++            const uint32_t rows = i < 2 ? 2 : 1;
++            ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q6_k_shortlist[i], "mul_mat_vec_q6_k_shortlist",
++                                    mul_mat_vec_q6_k_shortlist_len, mul_mat_vec_q6_k_shortlist_data, "main", 6,
++                                    sizeof(vk_mat_vec_shortlist_push_constants), { rows, 1, 1 }, { 64, rows, i+1 }, 1,
++                                    true, true, 64);
++        }
++    }
+ 
+     for (uint32_t w = 0; w < DMMV_WG_SIZE_COUNT; ++w) {
+         const uint32_t wg_size_subgroup   = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size : (subgroup_size * 4);
+@@ -3688,10 +3696,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+                 const bool use_four_rows = is_rdna3_or_4 && i >= 4;
+                 const bool rdna4_amd_prop = device->architecture == AMD_RDNA4 && device->driver_id == vk::DriverId::eAmdProprietary;
++                const bool rdna3_q8_default = device->architecture == AMD_RDNA3 &&
++                    (!getenv("GGML_VK_RDNA3_Q8_DEFAULT_ROWS") || strcmp(getenv("GGML_VK_RDNA3_Q8_DEFAULT_ROWS"), "0") != 0);
+                 for (const auto & shader : shaders) {
+-                    // Four rows can be slower for these quants on the AMD proprietary driver.
+-                    const bool use_default_rows = rdna4_amd_prop &&
+-                        (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
++                    // Four rows can be slower for these quants on the AMD proprietary driver (and Q8_0 spills 464 B on RDNA3).
++                    const bool use_default_rows = (rdna3_q8_default && shader.type == GGML_TYPE_Q8_0) ||
++                        (rdna4_amd_prop &&
++                        (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS));
+                     const uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+ 
+                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],
+@@ -9760,6 +9771,27 @@ bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx)
+     return ggml_vk_use_mul_mat_vec_id(cgraph->nodes[node_idx]);
+ }
+ 
++static void ggml_vk_mul_mat_rows(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * a,
++                                 const ggml_tensor * b, const ggml_tensor * rows, ggml_tensor * dst) {
++    vk_pipeline & pipeline = ctx->device->pipeline_mul_mat_vec_q6_k_shortlist[b->ne[1] - 1];
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    const uint32_t n_rows = (uint32_t) rows->ne[0];
++    const uint32_t rows_per_wg = pipeline->wg_denoms[0];
++    const uint32_t nwg = CEIL_DIV(n_rows, rows_per_wg);
++    const uint32_t x = std::min(nwg, std::min(65535u, ctx->device->properties.limits.maxComputeWorkGroupCount[0]));
++    const vk_mat_vec_shortlist_push_constants pc = {
++        (uint32_t) a->ne[0], (uint32_t) (b->nb[1] / sizeof(float)), (uint32_t) (dst->nb[1] / sizeof(float)), n_rows,
++    };
++
++    const vk_subbuffer a_buf = ggml_vk_tensor_subbuffer(ctx, a);
++    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, b);
++    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst);
++    const vk_subbuffer r_buf = ggml_vk_tensor_subbuffer(ctx, rows);
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a_buf, b_buf, d_buf, d_buf, d_buf, r_buf },
++                              pc, { x * rows_per_wg, 1, CEIL_DIV(nwg, x) });
++}
++
+ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     ggml_tensor * dst = cgraph->nodes[node_idx];
+     ggml_tensor * src0 = dst->src[0];
+@@ -14578,7 +14610,8 @@ void ggml_vk_argmax(ggml_backend_vk_context * ctx, vk_context& subctx, const ggm
+     const uint32_t nrows    = (uint32_t)ggml_nrows(src0);
+     const uint32_t n_chunks = CEIL_DIV(ncols, ARGMAX_WIDE_CHUNK);
+     const auto & lim = ctx->device->properties.limits.maxComputeWorkGroupCount;
+-    if (ctx->device->pipeline_argmax_wide_f32[0] && ncols >= 16384 && ggml_is_contiguous(src0) &&
++    const uint32_t wide_min_cols = src0->op == GGML_OP_MUL_MAT_ROWS ? ARGMAX_WIDE_CHUNK : 16384;
++    if (ctx->device->pipeline_argmax_wide_f32[0] && ncols >= wide_min_cols && ggml_is_contiguous(src0) &&
+         n_chunks <= lim[0] && nrows <= lim[1]) {
+         vk_pipeline p0 = ctx->device->pipeline_argmax_wide_f32[0];
+         vk_pipeline p1 = ctx->device->pipeline_argmax_wide_f32[1];
+@@ -15753,6 +15786,10 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
+     case GGML_OP_MUL_MAT_ID:
+         ggml_vk_mul_mat_id(ctx, compute_ctx, cgraph, node_idx);
+ 
++        break;
++    case GGML_OP_MUL_MAT_ROWS:
++        ggml_vk_mul_mat_rows(ctx, compute_ctx, src0, src1, src2, node);
++
+         break;
+ 
+     case GGML_OP_FLASH_ATTN_EXT:
+@@ -19622,6 +19659,26 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                 default:
+                     return false;
+             }
++        case GGML_OP_MUL_MAT_ROWS: {
++            const ggml_tensor * a = op->src[0];
++            const ggml_tensor * b = op->src[1];
++            const ggml_tensor * rows = op->src[2];
++            if (!device->pipeline_mul_mat_vec_q6_k_shortlist[0] ||
++                a->type != GGML_TYPE_Q6_K || a->ne[0] != 2048 || b->type != GGML_TYPE_F32 ||
++                b->ne[1] < 1 || b->ne[1] > mul_mat_vec_max_cols ||
++                rows->type != GGML_TYPE_I32 || rows->ne[0] < 1 || rows->ne[0] > INT32_MAX ||
++                !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(rows)) {
++                return false;
++            }
++            const auto alignment = device->properties.limits.minStorageBufferOffsetAlignment;
++            for (const ggml_tensor * t : { a, b, rows }) {
++                const size_t offset = (t->buffer ? vk_tensor_offset(t) : 0) + t->view_offs;
++                if (offset % alignment != 0) {
++                    return false;
++                }
++            }
++            return true;
++        }
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
+             {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k_shortlist.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k_shortlist.comp
+new file mode 100644
+index 0000000..d88fd4b
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k_shortlist.comp
+@@ -0,0 +1,178 @@
++#version 450
++
++// Shortlist (row-gathered) Q6_K mat-vec: D[r, j] = dot(A[rows[r], :], B[:, j]) for r < n_rows.
++// rows[r] < 0 marks an unused slot and writes -inf, so argmax/top-k never pick it.
++// Rows of output.weight are 1680 B contiguous (K=2048), so the gather keeps every load coalesced.
++// Based on mul_mat_vec_q6_k.comp (SHORT_K=0, B_SILU=0 path), subgroup (no-shmem) reduction only.
++
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_8bit_storage : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++
++#include "mul_mat_vec_iface.glsl"
++
++layout (push_constant) uniform parameter {
++    uint ncols;      // K, multiple of QUANT_K
++    uint stride_b;   // elements between columns of B
++    uint stride_d;   // elements between columns of D (>= n_rows)
++    uint n_rows;     // shortlist slots (M_cap)
++} p;
++
++layout (binding = 5) readonly buffer ROWS { int data_rows[]; };
++
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++layout (constant_id = 0) const uint BLOCK_SIZE = 64;
++layout (constant_id = 1) const uint NUM_ROWS   = 2;
++layout (constant_id = 2) const uint NUM_COLS   = 1;
++
++shared FLOAT_TYPE sccache[2][BLOCK_SIZE/16][16];
++
++FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
++uint row_base[NUM_ROWS];   // first Q6_K block of the gathered A row
++uint csel = 0;
++
++void calc_superblock(const uint itid, const uint ix, const uint ql_offset, const uint qh_offset, const uint s_offset,
++                     const uint y_offset, const uint i, const uint num_blocks_per_row, const uint num_rows, const bool all_threads) {
++    const uint y_idx = i * QUANT_K + y_offset;
++
++    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
++        const uint ib0 = row_base[n];
++        csel ^= 1;
++
++        if (!all_threads) {
++            if (i < num_blocks_per_row)
++                sccache[csel][ix][itid] = FLOAT_TYPE(data_a[ib0 + i].scales[itid]);
++            barrier();
++
++            if (i >= num_blocks_per_row)
++                continue;
++        }
++
++        const uint32_t ql0_u32  = uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2])      | (uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 1])  << 16);
++        const uint32_t ql32_u32 = uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 16]) | (uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 17]) << 16);
++
++        const uint32_t ql0_u32_lo4  = ql0_u32 & 0x0F0F0F0F;
++        const uint32_t ql0_u32_hi4  = (ql0_u32 >> 4) & 0x0F0F0F0F;
++        const uint32_t ql32_u32_lo4 = ql32_u32 & 0x0F0F0F0F;
++        const uint32_t ql32_u32_hi4 = (ql32_u32 >> 4) & 0x0F0F0F0F;
++
++        const uint32_t qh_u32  = uint32_t(data_a_packed16[ib0 + i].qh[qh_offset / 2]) | (uint32_t(data_a_packed16[ib0 + i].qh[qh_offset / 2 + 1]) << 16);
++        const uint32_t qh0_u32 = (qh_u32 & 0x03030303) << 4;
++        const uint32_t qh2_u32 = (qh_u32 & 0x0C0C0C0C) << 2;
++        const uint32_t qh4_u32 = (qh_u32 & 0x30303030);
++        const uint32_t qh6_u32 = (qh_u32 & 0xC0C0C0C0) >> 2;
++
++        const vec4 q0 = vec4(unpack8(ql0_u32_lo4  | qh0_u32)) - 32;
++        const vec4 q1 = vec4(unpack8(ql32_u32_lo4 | qh2_u32)) - 32;
++        const vec4 q2 = vec4(unpack8(ql0_u32_hi4  | qh4_u32)) - 32;
++        const vec4 q3 = vec4(unpack8(ql32_u32_hi4 | qh6_u32)) - 32;
++
++        if (all_threads) {
++            sccache[csel][ix][itid] = FLOAT_TYPE(data_a[ib0 + i].scales[itid]);
++            barrier();
++        }
++
++        const FLOAT_TYPE d = FLOAT_TYPE(data_a[ib0 + i].d);
++        FLOAT_TYPE scale[4];
++        [[unroll]] for (uint j = 0; j < 4; ++j) {
++            scale[j] = sccache[csel][ix][s_offset + 2*j];
++        }
++
++        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++            const vec4 by0  = vec4(data_b_v4[(j*p.stride_b + y_idx) / 4     ]);
++            const vec4 by32 = vec4(data_b_v4[(j*p.stride_b + y_idx) / 4 +  8]);
++            const vec4 by64 = vec4(data_b_v4[(j*p.stride_b + y_idx) / 4 + 16]);
++            const vec4 by96 = vec4(data_b_v4[(j*p.stride_b + y_idx) / 4 + 24]);
++
++            FLOAT_TYPE sum[4] = {0, 0, 0, 0};
++            [[unroll]] for (uint l = 0; l < 4; ++l) {
++                sum[0] = fma(FLOAT_TYPE(by0[l]),  q0[l], sum[0]);
++                sum[1] = fma(FLOAT_TYPE(by32[l]), q1[l], sum[1]);
++                sum[2] = fma(FLOAT_TYPE(by64[l]), q2[l], sum[2]);
++                sum[3] = fma(FLOAT_TYPE(by96[l]), q3[l], sum[3]);
++            }
++            temp[j][n] = fma(fma(sum[0], scale[0], fma(sum[1], scale[1], fma(sum[2], scale[2], sum[3] * scale[3]))), d, temp[j][n]);
++        }
++    }
++}
++
++void compute_outputs(const uint first_row, const uint num_rows) {
++    const uint num_blocks_per_row = p.ncols / QUANT_K;
++
++    // 16 threads per superblock, it_size superblocks in flight
++    const uint it_size = gl_WorkGroupSize.x/16;
++    const uint tid  = gl_LocalInvocationID.x;
++    const uint itid = tid%16;
++    const uint ix   = tid/16;
++
++    const uint v_im = itid/8;
++    const uint v_in = itid - 8*v_im;
++    const uint l0   = 4 * v_in;
++    const uint is   = v_in / 4;
++
++    const uint ql_offset = 64*v_im + l0;
++    const uint qh_offset = 32*v_im + l0;
++    const uint s_offset  =  8*v_im + is;
++    const uint y_offset  = 128*v_im + l0;
++
++    int rows[NUM_ROWS];
++    bool any_valid = false;
++    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
++        rows[n] = n < num_rows ? data_rows[first_row + n] : -1;
++        any_valid = any_valid || rows[n] >= 0;
++        row_base[n] = uint(max(rows[n], 0)) * num_blocks_per_row;
++        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++            temp[j][n] = FLOAT_TYPE(0);
++        }
++    }
++
++    const float neg_inf = uintBitsToFloat(0xff800000u);
++    if (!any_valid) {
++        if (tid == 0) {
++            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
++                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++                    data_d[j*p.stride_d + first_row + n] = D_TYPE(neg_inf);
++                }
++            }
++        }
++        return;
++    }
++
++    const uint nbr_par_th = num_blocks_per_row%it_size;
++    const uint nbr_all_th = num_blocks_per_row - nbr_par_th;
++    uint i0 = 0;
++    [[unroll]] for (; i0 < nbr_all_th; i0 += it_size)
++        calc_superblock(itid, ix, ql_offset, qh_offset, s_offset, y_offset, i0 + ix, num_blocks_per_row, num_rows, true);
++    calc_superblock(itid, ix, ql_offset, qh_offset, s_offset, y_offset, i0 + ix, num_blocks_per_row, num_rows, false);
++
++    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
++            temp[j][n] = subgroupAdd(temp[j][n]);
++        }
++    }
++
++    if (tid == 0) {
++        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
++            const bool dead = rows[n] < 0;
++            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++                data_d[j*p.stride_d + first_row + n] = dead ? D_TYPE(neg_inf) : D_TYPE(temp[j][n]);
++            }
++        }
++    }
++}
++
++void main() {
++    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
++
++    if (first_row + NUM_ROWS <= p.n_rows) {
++        compute_outputs(first_row, NUM_ROWS);
++    } else {
++        if (first_row >= p.n_rows) {
++            return;
++        }
++        compute_outputs(first_row, p.n_rows - first_row);
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 5c4a700..e47978e 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1162,6 +1162,8 @@ void process_shaders() {
+     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
+     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
+     string_to_spv("mul_mat_vec_q6_k_hc_pre_f32", "mul_mat_vec_q6_k_hc_pre.comp", merge_maps(base_dict, {{"DATA_A_Q6_K", "1"}}));
++    string_to_spv("mul_mat_vec_q6_k_shortlist", "mul_mat_vec_q6_k_shortlist.comp",
++                  merge_maps(base_dict, {{"DATA_A_Q6_K", "1"}, {"B_TYPE", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
+     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
+     string_to_spv("dsv4_hc_post_rms_norm_f32", "dsv4_hc_post_rms_norm.comp", {});
+     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 23a34e7..db15741 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1119,9 +1119,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SLEEP",
+ 
+     "SIGMOID_BACK",
++    "MUL_MAT_ROWS",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
++static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1237,9 +1238,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sleep(x)",
+ 
+     "sigmoid_back(x)",
++    "X[rows]*Y",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
++static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -4072,6 +4074,24 @@ struct ggml_tensor * ggml_transpose(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_mul_mat_rows(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * a,
++        struct ggml_tensor  * b,
++        struct ggml_tensor  * rows) {
++    GGML_ASSERT(a->type == GGML_TYPE_Q6_K && ggml_is_matrix(a) && ggml_is_contiguous(a));
++    GGML_ASSERT(b->type == GGML_TYPE_F32 && ggml_is_matrix(b) && ggml_is_contiguous(b));
++    GGML_ASSERT(rows->type == GGML_TYPE_I32 && ggml_is_vector(rows) && ggml_is_contiguous(rows));
++    GGML_ASSERT(a->ne[0] == b->ne[0] && a->ne[0] > 0 && a->ne[1] > 0);
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rows->ne[0], b->ne[1]);
++    result->op     = GGML_OP_MUL_MAT_ROWS;
++    result->src[0] = a;
++    result->src[1] = b;
++    result->src[2] = rows;
++    return result;
++}
++
+ // ggml_get_rows
+ 
+ struct ggml_tensor * ggml_get_rows(
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 655db91..61050c0 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -7,6 +7,7 @@
+ #include "llama-batch.h"
+ #include "llama-io.h"
+ #include "llama-memory.h"
++#include "llama-memory-hybrid-idx.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+@@ -17,12 +18,62 @@
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <stdexcept>
+ #include <string>
+ #include <unordered_map>
+ 
++struct llama_mtp_shortlist {
++    ggml_context_ptr ctx;
++    ggml_backend_buffer_ptr device_buf;
++    ggml_backend_buffer_ptr host_buf;
++    ggml_backend_t backend = nullptr;
++    ggml_tensor * tensor = nullptr;
++    llama_token * ids = nullptr;
++    const llama_memory_hybrid_idx * memory = nullptr;
++    uint64_t clear_count = 0;
++    std::vector<bool> seen;
++    size_t n_static = 0;
++    size_t n_used = 0;
++
++    void add(llama_token id) {
++        if (id >= 0 && (size_t) id < seen.size() && !seen[id] && n_used < (size_t) tensor->ne[0]) {
++            seen[id] = true;
++            ids[n_used++] = id;
++        }
++    }
++
++    void update(const llama_batch & batch, uint32_t n_tokens) {
++        const size_t old_end = n_used;
++        size_t begin = old_end;
++        const uint64_t count = memory->get_clear_count();
++        if (clear_count != count) {
++            clear_count = count;
++            if (n_used != n_static) {
++                // The pinned range may still be in use by an earlier asynchronous upload.
++                ggml_backend_synchronize(backend);
++                for (size_t i = n_static; i < n_used; ++i) {
++                    seen[ids[i]] = false;
++                    ids[i] = -1;
++                }
++                n_used = n_static;
++                begin = n_static;
++            }
++        }
++        if (batch.token != nullptr) {
++            for (uint32_t i = 0; i < n_tokens && n_used < (size_t) tensor->ne[0]; ++i) {
++                add(batch.token[i]);
++            }
++        }
++        const size_t end = std::max(old_end, n_used);
++        if (end > begin) {
++            ggml_backend_tensor_set_async(backend, tensor, ids + begin, begin*sizeof(*ids), (end - begin)*sizeof(*ids));
++        }
++    }
++};
++
+ //
+ // llama_context
+ //
+@@ -581,6 +632,9 @@ llama_context::llama_context(
+         };
+ 
+         memory.reset(model.create_memory(params_mem, cparams));
++        if (mtp_state) {
++            mtp_shortlist_init();
++        }
+     }
+ 
+     // init backends
+@@ -2747,9 +2801,88 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ // fused MTP
+ //
+ 
++void llama_context::mtp_shortlist_init() {
++    const char * enabled = std::getenv("LLAMA_MTP_SHORTLIST");
++    const ggml_tensor * output = model.output;
++    const auto * mem = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get());
++    if ((enabled && strcmp(enabled, "0") == 0) || model.no_alloc() || !mem || !output || !output->buffer ||
++        output->type != GGML_TYPE_Q6_K || output->ne[0] != 2048 || !ggml_is_contiguous(output) ||
++        model.hdmd.rot.count(output)) {
++        return;
++    }
++
++    const char * size_env = std::getenv("LLAMA_MTP_SHORTLIST_SIZE");
++    char * end = nullptr;
++    const long size = size_env ? std::strtol(size_env, &end, 10) : 8192;
++    const long capacity_env = size_env && end != size_env && *end == '\0' ? std::clamp(size, 1024L, 32768L) : 8192;
++    const uint32_t n_vocab = model.vocab.n_tokens();
++    const size_t capacity = std::min<size_t>(n_vocab, capacity_env);
++    if (capacity == 0) {
++        return;
++    }
++
++    const auto weight_buft = ggml_backend_buffer_get_type(output->buffer);
++    ggml_context_ptr probe_ctx(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
++    auto * activations = ggml_new_tensor_2d(probe_ctx.get(), GGML_TYPE_F32, output->ne[0], 1);
++    auto * rows = ggml_new_tensor_1d(probe_ctx.get(), GGML_TYPE_I32, capacity);
++    auto * probe = ggml_mul_mat_rows(probe_ctx.get(), model.output, activations, rows);
++    ggml_backend_t backend = nullptr;
++    for (const auto & candidate : backends) {
++        if (ggml_backend_supports_buft(candidate.get(), weight_buft) && ggml_backend_supports_op(candidate.get(), probe)) {
++            backend = candidate.get();
++            break;
++        }
++    }
++    if (!backend) {
++        return;
++    }
++
++    auto shortlist = std::make_unique<llama_mtp_shortlist>();
++    shortlist->backend = backend;
++    shortlist->memory = mem;
++    shortlist->clear_count = mem->get_clear_count();
++    shortlist->ctx.reset(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
++    shortlist->tensor = ggml_new_tensor_1d(shortlist->ctx.get(), GGML_TYPE_I32, capacity);
++    ggml_set_name(shortlist->tensor, "mtp_shortlist");
++    shortlist->device_buf.reset(ggml_backend_alloc_ctx_tensors(shortlist->ctx.get(), backend));
++
++    auto * host_buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
++    if (!host_buft) {
++        host_buft = ggml_backend_cpu_buffer_type();
++    }
++    shortlist->host_buf.reset(ggml_backend_buft_alloc_buffer(host_buft, capacity*sizeof(llama_token)));
++    if (!shortlist->device_buf || !shortlist->host_buf) {
++        LLAMA_LOG_WARN("%s: failed to allocate the MTP shortlist, using the full draft head\n", __func__);
++        return;
++    }
++    shortlist->ids = (llama_token *) ggml_backend_buffer_get_base(shortlist->host_buf.get());
++    std::fill_n(shortlist->ids, capacity, -1);
++    shortlist->seen.resize(n_vocab);
++    const size_t static_limit = capacity - std::min<size_t>(4096, capacity / 2);
++    for (llama_token id = 0; id < (llama_token) n_vocab && shortlist->n_used < static_limit; ++id) {
++        if (model.vocab.is_control(id) || model.vocab.is_user_defined(id) || model.vocab.is_eog(id)) {
++            shortlist->add(id);
++        }
++    }
++    for (llama_token id = 0; shortlist->n_used < static_limit; ++id) {
++        shortlist->add(id);
++    }
++    shortlist->n_static = shortlist->n_used;
++
++    ggml_backend_tensor_set(shortlist->tensor, shortlist->ids, 0, capacity*sizeof(llama_token));
++    mtp_state->shortlist = shortlist->tensor;
++    LLAMA_LOG_INFO("%s: fused MTP shortlist: %zu static rows, %zu session rows\n", __func__, shortlist->n_static,
++                   capacity - shortlist->n_static);
++    mtp_shortlist = std::move(shortlist);
++}
++
+ void llama_context::mtp_prepare(const llama_batch & batch, uint32_t n_tokens) {
+     auto & st = *mtp_state;
+ 
++    if (mtp_shortlist) {
++        mtp_shortlist->update(batch, n_tokens);
++    }
++
+     GGML_ASSERT(n_tokens <= st.out_row.size());
+ 
+     st.n_tokens = n_tokens;
+diff --git a/src/llama-context.h b/src/llama-context.h
+index a47e444..252682b 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -17,6 +17,7 @@
+ #include <vector>
+ 
+ struct llama_model;
++struct llama_mtp_shortlist;
+ class llama_batch_allocr;
+ class llama_moe_cache;
+ 
+@@ -253,6 +254,7 @@ private:
+     int32_t mtp_out_row(int32_t i) const;
+ 
+     // fused MTP: the next token of every batch token, for the NextN tail, see llm_graph_input_mtp_fused
++    void mtp_shortlist_init();
+     void mtp_prepare(const llama_batch & batch, uint32_t n_tokens);
+ 
+     //
+@@ -509,6 +511,7 @@ private:
+     // fused MTP state, null unless cparams.mtp_fused, and its host readback buffer
+     std::unique_ptr<llama_mtp_fused_state> mtp_state;
+     ggml_backend_buffer_ptr                buf_mtp_out;
++    std::unique_ptr<llama_mtp_shortlist>    mtp_shortlist;
+ 
+     // keep copies of the per-sequence memory on the device
+     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index f74dd1d..a245ea3 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -15,6 +15,7 @@ struct llama_mtp_fused_state {
+     std::vector<llama_token> next_by_batch_idx;     // token after each batch token in its sequence, LLAMA_TOKEN_NULL if unknown
+     std::array<bool, LLAMA_MAX_SEQ> gpu_tokens{};   // output rows feed the greedy pick of their logits, see llama_set_mtp_gpu_tokens()
+     std::array<llama_token, LLAMA_MAX_SEQ> lookahead; // token after a sequence's last batch token, used by one decode
++    ggml_tensor * shortlist = nullptr;             // fixed-size I32 draft output row IDs
+ 
+     // host copies in pinned memory, in decode output order: the token each NextN row consumed and its greedy draft
+     // a pageable destination would make the readback of a mapped device buffer wait for the whole queue
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 0155c7d..8432bf8 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -161,6 +161,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lc
+ 
+ void llama_memory_hybrid_idx::clear(bool data) {
+     llama_memory_hybrid::clear(data);
++    ++clear_count;
+ 
+     if (mem_idx) {
+         mem_idx->clear(data);
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index 3839cd0..95917ec 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -83,6 +83,7 @@ public:
+     //
+ 
+     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
++    uint64_t get_clear_count() const { return clear_count; }
+ 
+     // The model's indexer pool size.
+     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
+@@ -136,6 +137,7 @@ private:
+     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
+ 
+     stale_pos_t mem_idx_stale = stale_pos_clean();
++    uint64_t clear_count = 0;
+ };
+ 
+ class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 3169b47..32b13f5 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1153,7 +1153,15 @@ void llama_model_qwen4exp::graph::build_mtp_tail() {
+             nullptr, nullptr, il);
+     cb(head_mix.cur, "mtp_result_norm", il);
+ 
+-    ggml_tensor * logits = build_lora_mm(model.output, head_mix.cur);
++    ggml_tensor * shortlist = cparams.mtp_state->shortlist;
++    if (shortlist && (n_out > 8 || get_weight_scale(model.output) || get_input_scale(model.output) ||
++            std::any_of(loras->begin(), loras->end(), [&](const auto & lora) { return lora.first->get_weight(model.output) != nullptr; }))) {
++        shortlist = nullptr;
++    }
++
++    ggml_tensor * logits = shortlist
++        ? ggml_mul_mat_rows(ctx0, model.output, head_mix.cur, shortlist)
++        : build_lora_mm(model.output, head_mix.cur);
+     cb(logits, "mtp_result_output", il);
+ 
+     if (cparams.dmtp) {
+@@ -1161,6 +1169,10 @@ void llama_model_qwen4exp::graph::build_mtp_tail() {
+     }
+     res->t_mtp_tok   = tok;
+     res->t_mtp_draft = ggml_argmax(ctx0, logits);
++    if (shortlist) {
++        ggml_tensor * ids = ggml_reshape_2d(ctx0, shortlist, 1, shortlist->ne[0]);
++        res->t_mtp_draft = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ids, res->t_mtp_draft), n_out);
++    }
+     cb(res->t_mtp_draft, "mtp_draft", il);
+ 
+     ggml_build_forward_expand(gf, res->t_mtp_tok);
+-- 
+2.56.0.windows.4
+

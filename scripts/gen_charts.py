@@ -27,9 +27,9 @@ def build_benchmark_showcase() -> str:
         ("128K Base (tg128)", 95.0, 129.7, "+36.5%", "orange"),
         ("256K Q8_0 (ncmoe=0)", 85.7, 113.5, "+32.4%", "cyan"),
         ("512K q4_0 (ncmoe=0)", 80.3, 117.3, "+46.0%", "cyan"),
-        ("1M q4_0 (ncmoe=0)", 49.6, 120.2, "2.42×", "green"),
-        ("1M Q8_0 (QSA Mirror)", None, 118.4, "98.5% q4", "teal"),
-        ("128K Code (Fused MTP-1)", 141.7, 181.1, "+27.8%", "purple"),
+        ("1M q4 / Q8 (Mirror)", 49.6, 120.2, "Q8 118.4", "green"),
+        ("Code Fused MTP-1+SL", 141.7, 183.1, "201 edit", "purple"),
+        ("Code Edit (D-MTP n=7)", 141.7, 372.9, "2.63×!", "teal"),
     ]
 
     grad_map = {
@@ -83,7 +83,7 @@ def build_benchmark_showcase() -> str:
 
   <!-- Header -->
   <text x="36" y="48" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="25" font-weight="700" letter-spacing="-0.3">Qwen4-35B-A3B · AMD RX 7900 XTX (RDNA 3 Vulkan)</text>
-  <text x="36" y="72" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13">Patches 0001–0019 · UD-IQ4_XS + Q8_0 Engram PLE · --qsa-kv-host + QSA Mirror + One-Sync Fused MTP · 0.0000% PPL · 0 Spills</text>
+  <text x="36" y="72" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13">Patches 0001–0022 · UD-IQ4_XS + Q8_0 PLE · --qsa-kv-host + QSA Mirror + Fused MTP Shortlist + D-MTP + Loop v3.0 · 0.0000% PPL</text>
   <rect x="980" y="25" width="224" height="34" rx="17" fill="#0c223d" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="1.2"/>
   <text x="1092" y="47" text-anchor="middle" fill="#7dd3fc" font-family="Consolas, monospace" font-size="12.5" font-weight="700">1,168 dispatches/tok (-660)</text>
 ''']
@@ -92,8 +92,8 @@ def build_benchmark_showcase() -> str:
     kpis = [
         ("1M PREFILL (ncmoe=0)", "2,802 tok/s", "2.44× pre-0005 · 1M Q8: 2,491 t/s", "#38bdf8", "#0c253d"),
         ("1M DECODE (q4 / Q8)", "120.2 / 118.4", "2.42× pre-0005 · Q8 = 98.5% of q4!", "#34d399", "#062a20"),
-        ("CODE DECODE (FUSED MTP)", "181.1 / 191.0", "Fresh / Edit · 0K Base: 154.7 (+25%)", "#fb923c", "#30170a"),
-        ("4× PARALLEL AGENTS", "322 / 300 t/s", "256K / 1M unified · 19.3 / 21.0 GiB", "#c084fc", "#23103a"),
+        ("PEAK CODE (MTP / D-MTP)", "201 / 372.9", "Fused MTP+SL: 183/201 · D-MTP: 373!", "#fb923c", "#30170a"),
+        ("4× AGENTS & LOOP v3.0", "322 / 81 t/s", "256K 4×: 322 · Loop v3: 2,451 pp!", "#c084fc", "#23103a"),
     ]
     kx = 36
     kw = 278
@@ -120,7 +120,7 @@ def build_benchmark_showcase() -> str:
     parts.append(f'''  <rect x="{px+22}" y="{py+64}" width="12" height="7" rx="2" fill="#475569"/>
   <text x="{px+39}" y="{py+71}" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Stock / Pre-0005</text>
   <rect x="{px+142}" y="{py+64}" width="12" height="7" rx="2" fill="url(#gCyan)"/>
-  <text x="{px+159}" y="{py+71}" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0019)</text>''')
+  <text x="{px+159}" y="{py+71}" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0022)</text>''')
 
     # Prefill gridlines: bar_x = px+186, max_w = 248 (for 3000 tok/s -> 0.0827 px/tok)
     pbar_x = px + 186
@@ -159,17 +159,17 @@ def build_benchmark_showcase() -> str:
   <!-- Right Panel: Decode Throughput (Second!) -->
   <rect x="{dx}" y="{dy}" width="{dw}" height="{dh}" rx="14" fill="url(#cardBg)" stroke="#1e293b" stroke-width="1.2"/>
   <text x="{dx+22}" y="{dy+32}" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700">Decode Throughput (tok/s · Higher is Better)</text>
-  <text x="{dx+22}" y="{dy+51}" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Kernel Fusions (-660 disp) + VRAM QSA Mirror + One-Sync Fused MTP-1</text>''')
+  <text x="{dx+22}" y="{dy+51}" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Kernel Fusions (-660 disp) + QSA Mirror + Fused MTP Shortlist + D-MTP</text>''')
 
     parts.append(f'''  <rect x="{dx+22}" y="{dy+64}" width="12" height="7" rx="2" fill="#475569"/>
   <text x="{dx+39}" y="{dy+71}" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Stock / Pre-0005</text>
   <rect x="{dx+142}" y="{dy+64}" width="12" height="7" rx="2" fill="url(#gOrange)"/>
-  <text x="{dx+159}" y="{dy+71}" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0019)</text>''')
+  <text x="{dx+159}" y="{dy+71}" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0022)</text>''')
 
     dbar_x = dx + 186
     dmax_w = 240.0
-    dmax_v = 200.0
-    for tick in [0, 50, 100, 150, 200]:
+    dmax_v = 400.0
+    for tick in [0, 100, 200, 300, 400]:
         tx = dbar_x + (tick / dmax_v) * dmax_w
         parts.append(f'  <line x1="{tx:.1f}" y1="{dy+82}" x2="{tx:.1f}" y2="{dy+402}" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>')
         parts.append(f'  <text x="{tx:.1f}" y="{dy+418}" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">{tick}</text>')
@@ -200,7 +200,7 @@ def build_benchmark_showcase() -> str:
 
 
 def build_optimization_trajectory() -> str:
-    W, H = 1240, 1028
+    W, H = 1240, 1190
 
     parts = [f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}">
   <defs>
@@ -238,7 +238,7 @@ def build_optimization_trajectory() -> str:
   <rect x="1" y="1" width="{W-2}" height="{H-2}" rx="17" fill="none" stroke="#1e293b" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="36" y="46" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="23" font-weight="700" letter-spacing="-0.3">Patch-by-Patch Optimization Trajectory (Stock 0570c97 → Patch 0019)</text>
+  <text x="36" y="46" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="23" font-weight="700" letter-spacing="-0.3">Patch-by-Patch Optimization Trajectory (Stock 0570c97 → Patch 0022)</text>
   <text x="36" y="68" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="12.5">RX 7900 XTX (gfx1100, Vulkan, Windows 11) · Qwen4-35B-A3B UD-IQ4_XS · Verified Parity (0.0000% PPL Delta) &amp; 0 VGPR Spills</text>
 ''']
 
@@ -328,25 +328,25 @@ def build_optimization_trajectory() -> str:
     # =========================================================================
     p2x, p2y, p2w, p2h = 630, 88, 574, 342
     parts.append(f'''
-  <!-- PANEL 2: DECODE (RIGHT / SECOND, PER-PATCH 0012..0019!) -->
+  <!-- PANEL 2: DECODE (RIGHT / SECOND, PER-PATCH 0012..0022!) -->
   <rect x="{p2x}" y="{p2y}" width="{p2w}" height="{p2h}" rx="14" fill="url(#cardGrad)" stroke="#1e293b" stroke-width="1.2"/>
-  <text x="{p2x+20}" y="{p2y+30}" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">2. Decode Throughput Progression (Individual Patches 0012→0019)</text>
+  <text x="{p2x+20}" y="{p2y+30}" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">2. Decode Throughput Progression (Individual Patches 0012→0022)</text>
   <g font-family="Segoe UI, Arial, sans-serif" font-size="10.5">
-    <circle cx="{p2x+24}" cy="{p2y+50}" r="3.8" fill="#c084fc"/><text x="{p2x+33}" y="{p2y+53.5}" fill="#cbd5e1">Code MTP</text>
-    <circle cx="{p2x+108}" cy="{p2y+50}" r="3.8" fill="#fb923c"/><text x="{p2x+117}" y="{p2y+53.5}" fill="#cbd5e1">0K Base</text>
-    <circle cx="{p2x+182}" cy="{p2y+50}" r="3.8" fill="#38bdf8"/><text x="{p2x+191}" y="{p2y+53.5}" fill="#cbd5e1">128K Base</text>
-    <circle cx="{p2x+266}" cy="{p2y+50}" r="3.8" fill="#34d399"/><text x="{p2x+275}" y="{p2y+53.5}" fill="#cbd5e1">1M q4_0</text>
-    <circle cx="{p2x+340}" cy="{p2y+50}" r="3.8" fill="#2dd4bf"/><text x="{p2x+349}" y="{p2y+53.5}" fill="#cbd5e1">1M Q8_0</text>
+    <circle cx="{p2x+24}" cy="{p2y+50}" r="3.8" fill="#c084fc"/><text x="{p2x+33}" y="{p2y+53.5}" fill="#cbd5e1">Code MTP/SL</text>
+    <circle cx="{p2x+122}" cy="{p2y+50}" r="3.8" fill="#fb923c"/><text x="{p2x+131}" y="{p2y+53.5}" fill="#cbd5e1">0K Base</text>
+    <circle cx="{p2x+196}" cy="{p2y+50}" r="3.8" fill="#38bdf8"/><text x="{p2x+205}" y="{p2y+53.5}" fill="#cbd5e1">128K Base</text>
+    <circle cx="{p2x+278}" cy="{p2y+50}" r="3.8" fill="#34d399"/><text x="{p2x+287}" y="{p2y+53.5}" fill="#cbd5e1">1M q4_0</text>
+    <circle cx="{p2x+352}" cy="{p2y+50}" r="3.8" fill="#2dd4bf"/><text x="{p2x+361}" y="{p2y+53.5}" fill="#cbd5e1">1M Q8_0</text>
   </g>''')
 
     dx0, dx1 = p2x + 52, p2x + p2w - 26
-    dy0, dy1 = p2y + 72, p2y + 286  # 40 .. 195
-    d_vmin, d_vmax = 40.0, 195.0
+    dy0, dy1 = p2y + 72, p2y + 286  # 40 .. 205
+    d_vmin, d_vmax = 40.0, 205.0
 
     def d_fy(v):
         return dy1 - (v - d_vmin) / (d_vmax - d_vmin) * (dy1 - dy0)
 
-    for v in [40, 80, 120, 160, 190]:
+    for v in [40, 80, 120, 160, 200]:
         yy = d_fy(v)
         dash = "" if v == 40 else ' stroke-dasharray="3,4"'
         parts.append(f'  <line x1="{dx0}" y1="{yy:.1f}" x2="{dx1}" y2="{yy:.1f}" stroke="#1e293b" stroke-width="1"{dash}/>')
@@ -366,23 +366,24 @@ def build_optimization_trajectory() -> str:
         ("0017", "FixK"),
         ("0018", "Mirr"),
         ("0019", "MTP1"),
+        ("0022", "SL8K"),
     ]
     n_d = len(d_labels)
     d_xs = [dx0 + i * (dx1 - dx0) / (n_d - 1) for i in range(n_d)]
-    # Subtle highlight band for individual recent patches 0012..0019
-    parts.append(f'  <rect x="{d_xs[5]-12:.1f}" y="{dy0}" width="{d_xs[-1]-d_xs[5]+24:.1f}" height="{dy1-dy0}" rx="6" fill="#38bdf8" fill-opacity="0.05"/>')
-    parts.append(f'  <text x="{(d_xs[5]+d_xs[-1])/2:.1f}" y="{dy1-9}" text-anchor="middle" fill="#7dd3fc" fill-opacity="0.75" font-family="Segoe UI, Arial, sans-serif" font-size="9" font-weight="700" letter-spacing="0.4">INDIVIDUAL PATCH GAINS (0012 → 0019)</text>')
+    # Subtle highlight band for individual recent patches 0012..0022
+    parts.append(f'  <rect x="{d_xs[5]-10:.1f}" y="{dy0}" width="{d_xs[-1]-d_xs[5]+20:.1f}" height="{dy1-dy0}" rx="6" fill="#38bdf8" fill-opacity="0.05"/>')
+    parts.append(f'  <text x="{(d_xs[5]+d_xs[-1])/2:.1f}" y="{dy1-9}" text-anchor="middle" fill="#7dd3fc" fill-opacity="0.75" font-family="Segoe UI, Arial, sans-serif" font-size="9" font-weight="700" letter-spacing="0.4">INDIVIDUAL PATCH GAINS (0012 → 0022 · D-MTP Edit: 372.9 t/s!)</text>')
 
     for x, (top, bot) in zip(d_xs, d_labels):
-        parts.append(f'  <text x="{x:.1f}" y="{dy1+19}" text-anchor="middle" fill="#94a3b8" font-family="Consolas, monospace" font-size="8.8">{top}</text>')
+        parts.append(f'  <text x="{x:.1f}" y="{dy1+19}" text-anchor="middle" fill="#94a3b8" font-family="Consolas, monospace" font-size="8.4">{top}</text>')
         if bot:
-            parts.append(f'  <text x="{x:.1f}" y="{dy1+33}" text-anchor="middle" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="8">{bot}</text>')
+            parts.append(f'  <text x="{x:.1f}" y="{dy1+33}" text-anchor="middle" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="7.8">{bot}</text>')
 
-    d_mtp = [141.7, 152.0, 157.5, 157.5, 164.4, 164.4, 164.4, 164.4, 164.4, 164.4, 164.4, 164.4, 181.1]
-    d_0k = [123.9, 125.5, 136.7, 136.7, 136.7, 139.8, 143.2, 145.4, 151.1, 154.7, 154.2, 154.2, 154.2]
-    d_128k = [95.0, 101.2, 112.0, 112.0, 112.0, 119.1, 121.5, 122.3, 127.8, 129.7, 129.0, 129.0, 129.0]
-    d_1m_q4 = [49.6, 49.6, 49.6, 67.9, 108.4, 110.5, 113.9, 114.2, 117.8, 117.8, 119.4, 120.2, 120.2]
-    d_1m_q8 = [(4, 100.9), (6, 105.8), (10, 113.9), (11, 118.4), (12, 118.4)]
+    d_mtp = [141.7, 152.0, 157.5, 157.5, 164.4, 164.4, 164.4, 164.4, 164.4, 164.4, 164.4, 164.4, 181.1, 183.1]
+    d_0k = [123.9, 125.5, 136.7, 136.7, 136.7, 139.8, 143.2, 145.4, 151.1, 154.7, 154.2, 154.2, 154.2, 154.2]
+    d_128k = [95.0, 101.2, 112.0, 112.0, 112.0, 119.1, 121.5, 122.3, 127.8, 129.7, 129.0, 129.0, 129.0, 129.0]
+    d_1m_q4 = [49.6, 49.6, 49.6, 67.9, 108.4, 110.5, 113.9, 114.2, 117.8, 117.8, 119.4, 120.2, 120.2, 120.2]
+    d_1m_q8 = [(4, 100.9), (6, 105.8), (10, 113.9), (11, 118.4), (13, 118.4)]
 
     # Area under 1M q4
     d_area = " ".join(f"{x:.1f},{d_fy(v):.1f}" for x, v in zip(d_xs, d_1m_q4))
@@ -392,7 +393,7 @@ def build_optimization_trajectory() -> str:
         pts = " ".join(f"{x:.1f},{d_fy(v):.1f}" for x, v in zip(d_xs, series))
         parts.append(f'  <polyline fill="none" stroke="{color}" stroke-width="{w_stroke}" stroke-linejoin="round" points="{pts}"/>')
         for i, (x, v) in enumerate(zip(d_xs, series)):
-            r = 4.2 if i in (0, n_d - 1) or (series is d_0k and i in (2, 9)) or (series is d_1m_q4 and i in (3, 4)) else 2.5
+            r = 4.2 if i in (0, n_d - 1) or (series is d_0k and i in (2, 9)) or (series is d_1m_q4 and i in (3, 4)) else 2.4
             parts.append(f'  <circle cx="{x:.1f}" cy="{d_fy(v):.1f}" r="{r}" fill="{color}" stroke="#0b1322" stroke-width="1"/>')
 
     # 1M Q8_0 dashed teal line
@@ -403,7 +404,7 @@ def build_optimization_trajectory() -> str:
 
     # Clean non-overlapping callouts Panel 2
     parts.append(f'  <text x="{d_xs[0]+4:.1f}" y="{d_fy(141.7)-8:.1f}" fill="#c084fc" font-family="Consolas, monospace" font-size="9.5">141.7</text>')
-    parts.append(f'  <text x="{d_xs[-1]+4:.1f}" y="{d_fy(181.1)-10:.1f}" text-anchor="end" fill="#c084fc" font-family="Consolas, monospace" font-size="10.5" font-weight="700">MTP1: 181.1 (+28%)</text>')
+    parts.append(f'  <text x="{d_xs[-1]+4:.1f}" y="{d_fy(183.1)-10:.1f}" text-anchor="end" fill="#c084fc" font-family="Consolas, monospace" font-size="10.2" font-weight="700">MTP+SL: 183.1 (201 edit)</text>')
     parts.append(f'  <text x="{d_xs[0]+4:.1f}" y="{d_fy(123.9)+13:.1f}" fill="#fb923c" font-family="Consolas, monospace" font-size="9.5">123.9</text>')
     parts.append(f'  <text x="{d_xs[9]:.1f}" y="{d_fy(154.7)+15:.1f}" text-anchor="middle" fill="#fb923c" font-family="Consolas, monospace" font-size="9.5" font-weight="700">0K: 154.7</text>')
     parts.append(f'  <text x="{d_xs[0]+4:.1f}" y="{d_fy(95.0)-8:.1f}" fill="#38bdf8" font-family="Consolas, monospace" font-size="9.5">95.0</text>')
@@ -411,17 +412,17 @@ def build_optimization_trajectory() -> str:
     parts.append(f'  <text x="{d_xs[1]:.1f}" y="{d_fy(49.6)-8:.1f}" text-anchor="middle" fill="#34d399" font-family="Consolas, monospace" font-size="9.5">49.6 (ncmoe=20)</text>')
     parts.append(f'  <text x="{d_xs[3]+3:.1f}" y="{d_fy(67.9)+14:.1f}" text-anchor="middle" fill="#34d399" font-family="Consolas, monospace" font-size="9.5">67.9</text>')
     parts.append(f'  <text x="{d_xs[-1]+4:.1f}" y="{d_fy(95.0):.1f}" text-anchor="end" fill="#34d399" font-family="Consolas, monospace" font-size="10" font-weight="700">1M q4: 120.2 (2.42×)</text>')
-    parts.append(f'  <text x="{d_xs[-1]+4:.1f}" y="{d_fy(82.0):.1f}" text-anchor="end" fill="#2dd4bf" font-family="Consolas, monospace" font-size="10" font-weight="700">1M Q8: 118.4 (+12.6!)</text>')
+    parts.append(f'  <text x="{d_xs[-1]+4:.1f}" y="{d_fy(81.0):.1f}" text-anchor="end" fill="#2dd4bf" font-family="Consolas, monospace" font-size="10" font-weight="700">1M Q8: 118.4 (+12.6!)</text>')
 
     # =========================================================================
     # PANEL 3 (BOTTOM FULL WIDTH): WHAT EACH PATCH GAINED + DISPATCH COLLAPSE
     # =========================================================================
-    p3x, p3y, p3w, p3h = 36, 450, 1168, 554
+    p3x, p3y, p3w, p3h = 36, 450, 1168, 718
     parts.append(f'''
   <!-- PANEL 3: WHAT EACH PATCH GAINED + DISPATCH COLLAPSE -->
   <rect x="{p3x}" y="{p3y}" width="{p3w}" height="{p3h}" rx="14" fill="url(#cardGrad)" stroke="#1e293b" stroke-width="1.2"/>
   <text x="{p3x+22}" y="{p3y+31}" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="15.5" font-weight="700">3. What Each Patch Gained — Attribution Breakdown &amp; Dispatch Collapse</text>
-  <text x="{p3x+22}" y="{p3y+50}" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Grouped only where tightly coupled (0001–11); individual per-patch gains shown for every recent optimization (0012 → 0019)</text>''')
+  <text x="{p3x+22}" y="{p3y+50}" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Grouped only where tightly coupled (0001–11); individual per-patch gains shown for every recent optimization (0012 → 0022)</text>''')
 
     # 2 columns of crisp patch cards (6 left = 0001..0011, 7 right = 0012..0018)
     left_cards = [
@@ -442,6 +443,9 @@ def build_optimization_trajectory() -> str:
         ("0017", "Fixed-K GEMVs + Hoisted QSA", "+155 pp 1M · +1.6 tg · -30 d", "#34d399", "#052e16", "0-spill Q5_K(43)/Q4_K(53)/IQ4_XS(30) + MTP-2 201 t/s edit"),
         ("0018", "VRAM QSA Row Mirror (43 MiB)", "+12.6 t/s 1M Q8 · 120.2 q4!", "#2dd4bf", "#042f2e", "1M Q8 FA 1,098→801 µs (1.37×): Q8 now 98.5% of q4 speed!"),
         ("0019", "One-Sync Fused MTP-1 + argmax_wide", "181.1 fresh · 191.0 edit!", "#c084fc", "#2e1065", "blk.40 in target KV (0 ctx_dft) + 22-VGPR argmax (+23.4 t/s!)"),
+        ("0020", "Loop4-HC v3.0 (Depth-AttnRes+Split)", "81.0 tg · 2,451 pp (1.5×!)", "#f472b6", "#4a044e", "--qwen4-loop-decode-only: 53K needle @ 19.5 GiB, 1.5× prefill"),
+        ("0021", "D-MTP Block-Diffusion (n=3/5/7)", "372.9 edit · 172.5 fresh!", "#2dd4bf", "#042f2e", "111-tensor 359M D-MTP + post_next_hc_mix taps + fused (T1,h_MTP)"),
+        ("0022", "Hot-Vocab Shortlist + Q8 N≥5 Fix", "+10 MTP edit · +63 D-MTP!", "#34d399", "#052e16", "8K Q6_K shortlist (201.2 edit) + Q8_0 rows=2 (+20% D-MTP n=7!)"),
     ]
 
     # Render Left Column (Foundations 0001..0011) + Dispatch Collapse Mini-Bar at bottom-left
@@ -466,9 +470,9 @@ def build_optimization_trajectory() -> str:
     <text x="12" y="39" fill="#34d399" font-family="Consolas, monospace" font-size="12.5" font-weight="700">Short-ctx: 1,974 → ~878 (-55.5%)  ·  1M: 1,828 → 1,168 (-36.1%)</text>
   </g>''')
 
-    # Render Right Column (Individual Recent Patches 0012..0019)
+    # Render Right Column (Individual Recent Patches 0012..0022)
     rx, ry0, rw, rh = p3x + 592, p3y + 82, 554, 51
-    parts.append(f'  <text x="{rx}" y="{ry0-6}" fill="#7dd3fc" font-family="Segoe UI, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.6">INDIVIDUAL KERNEL &amp; CACHE PATCHES (0012 → 0019)</text>')
+    parts.append(f'  <text x="{rx}" y="{ry0-6}" fill="#7dd3fc" font-family="Segoe UI, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.6">INDIVIDUAL KERNEL, SPECULATIVE &amp; LOOP PATCHES (0012 → 0022)</text>')
     for idx, (pid, title, gain, fg, bgp, desc) in enumerate(right_cards):
         cy = ry0 + 4 + idx * (rh + 6)
         parts.append(f'''  <g transform="translate({rx}, {cy})">
