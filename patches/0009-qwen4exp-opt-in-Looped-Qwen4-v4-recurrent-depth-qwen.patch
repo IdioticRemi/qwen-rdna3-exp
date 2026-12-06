@@ -1,7 +1,7 @@
 From 252e45b963cf538b9cc737db41fecc6255cc4fc2 Mon Sep 17 00:00:00 2001
 From: zefoks <github.sandpit974@passmail.com>
 Date: Sat, 5 Dec 2026 17:52:50 +0100
-Subject: [PATCH 09/11] qwen4exp: opt-in Looped-Qwen4 v4 recurrent depth
+Subject: [PATCH 09/12] qwen4exp: opt-in Looped-Qwen4 v4 recurrent depth
  (--qwen4-loop, --qwen4-loop-cd)
 
 ---

@@ -54,7 +54,7 @@ Future agents cannot guess these constraints from the scripts alone — treat th
 
 ## Current Optimization State & Verified Baseline
 
-The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 11 patches in `patches/`:
+The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 12 patches in `patches/`:
 
 | Patch / Commit | Key Changes |
 |---|---|
@@ -69,11 +69,12 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 | `0009` (`252e45b`) | Opt-in Looped-Qwen4 `v4` recurrent depth (`--qwen4-loop`, `--qwen4-loop-cd`, `--qwen4-loop-cd-ref`): `T=2`/`T=3` middle-16 recurrence (`97.0 / 77.1 tok/s`, **`121.5 tok/s`** `T=3 + MTP-2`, `+415 / +805 MiB` at `128K`, 0 CPU splits, bit-exact when off) |
 | `0010` (`0563c21`) | `--qsa-kv-host` (`Vulkan0_SysMem` non-`DEVICE_LOCAL` DDR5 sparse QSA KV): moves `5.6–10.6 GiB` QSA K/V off VRAM while keeping all 40 MoE layers (`ncmoe=0`), indexer, GDN & rotations in VRAM (`779 µs` total 10-layer PCIe FA @ `1M`, `0.0000%` PPL delta, byte-exact!) |
 | `0011` (`1c21453`) | Unified `kpool` reserve fix (`-515 MiB` @ `1M`, `-2.7 GiB` @ `256K -np 4`) + `--idx-type`: unlocks **`1M q4_0` (`2,626 pp` / `108.4 tg`, `20.9 GiB`)**, **`1M Q8_0/Q8_0` (`2,313 pp` / `100.9 tg`, `20.9 GiB`)**, **`512K Looped T=3` (`62.9 tg`, `20.5 GiB`)**, and **`256K/512K/1M -np 4` (`322/318/300 tok/s` agg, `19.3–21.0 GiB`)** all at **`ncmoe=0`**! |
+| `0012` (`2336431`) | Fused Wave32 `Q6_K` `hc_up` + `DSV4_HC_PRE` (`-80` dispatches, `684 -> 407 µs`, `53` VGPRs, 100% occ) + Fused `GDN` pre-ops (`q/k` L2-norm + `beta` sigmoid + `gate` softplus-mul inside scan, `-210` dispatches, `775 -> 244 µs`, `65` VGPRs): cuts 1M dispatches **`1,828 -> 1,538` (`-15.9%`)** & GPU time **`10,171 -> 9,098 µs` (`-10.6%`)**, lifting `0K` to **`139.8 tok/s`** and `128K` to **`119.1 tok/s`** (`+25.4%` vs stock), `0.0000%` PPL, byte-exact! |
 
-**Current Verified Numbers (`0001–0011`):**
-- **Prefill:** `53K (256K ctx, ncmoe=0)` **`2,780 tok/s`** (`+47.9%` vs stock `1,880`), `128K` **`2,544 tok/s`** (**`3.26×`** stock `781`), `200K` **`2,242 tok/s`** (**`3.61×`** stock `622`), `512K (ncmoe=8)` **`1,649 tok/s`**, `1M (ncmoe=17)` **`1,381 tok/s`**.
-- **Decode:** `0K Base` **`136.7 tok/s`**, `128K Base` **`112.0 tok/s`** (`+17.9%` vs stock `95.0`), `256K (ncmoe=0)` **`131 / 115 tok/s`**, `256K Q8 KV (ncmoe=8)` **`102.0 / 89.7 tok/s`**, `512K (ncmoe=8)` **`95.8 / 82.6 tok/s`**, `1M (ncmoe=17)` **`77.3 / 67.9 tok/s`** (`+34%` over pre-0005), **Code Fixed MTP-2** **`164.4 tok/s`**, **Looped `T=2` / `T=3` (128K)** **`97.0 / 77.1 tok/s`** (`70.1` @ 53K, **`121.5 tok/s`** `T=3 + MTP-2` reasoning; `256K T=3 ncmoe=8`: `65.4 tok/s`).
-- **Parity & ISA:** PPL `2.039 vs 2.039` (`0.0000%` delta; `+0.17%` at 24K long-ctx PPL), byte-exact Base/MTP-2/MTP-3 decode, 53K needle `0x7900XTX_A3B_42` recalled at `53K / 256K / 512K / 1M` and `128K Looped T=3`, `VGPR_SPILLS=0`, `SCRATCH_MEM=0`.
+**Current Verified Numbers (`0001–0012`, ALL `ncmoe = 0` via `--qsa-kv-host`):**
+- **Prefill:** `53K (256K ctx)` **`2,780 tok/s`** (`+47.9%` vs stock `1,880`), `128K` **`2,544 tok/s`** (**`3.26×`** stock `781`), `200K` **`2,242 tok/s`** (**`3.61×`** stock `622`), `512K` **`2,605 tok/s`**, `1M q4_0` **`2,626 tok/s`** (**`2.29×`** pre-0005), `1M Q8_0` **`2,313 tok/s`**.
+- **Decode:** `0K Base` **`139.8 tok/s`** (`+12.8%` vs stock `123.9`), `128K Base` **`119.1 tok/s`** (`+25.4%` vs stock `95.0`), `256K Q8 KV` **`110.0 tok/s`** (`19.8 GiB`), `512K q4` **`113.4 tok/s`** (`19.9 GiB`), `1M q4 / Q8 KV` **`108.4+ / 100.9+ tok/s`** (`20.9 GiB`, `-10.6%` GPU µs in `0012`), **Code Fixed MTP-2** **`164.4 tok/s`**, **Looped `T=2` / `T=3` (`128K`–`512K`)** **`97.0 / 77.1 tok/s`** (`62.9` @ `512K`, **`121.5 tok/s`** `T=3 + MTP-2`), **Multi-Agent `4×` (`256K`/`512K`/`1M`)** **`322.2 / 317.9 / 300.2 tok/s` agg** (`19.3–21.0 GiB`).
+- **Parity & ISA:** PPL `2.039 vs 2.039` (`0.0000%` delta; `+0.17%` at 24K long-ctx PPL), byte-exact Base/MTP-2/MTP-3 decode, 53K needle `0x7900XTX_A3B_42` recalled at `53K / 256K / 512K / 1M` and `128K–512K Looped T=3`, `VGPR_SPILLS=0`, `SCRATCH_MEM=0`.
 
 ### Known Dead Ends / Reverted Experiments (Do NOT Retry)
 
@@ -93,7 +94,7 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 |---|---|---|
 | `llama.cpp/` | Separate git repo (`rdna3-qwen4-opt` off `0570c97`) | **NEVER push to `ggml-org/llama.cpp`** — export commits to `patches/` instead |
 | `llama.cpp/build/` | Ninja/CMake build dir (`bin/`, `vulkan-shaders.spv/`) | Rebuild via `cmd /c "scripts\env.cmd && cmake --build llama.cpp\build --parallel"` (`llvm-mingw` needs `-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000000`) |
-| `patches/` | Exported `git format-patch` series (`0001..0011`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
+| `patches/` | Exported `git format-patch` series (`0001..0012`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
 | `bin-stock/` | Untouched stock reference binaries (`0570c97`) | **READ-ONLY — NEVER overwrite or modify** |
 | `models/` | Local GGUF weights + `Q8_0` Engram PLE + `dflash2` Q8_0 (gitignored) | Read-only |
 | `bench_data/` | Deterministic coding prompts, PPL corpus, 53K sparse needle | Read-only reference inputs |

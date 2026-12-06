@@ -1,0 +1,766 @@
+From 23364311b4090c215b3451f5f244f420b9e15102 Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Sun, 6 Dec 2026 15:19:03 +0100
+Subject: [PATCH 12/12] vulkan(rdna3/qwen4): fuse Q6_K hc_up+DSV4_HC_PRE and
+ GDN pre-ops (-290 dispatches/tok, -10.6% GPU time)
+
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  14 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  27 ++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 289 +++++++++++++++++-
+ .../vulkan-shaders/gated_delta_net.comp       |  71 ++++-
+ .../mul_mat_vec_q6_k_hc_pre.comp              | 119 ++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   3 +
+ 6 files changed, 516 insertions(+), 7 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k_hc_pre.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index d5cf74a..7eae02b 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -843,6 +843,20 @@ struct vk_op_gated_delta_net_push_constants {
+     uint32_t spv1, spv2, spv3;
+     uint32_t spg1, spg2, spg3;
+     uint32_t state_dst_off;    // scan shader: state output offset in floats
++    // fused scan only (gated_delta_net.comp with GDN_FUSE_PRE)
++    uint32_t fuse_flags;       // GGML_VK_GDN_FUSE_* bits
++    float q_eps, k_eps;        // rms_norm eps of the elided q/k l2 norms
++    float q_scale, k_scale;    // scale of the elided q/k l2 norms
++    uint32_t sg1, sg2, sg3;    // g (or raw alpha with GGML_VK_GDN_FUSE_G) strides in floats
++};
++static_assert(sizeof(vk_op_gated_delta_net_push_constants) <= 256, "vk_op_gated_delta_net_push_constants too large");
++
++// gated DSV4_HC_PRE with its Q6_K x silu(x) gate (mul_mat_vec_q6_k_hc_pre.comp)
++struct vk_op_q6_k_hc_pre_push_constants {
++    uint32_t n_embd;
++    uint32_t x_offset;
++    uint32_t d_offset;
++    float scale;
+ };
+ 
+ struct vk_op_ssm_scan_push_constants {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 6ab1a0e..e98935f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -897,6 +897,8 @@ struct vk_device_struct {
+     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+     vk_pipeline pipeline_mat_vec_q6_k_short[mul_mat_vec_max_cols];
+     vk_pipeline pipeline_mat_vec_q6_k_short_silu;
++    // Q6_K (K = 256) x silu(x) feeding a gated DSV4_HC_PRE (hc = 4), one dispatch
++    vk_pipeline pipeline_mul_mat_vec_q6_k_hc_pre;
+     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+ 
+@@ -1064,6 +1066,8 @@ struct vk_device_struct {
+     vk_pipeline pipeline_gated_delta_net_cm[2];
+     vk_pipeline pipeline_gated_delta_net_cm_v32[2];
+     vk_pipeline pipeline_gated_delta_net_cm_v128[2];
++    // S_V = 128 scan that runs the elided q/k l2 norms, beta sigmoid and gate itself, [replay]
++    vk_pipeline pipeline_gated_delta_net_fuse[2];
+     vk_pipeline pipeline_ssm_scan_f32_d96;
+     vk_pipeline pipeline_ssm_scan_f32_d128;
+     vk_pipeline pipeline_ssm_scan_f32_d256;
+@@ -1367,6 +1371,27 @@ class vk_perf_logger {
+     uint32_t print_count {};
+ };
+ 
++// GDN_FUSE_* bits of vk_gdn_pre_fusion::flags, same as gated_delta_net.comp
++#define GGML_VK_GDN_FUSE_Q    1u
++#define GGML_VK_GDN_FUSE_K    2u
++#define GGML_VK_GDN_FUSE_BETA 4u
++#define GGML_VK_GDN_FUSE_G    8u
++
++// A GATED_DELTA_NET that reads the raw inputs of its elided producers:
++// q/k = scale(rms_norm(q_raw/k_raw)), beta = sigmoid(beta_raw), g = softplus(alpha_raw + ssm_dt) * ssm_a
++struct vk_gdn_pre_fusion {
++    const ggml_tensor * gdn {};
++    uint32_t flags {};
++    const ggml_tensor * q_raw {};
++    const ggml_tensor * k_raw {};
++    const ggml_tensor * beta_raw {};
++    const ggml_tensor * alpha_raw {};
++    const ggml_tensor * ssm_dt {};
++    const ggml_tensor * ssm_a {};
++    float q_eps {}, k_eps {};
++    float q_scale {}, k_scale {};
++};
++
+ struct ggml_backend_vk_context {
+     std::string name;
+ 
+@@ -1441,6 +1466,8 @@ struct ggml_backend_vk_context {
+     std::vector<const ggml_tensor *> elided_get_rows;
+     // GATED_DELTA_NET nodes that write the new state in place, and their elided state CPY nodes
+     std::vector<std::pair<const ggml_tensor *, const ggml_tensor *>> gdn_state_cpy;
++    // GATED_DELTA_NET nodes that run the elided producers of some of their inputs
++    std::vector<vk_gdn_pre_fusion> gdn_pre_fusion;
+     // per node index: x of an elided producer the node reads instead,
+     // sigmoid(x) for an RMS_NORM fused as rms_norm(a)*w*sigmoid(x), silu(x) for the src1 of a Q6_K MUL_MAT
+     std::vector<const ggml_tensor *> node_fused_src;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 1c4e697..6673158 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3557,6 +3557,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 if (i == 0) {
+                     ggml_vk_create_pipeline(device, device->pipeline_mat_vec_q6_k_short_silu, "mul_mat_vec_q6_k_short_silu_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16],
+                                             "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {32, 2, 1, 1, 1}, 1, true, true, 32);
++                    // two d per workgroup, one per half-wave
++                    ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q6_k_hc_pre, "mul_mat_vec_q6_k_hc_pre_f32", mul_mat_vec_q6_k_hc_pre_f32_len, mul_mat_vec_q6_k_hc_pre_f32_data,
++                                            "main", 4, sizeof(vk_op_q6_k_hc_pre_push_constants), {2, 1, 1}, {}, 1, true, true, 32);
+                 }
+             }
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F32 ][i], "mul_mat_vec_f32_f32_f32",  arr_dmmv_f32_f32_f32_len[reduc],  arr_dmmv_f32_f32_f32_data[reduc],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {wg_size_subgroup, 1, i+1}, 1, false, use_subgroups, force_subgroup_size);
+@@ -4506,6 +4509,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                         wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+                 }
+             }
++
++            // The fused q/k l2 norm adds the squares as rms_norm.comp does (BLOCK_SIZE = 128, subgroupAdd at the
++            // default subgroup size), so it needs the same subgroup size and at most 4 subgroups per row.
++            const bool rms_subgroups_match = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD) &&
++                                             device->subgroup_arithmetic && device->subgroup_require_full_support &&
++                                             gdn_subgroup_size == device->subgroup_size && S_V % gdn_subgroup_size == 0 && S_V / gdn_subgroup_size <= 4;
++            if (S_V == 128u && (use_clustered_reduce || use_subgroup_reduce) && rms_subgroups_match) {
++                for (uint32_t rep = 0; rep < 2; rep++) {
++                    const std::string name = std::string(gdn_names[si][0]) + (rep ? "_fuse_rep" : "_fuse");
++                    ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_fuse[rep], name.c_str(),
++                        use_clustered_reduce ? gated_delta_net_f32_fuse_len : gated_delta_net_f32_nocluster_fuse_len,
++                        use_clustered_reduce ? (const void *)gated_delta_net_f32_fuse_data : (const void *)gated_delta_net_f32_nocluster_fuse_data,
++                        "main", 12, sizeof(vk_op_gated_delta_net_push_constants),
++                        wg_denoms, {S_V, 0u, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, true, gdn_subgroup_size);
++                }
++            }
+         }
+ 
+         // Chunked GDN prefill uses workgroup matrices on CM2 and subgroup matrices on CM1.
+@@ -8634,6 +8653,34 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
+     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+ }
+ 
++// dst = dsv4_hc_pre_gated(xn, reshape(mm), scale) with mm = Q6_K w [256, 4*n_embd] x silu(lo), see mul_mat_vec_q6_k_hc_pre.comp
++static void ggml_vk_mul_mat_vec_q6_k_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * xn, const ggml_tensor * mm, const ggml_tensor * lo, ggml_tensor * dst) {
++    VK_LOG_DEBUG("ggml_vk_mul_mat_vec_q6_k_hc_pre(" << xn << ", " << mm << ", " << lo << ", " << dst << ")");
++
++    vk_pipeline pipeline = ctx->device->pipeline_mul_mat_vec_q6_k_hc_pre;
++    GGML_ASSERT(pipeline != nullptr);
++
++    const ggml_tensor * w = mm->src[0];
++    const uint32_t n_embd = (uint32_t)xn->ne[0];
++    GGML_ASSERT(w->type == GGML_TYPE_Q6_K && w->ne[0] == 256 && w->ne[1] == 4 * xn->ne[0] && xn->ne[1] == 4 && n_embd % 2 == 0);
++
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    const vk_subbuffer w_buf  = ggml_vk_tensor_subbuffer(ctx, w);
++    const vk_subbuffer lo_buf = ggml_vk_tensor_subbuffer(ctx, lo);
++    const vk_subbuffer x_buf  = ggml_vk_tensor_subbuffer(ctx, xn,  true);
++    const vk_subbuffer d_buf  = ggml_vk_tensor_subbuffer(ctx, dst, true);
++
++    const vk_op_q6_k_hc_pre_push_constants pc = {
++        n_embd,
++        (uint32_t)(get_misalign_bytes(ctx, xn)  / ggml_type_size(xn->type)),
++        (uint32_t)(get_misalign_bytes(ctx, dst) / ggml_type_size(dst->type)),
++        ggml_get_op_params_f32(dst, 0),
++    };
++
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { w_buf, lo_buf, x_buf, d_buf }, pc, { n_embd, 1, 1 });
++}
++
+ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * post, const ggml_tensor * comb, ggml_tensor * dst, const ggml_tensor * gate_scale_in) {
+     VK_LOG_DEBUG("ggml_vk_dsv4_hc_post(" << x << ", " << residual << ", " << post << ", " << comb << ", " << dst << ")");
+ 
+@@ -12445,6 +12492,15 @@ static const ggml_tensor * ggml_vk_gdn_state_cpy(const ggml_backend_vk_context *
+     return nullptr;
+ }
+ 
++static const vk_gdn_pre_fusion * ggml_vk_gdn_pre_fusion(const ggml_backend_vk_context * ctx, const ggml_tensor * gdn) {
++    for (const auto & f : ctx->gdn_pre_fusion) {
++        if (f.gdn == gdn) {
++            return &f;
++        }
++    }
++    return nullptr;
++}
++
+ // x of t = sigmoid(x)
+ static const ggml_tensor * ggml_vk_sigmoid_src(const ggml_tensor * t) {
+     if (t->op != GGML_OP_UNARY || ggml_get_unary_op(t) != GGML_UNARY_OP_SIGMOID || t->type != GGML_TYPE_F32 || t->src[0]->type != GGML_TYPE_F32) {
+@@ -12458,10 +12514,16 @@ static const ggml_tensor * ggml_vk_gated_norm_src(const ggml_backend_vk_context
+ }
+ 
+ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+-    const ggml_tensor * src_q     = dst->src[0];
+-    const ggml_tensor * src_k     = dst->src[1];
++    // the scan can run the elided producers of q, k, beta and g, then it reads their raw inputs
++    const vk_gdn_pre_fusion * fuse = ggml_vk_gdn_pre_fusion(ctx, dst);
++    const uint32_t fuse_flags = fuse ? fuse->flags : 0u;
++
++    const ggml_tensor * src_q     = (fuse_flags & GGML_VK_GDN_FUSE_Q)    ? fuse->q_raw    : dst->src[0];
++    const ggml_tensor * src_k     = (fuse_flags & GGML_VK_GDN_FUSE_K)    ? fuse->k_raw    : dst->src[1];
+     const ggml_tensor * src_v     = dst->src[2];
+-    const ggml_tensor * src_beta  = dst->src[4];
++    const ggml_tensor * src_beta  = (fuse_flags & GGML_VK_GDN_FUSE_BETA) ? fuse->beta_raw : dst->src[4];
++    // g, or alpha of g = softplus(alpha + ssm_dt) * ssm_a
++    const ggml_tensor * src_g_in  = (fuse_flags & GGML_VK_GDN_FUSE_G)    ? fuse->alpha_raw : dst->src[3];
+ 
+     GGML_ASSERT(dst->buffer != nullptr);
+ 
+@@ -12513,6 +12575,12 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+         : use_v32 ? cm_v32
+         : (use_cm ? cm
+                    : ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op));
++    if (fuse) {
++        // the fusion pass checked that the scan shader runs
++        GGML_ASSERT(!use_cm && src_g->ne[0] == 1 && S_v == 128);
++        GGML_ASSERT(!replay || (fuse_flags & GGML_VK_GDN_FUSE_G) == 0);
++        pipeline = ctx->device->pipeline_gated_delta_net_fuse[replay];
++    }
+     GGML_ASSERT(pipeline != nullptr);
+ 
+     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+@@ -12524,7 +12592,18 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+     vk_subbuffer src_buf[10] = {};
+     for (int i = 0; i < 10; i++) {
+         // the replay sources 6..9 bind q when the op has no replay
+-        src_buf[i] = ggml_vk_tensor_subbuffer(ctx, dst->src[i] ? dst->src[i] : src_q);
++        src_buf[i] = ggml_vk_tensor_subbuffer(ctx, dst->src[i] ? dst->src[i] : dst->src[0]);
++    }
++    if (fuse) {
++        src_buf[0] = ggml_vk_tensor_subbuffer(ctx, src_q);
++        src_buf[1] = ggml_vk_tensor_subbuffer(ctx, src_k);
++        src_buf[3] = ggml_vk_tensor_subbuffer(ctx, src_g_in);
++        src_buf[4] = ggml_vk_tensor_subbuffer(ctx, src_beta);
++        if (fuse_flags & GGML_VK_GDN_FUSE_G) {
++            // no replay: the replay bindings 7 and 8 (src_buf[6] and src_buf[7], after dst_buf at binding 6) hold ssm_dt and ssm_a
++            src_buf[6] = ggml_vk_tensor_subbuffer(ctx, fuse->ssm_dt);
++            src_buf[7] = ggml_vk_tensor_subbuffer(ctx, fuse->ssm_a);
++        }
+     }
+ 
+     vk_subbuffer mirror_buf{};
+@@ -12585,6 +12664,13 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+         src_pgb ? (uint32_t)(src_pgb->nb[2] / sizeof(float)) : 0u,
+         src_pgb ? (uint32_t)(src_pgb->nb[3] / sizeof(float)) : 0u,
+         state_cpy ? 0u : s_off,
++        fuse_flags,
++        fuse ? fuse->q_eps : 0.0f, fuse ? fuse->k_eps : 0.0f,
++        fuse ? fuse->q_scale : 0.0f, fuse ? fuse->k_scale : 0.0f,
++        // g is [1, H, T, S], raw alpha is [H, T, S]
++        (uint32_t)(src_g_in->nb[(fuse_flags & GGML_VK_GDN_FUSE_G) ? 0 : 1] / sizeof(float)),
++        (uint32_t)(src_g_in->nb[(fuse_flags & GGML_VK_GDN_FUSE_G) ? 1 : 2] / sizeof(float)),
++        (uint32_t)(src_g_in->nb[(fuse_flags & GGML_VK_GDN_FUSE_G) ? 2 : 3] / sizeof(float)),
+     };
+ 
+     const std::array<uint32_t, 3> groups = use_cm ?
+@@ -14730,6 +14816,19 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+         if (!need_sync && fused_src) {
+             need_sync = overlaps_unsynced(fused_src, ctx->unsynced_nodes_written);
+         }
++        const vk_gdn_pre_fusion * gdn_fuse = node->op == GGML_OP_GATED_DELTA_NET ? ggml_vk_gdn_pre_fusion(ctx, node) : nullptr;
++        const ggml_tensor * gdn_fuse_raw[4] = {};
++        if (gdn_fuse) {
++            gdn_fuse_raw[0] = gdn_fuse->q_raw;
++            gdn_fuse_raw[1] = gdn_fuse->k_raw;
++            gdn_fuse_raw[2] = gdn_fuse->beta_raw;
++            gdn_fuse_raw[3] = gdn_fuse->alpha_raw;
++        }
++        for (const ggml_tensor * raw : gdn_fuse_raw) {
++            if (!need_sync && raw) {
++                need_sync = overlaps_unsynced(raw, ctx->unsynced_nodes_written);
++            }
++        }
+ 
+         if (need_sync) {
+             if (vk_enable_sync_logger) {
+@@ -14755,6 +14854,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+         if (fused_src) {
+             ctx->unsynced_nodes_read.push_back(fused_src);
+         }
++        for (const ggml_tensor * raw : gdn_fuse_raw) {
++            if (raw) {
++                ctx->unsynced_nodes_read.push_back(raw);
++            }
++        }
+         // Add all fused nodes to the unsynchronized lists.
+         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
+             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
+@@ -15060,7 +15164,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_DSV4_HC_PRE:
+-        ggml_vk_dsv4_hc_pre(ctx, compute_ctx, src0, src1, node);
++        if (const ggml_tensor * lo = ggml_vk_fused_src(ctx, node_idx)) {
++            // src1 is a reshape of the elided Q6_K MUL_MAT, lo is the input of its elided silu
++            ggml_vk_mul_mat_vec_q6_k_hc_pre(ctx, compute_ctx, src0, src1->src[0], lo, node);
++        } else {
++            ggml_vk_dsv4_hc_pre(ctx, compute_ctx, src0, src1, node);
++        }
+ 
+         break;
+     case GGML_OP_DSV4_HC_POST:
+@@ -16920,6 +17029,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+     // Elide nodes whose only consumer can do their work: it reads the inputs of the elided nodes instead.
+     ctx->gdn_state_cpy.clear();
++    ctx->gdn_pre_fusion.clear();
+     ctx->node_elided.assign(cgraph->n_nodes, 0);
+     ctx->node_fused_src.assign(cgraph->n_nodes, nullptr);
+     if (!ctx->device->disable_fusion) {
+@@ -17028,6 +17138,120 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             }
+         }
+ 
++        // GATED_DELTA_NET scan (S_V = 128, fewer than 64 tokens): the q/k l2 norms (RMS_NORM, SCALE), the beta SIGMOID
++        // and the gate (ADD, SOFTPLUS, MUL) run in the scan shader on their raw inputs. Each input is fused on its own:
++        // an input with another reader (the replay stores k, beta and g) keeps its producers.
++        if (ctx->device->pipeline_gated_delta_net_fuse[0]) {
++            std::vector<int> gdn_elide;
++            for (int i = 0; i < last_node; i++) {
++                ggml_tensor * gdn = cgraph->nodes[i];
++                if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || !vk_buf(gdn) || ctx->node_elided[i] ||
++                    ggml_get_op_params_i32(gdn, 0) != 1) {
++                    continue;
++                }
++                const ggml_tensor * v = gdn->src[2];
++                const int64_t H = v->ne[1];
++                // the scan shader runs below 64 tokens, see ggml_vk_gated_delta_net
++                if (v->ne[0] != 128 || v->ne[2] >= 64 || gdn->src[0]->ne[0] != 128 || gdn->src[3]->ne[0] != 1) {
++                    continue;
++                }
++                const bool replay = gdn->src[6] != nullptr;
++                const ggml_tensor * state_cpy = ggml_vk_gdn_state_cpy(ctx, gdn);
++                // the scan reads raw while it writes its output and the state
++                auto const raw_ok = [&](const ggml_tensor * raw) {
++                    return !ggml_vk_tensors_overlap(gdn, raw) && (!state_cpy || !ggml_vk_tensors_overlap(state_cpy, raw));
++                };
++
++                vk_gdn_pre_fusion f;
++                f.gdn = gdn;
++                gdn_elide.clear();
++
++                // q, k = scale(rms_norm(raw, eps), s)
++                for (int s = 0; s < 2; ++s) {
++                    const ggml_tensor * sc = gdn->src[s];
++                    if (sc->op != GGML_OP_SCALE || sc->type != GGML_TYPE_F32 || ggml_get_op_params_f32(sc, 1) != 0.0f) {
++                        continue;
++                    }
++                    const ggml_tensor * rms = sc->src[0];
++                    if (rms->op != GGML_OP_RMS_NORM || rms->type != GGML_TYPE_F32 || !ggml_are_same_shape(rms, sc)) {
++                        continue;
++                    }
++                    const ggml_tensor * raw = rms->src[0];
++                    if (raw->type != GGML_TYPE_F32 || raw->nb[0] != sizeof(float) || !ggml_are_same_shape(raw, rms) ||
++                        !can_elide(i, { sc, rms }, raw) || !raw_ok(raw)) {
++                        continue;
++                    }
++                    gdn_elide.insert(gdn_elide.end(), idxs.begin(), idxs.end());
++                    if (s == 0) {
++                        f.flags  |= GGML_VK_GDN_FUSE_Q;
++                        f.q_raw   = raw;
++                        f.q_eps   = ggml_get_op_params_f32(rms, 0);
++                        f.q_scale = ggml_get_op_params_f32(sc, 0);
++                    } else {
++                        f.flags  |= GGML_VK_GDN_FUSE_K;
++                        f.k_raw   = raw;
++                        f.k_eps   = ggml_get_op_params_f32(rms, 0);
++                        f.k_scale = ggml_get_op_params_f32(sc, 0);
++                    }
++                }
++
++                // beta = sigmoid(raw)
++                {
++                    const ggml_tensor * sig = gdn->src[4];
++                    const ggml_tensor * raw = ggml_vk_sigmoid_src(sig);
++                    if (raw && raw->ne[0] == 1 && ggml_are_same_shape(raw, sig) && can_elide(i, { sig }, raw) && raw_ok(raw)) {
++                        gdn_elide.insert(gdn_elide.end(), idxs.begin(), idxs.end());
++                        f.flags   |= GGML_VK_GDN_FUSE_BETA;
++                        f.beta_raw = raw;
++                    }
++                }
++
++                // g = reshape_4d(softplus(alpha + ssm_dt) * ssm_a), [H, T, S] -> [1, H, T, S].
++                // ssm_dt and ssm_a take the replay bindings, so not with replay.
++                const ggml_tensor * rs = gdn->src[3];
++                if (!replay && rs->op == GGML_OP_RESHAPE && use_count(rs) == 1 && (rs->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
++                    const ggml_tensor * mul = rs->src[0];
++                    const ggml_tensor * sp  = nullptr;
++                    const ggml_tensor * a   = nullptr;
++                    if (mul->op == GGML_OP_MUL && mul->type == GGML_TYPE_F32 && ggml_is_contiguous(mul) &&
++                        mul->ne[0] == H && mul->ne[1] == v->ne[2] && mul->ne[2] == v->ne[3] && mul->ne[3] == 1) {
++                        for (int s = 0; s < 2; ++s) {
++                            const ggml_tensor * t = mul->src[s];
++                            if (t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_SOFTPLUS) {
++                                sp = t;
++                                a  = mul->src[1 - s];
++                                break;
++                            }
++                        }
++                    }
++                    const ggml_tensor * add = sp ? sp->src[0] : nullptr;
++                    const ggml_tensor * dt  = add ? add->src[1] : nullptr;
++                    const ggml_tensor * raw = add ? add->src[0] : nullptr;
++                    auto const head_vec = [&](const ggml_tensor * t) {
++                        return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == H && ggml_nelements(t) == H && vk_buf(t);
++                    };
++                    if (sp && sp->type == GGML_TYPE_F32 && ggml_are_same_shape(sp, mul) &&
++                        add->op == GGML_OP_ADD && add->type == GGML_TYPE_F32 && ggml_are_same_shape(add, mul) &&
++                        raw->type == GGML_TYPE_F32 && raw->nb[0] == sizeof(float) && ggml_are_same_shape(raw, add) &&
++                        head_vec(dt) && head_vec(a) &&
++                        can_elide(i, { mul, sp, add }, raw) && raw_ok(raw)) {
++                        gdn_elide.insert(gdn_elide.end(), idxs.begin(), idxs.end());
++                        f.flags    |= GGML_VK_GDN_FUSE_G;
++                        f.alpha_raw = raw;
++                        f.ssm_dt    = dt;
++                        f.ssm_a     = a;
++                    }
++                }
++
++                if (f.flags != 0) {
++                    for (int j : gdn_elide) {
++                        ctx->node_elided[j] = 1;
++                    }
++                    ctx->gdn_pre_fusion.push_back(f);
++                }
++            }
++        }
++
+         // rms_norm(a)*w*sigmoid(x) in one dispatch, the sigmoid node does not run
+         for (int i = 0; i + 2 < last_node; i++) {
+             ggml_tensor * rms = cgraph->nodes[i];
+@@ -17054,6 +17278,55 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             ctx->node_fused_src[i] = x;
+         }
+ 
++        // gated DSV4_HC_PRE (hc = 4, one token) whose gate is Q6_K (K = 256) x silu(x): one dispatch does the silu,
++        // the mat-vec, the sigmoid and the stream mean, the silu and MUL_MAT nodes do not run.
++        // Before the Q6_K silu pass below, which then keeps the other Q6_K x silu(x) mat-vecs.
++        if (ctx->device->pipeline_mul_mat_vec_q6_k_hc_pre) {
++            for (int i = 0; i < last_node; i++) {
++                ggml_tensor * pre = cgraph->nodes[i];
++                if (pre->op != GGML_OP_DSV4_HC_PRE || ctx->node_elided[i] || ggml_get_op_params_i32(pre, 1) == 0 ||
++                    pre->type != GGML_TYPE_F32 || !vk_buf(pre) || !ggml_is_contiguous(pre)) {
++                    continue;
++                }
++                const ggml_tensor * xn = pre->src[0];
++                const ggml_tensor * rs = pre->src[1];
++                const int64_t n_embd = xn->ne[0];
++                if (xn->type != GGML_TYPE_F32 || !vk_buf(xn) || !ggml_is_contiguous(xn) || xn->ne[1] != 4 || xn->ne[2] != 1 || xn->ne[3] != 1 ||
++                    n_embd % 2 != 0 || (uint64_t) (n_embd / 2) > ctx->device->properties.limits.maxComputeWorkGroupCount[0]) {
++                    continue;
++                }
++                // the gate reaches the op through a reshape of the MUL_MAT
++                if (rs->op != GGML_OP_RESHAPE || use_count(rs) != 1 || (rs->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                    continue;
++                }
++                const ggml_tensor * mm = rs->src[0];
++                if (mm->op != GGML_OP_MUL_MAT || mm->src[2] != nullptr || mm->type != GGML_TYPE_F32 ||
++                    mm->ne[0] != 4 * n_embd || mm->ne[1] != 1 || mm->ne[2] != 1 || mm->ne[3] != 1 ||
++                    ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
++                    continue;
++                }
++                const ggml_tensor * w = mm->src[0];
++                if (w->type != GGML_TYPE_Q6_K || !ggml_is_contiguous(w) || !vk_buf(w) || get_misalign_bytes(ctx, w) != 0 ||
++                    w->ne[0] != 256 || w->ne[1] != 4 * n_embd || w->ne[2] != 1 || w->ne[3] != 1 ||
++                    ggml_nbytes(w) > ctx->device->properties.limits.maxStorageBufferRange) {
++                    continue;
++                }
++                const ggml_tensor * silu = mm->src[1];
++                if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->type != GGML_TYPE_F32) {
++                    continue;
++                }
++                const ggml_tensor * x = silu->src[0];
++                if (x->type != GGML_TYPE_F32 || x->nb[0] != ggml_type_size(x->type) || !ggml_are_same_shape(x, silu) ||
++                    !can_elide(i, { silu, mm }, x) ||
++                    ggml_vk_tensors_overlap(pre, x) || ggml_vk_tensors_overlap(pre, xn)) {
++                    continue;
++                }
++                ctx->node_elided[idxs[0]] = 1;
++                ctx->node_elided[idxs[1]] = 1;
++                ctx->node_fused_src[i] = x;
++            }
++        }
++
+         // Q6_K x silu(x) with K = 256: the short Q6_K mat-vec does the silu, the silu node does not run
+         if (ctx->device->pipeline_mat_vec_q6_k_short_silu) {
+             for (int i = 0; i < last_node; i++) {
+@@ -17231,6 +17504,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             ctx->fused_rms_norm_mode = RMS_NORM_MUL_SIGMOID_MUL;
+             fusion_string = "RMS_NORM_MUL_SIGMOID_MUL";
+             std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++        } else if (cgraph->nodes[i]->op == GGML_OP_DSV4_HC_PRE && ggml_vk_fused_src(ctx, i)) {
++            // the elided silu and Q6_K MUL_MAT run in this dispatch
++            fusion_string = "Q6_K_HC_PRE";
++        } else if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET && ggml_vk_gdn_pre_fusion(ctx, cgraph->nodes[i])) {
++            // the elided q/k l2 norms, beta sigmoid and gate run in the scan
++            fusion_string = "GDN_PRE";
+         } else if (!ctx->device->disable_fusion && !ctx->node_elided[i]) {
+             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
+             if (num_adds) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+index 0780dcc..8ba9347 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+@@ -8,6 +8,9 @@
+ #if USE_SUBGROUP_ADD
+ #extension GL_KHR_shader_subgroup_arithmetic : enable
+ #endif
++#if GDN_FUSE_PRE
++#include "utils.glsl"
++#endif
+ 
+ // Caller guarantees valid spec constants: S_V % COLS_PER_WG == 0 and S_V % LANES_PER_COLUMN == 0,
+ // so no bounds checking is needed.
+@@ -48,6 +51,13 @@ layout(push_constant) uniform Parameters {
+     uint spv1, spv2, spv3;
+     uint spg1, spg2, spg3;
+     uint state_dst_off;
++#if GDN_FUSE_PRE
++    // GDN_FUSE_* bits: the elided producers of q, k, beta and g run here, on their raw inputs
++    uint fuse_flags;
++    float q_eps, k_eps;
++    float q_scale, k_scale;
++    uint sg1, sg2, sg3;
++#endif
+ };
+ 
+ layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
+@@ -66,6 +76,35 @@ layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
+ // the K == 1 state output, can be the state input itself
+ layout(binding = 11) writeonly buffer StateDstBuf { FLOAT_TYPE data_state_dst[]; };
+ 
++#if GDN_FUSE_PRE
++#if !USE_SUBGROUP_ADD
++#error "GDN_FUSE_PRE needs USE_SUBGROUP_ADD"
++#endif
++const uint GDN_FUSE_Q    = 1u;
++const uint GDN_FUSE_K    = 2u;
++const uint GDN_FUSE_BETA = 4u;
++const uint GDN_FUSE_G    = 8u;
++// with GDN_FUSE_G (never with replay), the replay bindings 7 and 8 hold ssm_dt and ssm_a [H]
++layout(binding = 7) readonly buffer DtBuf { FLOAT_TYPE data_ssm_dt[]; };
++layout(binding = 8) readonly buffer ABuf  { FLOAT_TYPE data_ssm_a[];  };
++
++// scale(rms_norm(x, eps), s) of one S_V row, the same order of operations as rms_norm.comp with
++// BLOCK_SIZE = 128 and subgroupAdd: one subgroupAdd per SUBGROUP_SIZE elements, then their sum.
++void l2_norm_row(inout FLOAT_TYPE reg[ROWS_PER_LANE], const uint base, const bool is_q, const float eps, const float s) {
++    FLOAT_TYPE sum = FLOAT_TYPE(0.0f);
++    [[unroll]] for (uint i = 0; i < S_V / SUBGROUP_SIZE; i++) {
++        const FLOAT_TYPE xi = is_q ? data_q[base + i * SUBGROUP_SIZE + gl_SubgroupInvocationID]
++                                   : data_k[base + i * SUBGROUP_SIZE + gl_SubgroupInvocationID];
++        sum += subgroupAdd(xi * xi);
++    }
++    const FLOAT_TYPE mean = sum / FLOAT_TYPE(S_V);
++    const FLOAT_TYPE inv = inversesqrt(mean + FLOAT_TYPE(eps));
++    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
++        reg[r] = (inv * reg[r]) * FLOAT_TYPE(s);
++    }
++}
++#endif
++
+ #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
+ shared FLOAT_TYPE temp[SUBGROUP_SIZE];
+ 
+@@ -196,7 +235,16 @@ void main() {
+         const uint k_off = iq3 * sk3 + t * sk2 + iq1 * sk1;
+         const uint v_off = seq_id * sv3 + t * sv2 + head_id * sv1;
+         const uint gb_off = seq_id * sb3 + t * sb2 + head_id * sb1;
++#if GDN_FUSE_PRE
++        FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[gb_off]);
++        if ((fuse_flags & GDN_FUSE_BETA) != 0) {
++            beta_val = FLOAT_TYPE(1.0f) / (FLOAT_TYPE(1.0f) + exp(-beta_val));
++        }
++        const uint g_off = seq_id * sg3 + t * sg2 + head_id * sg1;
++#else
+         const FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[gb_off]);
++        const uint g_off = gb_off;
++#endif
+ 
+         FLOAT_TYPE k_reg[ROWS_PER_LANE];
+         FLOAT_TYPE q_reg[ROWS_PER_LANE];
+@@ -205,15 +253,34 @@ void main() {
+             k_reg[r] = FLOAT_TYPE(data_k[k_off + i]);
+             q_reg[r] = FLOAT_TYPE(data_q[q_off + i]);
+         }
++#if GDN_FUSE_PRE
++        if ((fuse_flags & GDN_FUSE_Q) != 0) {
++            l2_norm_row(q_reg, q_off, true, q_eps, q_scale);
++        }
++        if ((fuse_flags & GDN_FUSE_K) != 0) {
++            l2_norm_row(k_reg, k_off, false, k_eps, k_scale);
++        }
++#endif
+ 
+         FLOAT_TYPE g_exp[ROWS_PER_LANE];
+         if (KDA == 0) {
+-            const FLOAT_TYPE g_val = exp(FLOAT_TYPE(data_g[gb_off]));
++#if GDN_FUSE_PRE
++            FLOAT_TYPE g_in = FLOAT_TYPE(data_g[g_off]);
++            if ((fuse_flags & GDN_FUSE_G) != 0) {
++                // softplus(alpha + ssm_dt) * ssm_a, as the ADD and SOFTPLUS_MUL shaders do it
++                const FLOAT_TYPE a_b = g_in + FLOAT_TYPE(data_ssm_dt[head_id]);
++                const FLOAT_TYPE sp = (a_b > 20.0f) ? a_b : log1p(exp(a_b));
++                g_in = sp * FLOAT_TYPE(data_ssm_a[head_id]);
++            }
++            const FLOAT_TYPE g_val = exp(g_in);
++#else
++            const FLOAT_TYPE g_val = exp(FLOAT_TYPE(data_g[g_off]));
++#endif
+             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                 g_exp[r] = g_val;
+             }
+         } else {
+-            const uint g_base = gb_off * S_V;
++            const uint g_base = g_off * S_V;
+             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                 const uint i = row_index(r, lane);
+                 g_exp[r] = exp(FLOAT_TYPE(data_g[g_base + i]));
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k_hc_pre.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k_hc_pre.comp
+new file mode 100644
+index 0000000..c187d60
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k_hc_pre.comp
+@@ -0,0 +1,119 @@
++#version 450
++
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_EXT_shader_8bit_storage : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++
++#include "types.glsl"
++
++// Gated DSV4_HC_PRE with its gate computed in place, hc = 4, one token:
++//
++//   gate[r]  = sum_k w_up[r, k] * silu(x[k])           (Q6_K, K = 256, r = c*n_embd + d)
++//   dst[d]   = scale * sum_c xn[c*n_embd + d] * sigmoid(gate[c*n_embd + d])
++//
++// Wave32: each half-wave does one d for all 4 streams. The Q6_K math and the reduction
++// are the same as mul_mat_vec_q6_k.comp with SHORT_K = 1, B_SILU = 1, so the result matches.
++
++layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter {
++    uint n_embd;
++    uint x_offset;
++    uint d_offset;
++    float scale;
++} p;
++
++layout(binding = 0) readonly buffer A {block_q6_K data_a[];};
++layout(binding = 0) readonly buffer A_PACKED16 {block_q6_K_packed16 data_a_packed16[];};
++layout(binding = 1) readonly buffer BV4 {vec4 data_b_v4[];};
++layout(binding = 2) readonly buffer X {float data_x[];};
++layout(binding = 3) writeonly buffer D {float data_d[];};
++
++const uint HC = 4;
++
++void main() {
++    const uint tid  = gl_LocalInvocationID.x;
++    const uint ix   = tid / 16;
++    const uint itid = tid % 16;
++    // host checks n_embd is even, so d < n_embd
++    const uint d = 2 * gl_WorkGroupID.x + ix;
++
++    const uint v_im = itid / 8;
++    const uint v_in = itid - 8 * v_im;
++    const uint l0   = 4 * v_in;
++    const uint is   = v_in / 4;
++
++    const uint ql_offset = 64 * v_im + l0;
++    const uint qh_offset = 32 * v_im + l0;
++    const uint s_offset  =  8 * v_im + is;
++    const uint y_offset  = 128 * v_im + l0;
++
++    // silu(x) once for all 4 streams
++    vec4 by0  = data_b_v4[y_offset / 4     ];
++    vec4 by32 = data_b_v4[y_offset / 4 +  8];
++    vec4 by64 = data_b_v4[y_offset / 4 + 16];
++    vec4 by96 = data_b_v4[y_offset / 4 + 24];
++    by0  = by0  / (1.0f + exp(-by0));
++    by32 = by32 / (1.0f + exp(-by32));
++    by64 = by64 / (1.0f + exp(-by64));
++    by96 = by96 / (1.0f + exp(-by96));
++
++    float result = 0.0f;
++
++    [[unroll]] for (uint c = 0; c < HC; ++c) {
++        const uint ib0 = c * p.n_embd + d;
++
++        const uint32_t ql0_u32  = uint32_t(data_a_packed16[ib0].ql[ql_offset / 2])      | (uint32_t(data_a_packed16[ib0].ql[ql_offset / 2 + 1]) << 16);
++        const uint32_t ql32_u32 = uint32_t(data_a_packed16[ib0].ql[ql_offset / 2 + 16]) | (uint32_t(data_a_packed16[ib0].ql[ql_offset / 2 + 17]) << 16);
++
++        const uint32_t ql0_u32_lo4  = ql0_u32 & 0x0F0F0F0F;
++        const uint32_t ql0_u32_hi4  = (ql0_u32 >> 4) & 0x0F0F0F0F;
++        const uint32_t ql32_u32_lo4 = ql32_u32 & 0x0F0F0F0F;
++        const uint32_t ql32_u32_hi4 = (ql32_u32 >> 4) & 0x0F0F0F0F;
++
++        const uint32_t qh_u32  = uint32_t(data_a_packed16[ib0].qh[qh_offset / 2]) | (uint32_t(data_a_packed16[ib0].qh[qh_offset / 2 + 1]) << 16);
++        const uint32_t qh0_u32 = (qh_u32 & 0x03030303) << 4;
++        const uint32_t qh2_u32 = (qh_u32 & 0x0C0C0C0C) << 2;
++        const uint32_t qh4_u32 = (qh_u32 & 0x30303030);
++        const uint32_t qh6_u32 = (qh_u32 & 0xC0C0C0C0) >> 2;
++
++        const uint32_t q0_u32 = ql0_u32_lo4  | qh0_u32;
++        const uint32_t q1_u32 = ql32_u32_lo4 | qh2_u32;
++        const uint32_t q2_u32 = ql0_u32_hi4  | qh4_u32;
++        const uint32_t q3_u32 = ql32_u32_hi4 | qh6_u32;
++
++        const vec4 q0 = vec4(unpack8(q0_u32)) - 32;
++        const vec4 q1 = vec4(unpack8(q1_u32)) - 32;
++        const vec4 q2 = vec4(unpack8(q2_u32)) - 32;
++        const vec4 q3 = vec4(unpack8(q3_u32)) - 32;
++
++        const float dq = float(data_a[ib0].d);
++        float scale[4];
++        [[unroll]] for (uint j = 0; j < 4; ++j) {
++            scale[j] = float(data_a[ib0].scales[s_offset + 2*j]);
++        }
++
++        float sum[4] = {0, 0, 0, 0};
++        [[unroll]] for (uint l = 0; l < 4; ++l) {
++            sum[0] = fma(by0[l],  q0[l], sum[0]);
++            sum[1] = fma(by32[l], q1[l], sum[1]);
++            sum[2] = fma(by64[l], q2[l], sum[2]);
++            sum[3] = fma(by96[l], q3[l], sum[3]);
++        }
++        const float v = fma(fma(sum[0], scale[0], fma(sum[1], scale[1], fma(sum[2], scale[2], sum[3] * scale[3]))), dq, 0.0f);
++
++        // one full-wave add per row, the other half-wave adds zeros (as the 2-row mat-vec does)
++        const float g0 = subgroupAdd(ix == 0 ? v : 0.0f);
++        const float g1 = subgroupAdd(ix == 1 ? v : 0.0f);
++        const float g  = ix == 0 ? g0 : g1;
++
++        if (itid == 0) {
++            result = fma(data_x[p.x_offset + c * p.n_embd + d], 1.0f / (1.0f + exp(-g)), result);
++        }
++    }
++
++    if (itid == 0) {
++        data_d[p.d_offset + d] = p.scale * result;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 51be634..edf860f 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1113,6 +1113,7 @@ void process_shaders() {
+     string_to_spv("count_equal_i32", "count_equal.comp", merge_maps(base_dict, {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}}));
+     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
+     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
++    string_to_spv("mul_mat_vec_q6_k_hc_pre_f32", "mul_mat_vec_q6_k_hc_pre.comp", merge_maps(base_dict, {{"DATA_A_Q6_K", "1"}}));
+     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
+     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
+     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
+@@ -1168,6 +1169,8 @@ void process_shaders() {
+     string_to_spv("gated_delta_net_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}}));
+     string_to_spv("gated_delta_net_f32_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
+     string_to_spv("gated_delta_net_f32_shmem", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
++    string_to_spv("gated_delta_net_f32_fuse", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"GDN_FUSE_PRE", "1"}}));
++    string_to_spv("gated_delta_net_f32_nocluster_fuse", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_FUSE_PRE", "1"}}));
+ 
+ #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
+     string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", base_dict, true, false, true);
+-- 
+2.56.0.windows.4
+

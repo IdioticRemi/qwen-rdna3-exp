@@ -1,7 +1,7 @@
 From a9b5cbbeaf8498654f4d34be9a3e6aab853f0618 Mon Sep 17 00:00:00 2001
 From: zefoks <github.sandpit974@passmail.com>
 Date: Fri, 4 Dec 2026 22:21:54 +0100
-Subject: [PATCH 02/11] vulkan(rdna3/qwen4): Wave32 short-K Q6_K, batched MTP
+Subject: [PATCH 02/12] vulkan(rdna3/qwen4): Wave32 short-K Q6_K, batched MTP
  MUL_MAT_ID with router fusion, 2-col Q8_0
 
 ---
