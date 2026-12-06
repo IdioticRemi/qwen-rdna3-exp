@@ -4,20 +4,23 @@ Launch custom RDNA 3 (gfx1100) Vulkan llama-server on localhost with auto-select
 VRAM profiles, --load-mode none, and automatic Q8_0 Engram PLE table (--ple) pickup.
 
 .PROFILES (-Profile)
-  auto     : (Default) Inspects live WDDM free VRAM and picks max -> balanced -> safe automatically.
-  safe     : 128K ctx (131072), q4_0/q4_0 KV, MTP=0, ncmoe=0 (~19.7 GiB).
-  balanced : 128K ctx (131072), q4_0/q4_0 KV, MTP-2, ncmoe=0 (~20.5 GiB; ~144-164 tok/s coding).
-  max|256k : 256K ctx (262144), q4_0/q4_0 KV, MTP=0, ncmoe=0 (~20.9 GiB; 100% GPU).
-  256k-q8  : 256K ctx (262144), q8_0/q8_0 KV, ncmoe=8 + 1024 MiB MoE cache (~20.1 GiB).
-  512k     : 512K ctx (524288), q4_0/q4_0 KV, ncmoe=8 + 1536 MiB MoE cache (~20.9 GiB).
-  1m       : 1M ctx  (1048576), q4_0/q4_0 KV, ncmoe=17 + 2048 MiB MoE cache (~21.6 GiB).
+  auto        : (Default) Inspects live WDDM free VRAM and picks max -> balanced -> safe automatically.
+  safe        : 128K ctx (131072), q4_0/q4_0 KV, MTP=0, ncmoe=0, np=1 (~19.7 GiB).
+  balanced    : 128K ctx (131072), q4_0/q4_0 KV, MTP-2, ncmoe=0, np=1 (~20.5 GiB; ~144-164 tok/s coding).
+  max|256k    : 256K ctx (262144), q4_0/q4_0 KV, MTP=0, ncmoe=0, np=1 (~20.9 GiB; 100% GPU).
+  256k-q8     : 256K ctx (262144), q8_0/q8_0 KV, ncmoe=8 + 1024 MiB MoE cache, np=1 (~20.1 GiB).
+  512k        : 512K ctx (524288), q4_0/q4_0 KV, ncmoe=8 + 1536 MiB MoE cache, np=1 (~20.9 GiB).
+  1m          : 1M ctx  (1048576), q4_0/q4_0 KV, ncmoe=17 + 2048 MiB MoE cache, np=1 (~21.6 GiB).
+  agents      : 256K unified KV, np=4, MTP=0, ncmoe=6 + 1024 MiB cache, b=512 (~20.6 GiB; 4 parallel agents).
+  agents-512k : 512K unified KV, np=4, MTP=0, ncmoe=11 + 1536 MiB cache, b=512 (~21.0 GiB; ~128K avg/agent).
 #>
 param(
-    [ValidateSet("auto", "safe", "balanced", "max", "256k", "256k-q8", "512k", "1m")]
+    [ValidateSet("auto", "safe", "balanced", "max", "256k", "256k-q8", "512k", "1m", "agents", "agents-512k")]
     [string]$Profile = "auto",
     [string]$HostAddr = "127.0.0.1",
     [int]$Port = 8080,
     [int]$CtxSize = 0,
+    [int]$Parallel = 0,
     [string]$CacheTypeK = "",
     [string]$CacheTypeV = "",
     [int]$MtpDraftMax = -1,
@@ -76,13 +79,15 @@ if ($LoopFile) {
 
 $WddmBudgetMiB = 23600.0
 $Profiles = @{
-    "safe"     = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  MinFree = 0     }
-    "balanced" = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Mtp = 2; NcMoe = 0;  MoeCache = 0;    Batch = 512;  MinFree = 21600 }
-    "max"      = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  MinFree = 22300 }
-    "256k"     = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  MinFree = 22300 }
-    "256k-q8"  = @{ Ctx = 262144;  K = "q8_0"; V = "q8_0"; Mtp = 0; NcMoe = 8;  MoeCache = 1024; Batch = 2048; MinFree = 21400 }
-    "512k"     = @{ Ctx = 524288;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 8;  MoeCache = 1536; Batch = 2048; MinFree = 22000 }
-    "1m"       = @{ Ctx = 1048576; K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 17; MoeCache = 2048; Batch = 2048; MinFree = 22600 }
+    "safe"        = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  Np = 1; MinFree = 0     }
+    "balanced"    = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Mtp = 2; NcMoe = 0;  MoeCache = 0;    Batch = 512;  Np = 1; MinFree = 21600 }
+    "max"         = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  Np = 1; MinFree = 22300 }
+    "256k"        = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  Np = 1; MinFree = 22300 }
+    "256k-q8"     = @{ Ctx = 262144;  K = "q8_0"; V = "q8_0"; Mtp = 0; NcMoe = 8;  MoeCache = 1024; Batch = 2048; Np = 1; MinFree = 21400 }
+    "512k"        = @{ Ctx = 524288;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 8;  MoeCache = 1536; Batch = 2048; Np = 1; MinFree = 22000 }
+    "1m"          = @{ Ctx = 1048576; K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 17; MoeCache = 2048; Batch = 2048; Np = 1; MinFree = 22600 }
+    "agents"      = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 6;  MoeCache = 1024; Batch = 512;  Np = 4; MinFree = 21600 }
+    "agents-512k" = @{ Ctx = 524288;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 11; MoeCache = 1536; Batch = 512;  Np = 4; MinFree = 22000 }
 }
 
 $freeForLlamaMiB = 21000
@@ -118,12 +123,16 @@ if ($Profile -eq "auto") {
 
 $pCfg = $Profiles[$SelectedProfile]
 $FinalCtx      = if ($CtxSize -gt 0)     { $CtxSize }     else { $pCfg.Ctx }
+$FinalNp       = if ($Parallel -gt 0)    { $Parallel }    else { $pCfg.Np }
 $FinalK        = if ($CacheTypeK)        { $CacheTypeK }  else { $pCfg.K }
 $FinalV        = if ($CacheTypeV)        { $CacheTypeV }  else { $pCfg.V }
 $FinalMtp      = if ($MtpDraftMax -ge 0) { $MtpDraftMax } else { $pCfg.Mtp }
 $FinalNcMoe    = if ($NcMoe -ge 0)       { $NcMoe }       elseif ($AutoLoopNcMoe -ge 0) { $AutoLoopNcMoe } else { $pCfg.NcMoe }
 $FinalMoeCache = if ($MoeCacheMiB -ge 0) { $MoeCacheMiB } else { $pCfg.MoeCache }
 $FinalBatch    = if ($BatchSize -gt 0)   { $BatchSize }   else { $pCfg.Batch }
+if ($FinalNp -ge 2 -and $MtpDraftMax -lt 0 -and $FinalMtp -gt 0) {
+    $FinalMtp = 0
+}
 $FinalCacheRam = if ($CacheRamMiB -gt 0) {
     $CacheRamMiB
 } elseif ($FinalNcMoe -ge 12) {
@@ -165,7 +174,7 @@ $ArgsList = @(
     "--cache-ram", "$FinalCacheRam",
     "--cache-idle-slots",
     "--jinja",
-    "-np", "1"
+    "-np", "$FinalNp"
 )
 
 if ($ActivePle) { $ArgsList += @("--ple", $ActivePle) }
@@ -197,7 +206,7 @@ $LoopLabel = if ($ActiveLoop) {
     if ($LoopCd -ne 0.0) { "ON(T=$LoopPasses,CD=$LoopCd/$LoopCdRef)" } else { "ON(T=$LoopPasses)" }
 } else { "Off" }
 Write-Host "Starting Qwen4-35B-A3B (RDNA 3 Vulkan) at http://${HostAddr}:${Port}/v1" -ForegroundColor Cyan
-Write-Host "  Profile=$SelectedProfile | Ctx=$FinalCtx | KV=$FinalK/$FinalV | Spec=$SpecLabel | Loop=$LoopLabel | ncmoe=$FinalNcMoe (cache=${FinalMoeCache}MiB) | b=$FinalBatch/$UbatchSize | PLE=$PleLabel | CacheRAM=${FinalCacheRam}MiB" -ForegroundColor DarkGray
+Write-Host "  Profile=$SelectedProfile | Ctx=$FinalCtx | np=$FinalNp | KV=$FinalK/$FinalV | Spec=$SpecLabel | Loop=$LoopLabel | ncmoe=$FinalNcMoe (cache=${FinalMoeCache}MiB) | b=$FinalBatch/$UbatchSize | PLE=$PleLabel | CacheRAM=${FinalCacheRam}MiB" -ForegroundColor DarkGray
 
 if ($DryRun) {
     Write-Host "[DryRun] $ServerExe $($ArgsList -join ' ')" -ForegroundColor Yellow

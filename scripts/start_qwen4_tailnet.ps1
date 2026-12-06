@@ -5,18 +5,22 @@ with auto-selected (or forceable) 128K–1M VRAM profiles, live WDDM headroom pr
 .api-key.txt, --load-mode none, and automatic Q8_0 Engram PLE table (--ple) pickup.
 
 .PROFILES (-Profile)
-  auto     : (Default) Inspects live WDDM free VRAM and picks max -> balanced -> safe automatically.
-  safe     : 128K ctx (131072), q4_0/q4_0 KV, MTP=0, ncmoe=0 (~19.7 GiB; ~3.4 GiB desktop headroom).
-  balanced : 128K ctx (131072), q4_0/q4_0 KV, MTP-2, ncmoe=0 (~20.5 GiB; ~144-164 tok/s coding).
-  max|256k : 256K ctx (262144), q4_0/q4_0 KV, MTP=0, ncmoe=0 (~20.9 GiB; 100% GPU, ~2,780 pp / ~115-131 tg).
-  256k-q8  : 256K ctx (262144), q8_0/q8_0 KV, ncmoe=8 + 1024 MiB MoE cache (~20.1 GiB; zero KV quant loss).
-  512k     : 512K ctx (524288), q4_0/q4_0 KV, ncmoe=8 + 1536 MiB MoE cache (~20.9 GiB; ~1,649 pp / ~83-96 tg).
-  1m       : 1M ctx  (1048576), q4_0/q4_0 KV, ncmoe=17 + 2048 MiB MoE cache (~21.6 GiB; ~1,381 pp / ~68-77 tg).
+  auto        : (Default) Inspects live WDDM free VRAM and picks max -> balanced -> safe automatically.
+  safe        : 128K ctx (131072), q4_0/q4_0 KV, MTP=0, ncmoe=0, np=1 (~19.7 GiB; ~3.4 GiB desktop headroom).
+  balanced    : 128K ctx (131072), q4_0/q4_0 KV, MTP-2, ncmoe=0, np=1 (~20.5 GiB; ~144-164 tok/s coding).
+  max|256k    : 256K ctx (262144), q4_0/q4_0 KV, MTP=0, ncmoe=0, np=1 (~20.9 GiB; 100% GPU, ~2,780 pp / ~115-131 tg).
+  256k-q8     : 256K ctx (262144), q8_0/q8_0 KV, ncmoe=8 + 1024 MiB MoE cache, np=1 (~20.1 GiB; zero KV quant loss).
+  512k        : 512K ctx (524288), q4_0/q4_0 KV, ncmoe=8 + 1536 MiB MoE cache, np=1 (~20.9 GiB; ~1,649 pp / ~83-96 tg).
+  1m          : 1M ctx  (1048576), q4_0/q4_0 KV, ncmoe=17 + 2048 MiB MoE cache, np=1 (~21.6 GiB; ~1,381 pp / ~68-77 tg).
+  agents      : 256K unified KV, np=4, MTP=0, ncmoe=6 + 1024 MiB cache, b=512 (~20.6 GiB; 4 parallel agents, low jitter).
+  agents-512k : 512K unified KV, np=4, MTP=0, ncmoe=11 + 1536 MiB cache, b=512 (~21.0 GiB; ~128K avg/agent, anti-overflow).
 
 .EXAMPLE
 .\scripts\start_qwen4_tailnet.cmd
 .\scripts\start_qwen4_tailnet.cmd -Profile balanced
-.\scripts\start_qwen4_tailnet.cmd -Profile 256k
+.\scripts\start_qwen4_tailnet.cmd -Profile 256k -Parallel 2
+.\scripts\start_qwen4_tailnet.cmd -Profile agents
+.\scripts\start_qwen4_tailnet.cmd -Profile agents-512k
 .\scripts\start_qwen4_tailnet.cmd -Profile 256k-q8
 .\scripts\start_qwen4_tailnet.cmd -Profile 512k
 .\scripts\start_qwen4_tailnet.cmd -Profile 1m
@@ -26,10 +30,11 @@ with auto-selected (or forceable) 128K–1M VRAM profiles, live WDDM headroom pr
 .\scripts\start_qwen4_tailnet.cmd -DryRun
 #>
 param(
-    [ValidateSet("auto", "safe", "balanced", "max", "256k", "256k-q8", "512k", "1m")]
+    [ValidateSet("auto", "safe", "balanced", "max", "256k", "256k-q8", "512k", "1m", "agents", "agents-512k")]
     [string]$Profile = "auto",
     [int]$Port = 8080,
     [int]$CtxSize = 0,
+    [int]$Parallel = 0,
     [string]$CacheTypeK = "",
     [string]$CacheTypeV = "",
     [int]$MtpDraftMax = -1,
@@ -166,16 +171,18 @@ $WddmBudgetMiB = 23600.0
 $ModelCoreMiB  = 18656.0  # Measured Vulkan0 model buffer size for UD-IQ4_XS (ncmoe=0)
 $ExpertLayerMiB = 416.0   # 136 + 136 (IQ4_XS gate/up) + 144 (Q4_K down)
 
-function Get-EstServerMiB([int]$ctx, [string]$ctk, [string]$ctv, [int]$mtp, [int]$ncmoe, [int]$moeCache, [int]$ub, [bool]$useDf2, [int]$loopT = 1) {
+function Get-EstServerMiB([int]$ctx, [string]$ctk, [string]$ctv, [int]$mtp, [int]$ncmoe, [int]$moeCache, [int]$ub, [bool]$useDf2, [int]$loopT = 1, [int]$np = 1) {
     # 10 physical QSA layers (+4 virtual QSA layers per extra loop pass) x 2 KV heads x 256 head_dim
     # Indexer cache: 10 physical (+4/extra pass) QSA layers x 256 elems/tok at ctk type
     $kBpe = Get-KvBytesPerElem $ctk
     $vBpe = Get-KvBytesPerElem $ctv
     $extraPasses = [math]::Max(0, $loopT - 1)
+    $extraSlots  = [math]::Max(0, $np - 1)
     $kvLayerMult = 1.0 + (0.4 * $extraPasses)
     $kvBaseMiB = ($ctx * (5120.0 * ($kBpe + $vBpe) + 2560.0 * $kBpe)) / 1MB
     $kvMiB = $kvBaseMiB * $kvLayerMult
-    $rsMiB = 75.0 + (24.0 * $extraPasses)
+    # Measured llama-server recurrent GDN checkpoint overhead: ~450 MiB per extra -np slot at T=1 (~800 MiB at T=3)
+    $rsMiB = 75.0 + (24.0 * $extraPasses) + ($extraSlots * (450.0 + 175.0 * $extraPasses))
     $loopWeightsMiB = if ($extraPasses -gt 0) { 24.0 } else { 0.0 }
     # Post-TOP_K_CELLS compute buffer (~350 MiB at 128K, ~575 at 256K, ~600 at 512K, ~983 at 1M for ub=512)
     $computeMiB = 260.0 + ($ctx * ($ub / 512.0) * 0.72 / 1024.0)
@@ -185,13 +192,15 @@ function Get-EstServerMiB([int]$ctx, [string]$ctk, [string]$ctv, [int]$mtp, [int
 }
 
 $Profiles = @{
-    "safe"     = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  MinFree = 0     }
-    "balanced" = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Mtp = 2; NcMoe = 0;  MoeCache = 0;    Batch = 512;  MinFree = 21600 }
-    "max"      = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  MinFree = 22300 }
-    "256k"     = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  MinFree = 22300 }
-    "256k-q8"  = @{ Ctx = 262144;  K = "q8_0"; V = "q8_0"; Mtp = 0; NcMoe = 8;  MoeCache = 1024; Batch = 2048; MinFree = 21400 }
-    "512k"     = @{ Ctx = 524288;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 8;  MoeCache = 1536; Batch = 2048; MinFree = 22000 }
-    "1m"       = @{ Ctx = 1048576; K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 17; MoeCache = 2048; Batch = 2048; MinFree = 22600 }
+    "safe"        = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  Np = 1; MinFree = 0     }
+    "balanced"    = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Mtp = 2; NcMoe = 0;  MoeCache = 0;    Batch = 512;  Np = 1; MinFree = 21600 }
+    "max"         = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  Np = 1; MinFree = 22300 }
+    "256k"        = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  Np = 1; MinFree = 22300 }
+    "256k-q8"     = @{ Ctx = 262144;  K = "q8_0"; V = "q8_0"; Mtp = 0; NcMoe = 8;  MoeCache = 1024; Batch = 2048; Np = 1; MinFree = 21400 }
+    "512k"        = @{ Ctx = 524288;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 8;  MoeCache = 1536; Batch = 2048; Np = 1; MinFree = 22000 }
+    "1m"          = @{ Ctx = 1048576; K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 17; MoeCache = 2048; Batch = 2048; Np = 1; MinFree = 22600 }
+    "agents"      = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 6;  MoeCache = 1024; Batch = 512;  Np = 4; MinFree = 21600 }
+    "agents-512k" = @{ Ctx = 524288;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 11; MoeCache = 1536; Batch = 512;  Np = 4; MinFree = 22000 }
 }
 
 $vramChecked = $false
@@ -260,12 +269,17 @@ if ($Profile -eq "auto") {
 
 $pCfg = $Profiles[$SelectedProfile]
 $FinalCtx      = if ($CtxSize -gt 0)     { $CtxSize }     else { $pCfg.Ctx }
+$FinalNp       = if ($Parallel -gt 0)    { $Parallel }    else { $pCfg.Np }
 $FinalK        = if ($CacheTypeK)        { $CacheTypeK }  else { $pCfg.K }
 $FinalV        = if ($CacheTypeV)        { $CacheTypeV }  else { $pCfg.V }
 $FinalMtp      = if ($MtpDraftMax -ge 0) { $MtpDraftMax } else { $pCfg.Mtp }
 $FinalNcMoe    = if ($NcMoe -ge 0)       { $NcMoe }       elseif ($AutoLoopNcMoe -ge 0) { $AutoLoopNcMoe } else { $pCfg.NcMoe }
 $FinalMoeCache = if ($MoeCacheMiB -ge 0) { $MoeCacheMiB } else { $pCfg.MoeCache }
 $FinalBatch    = if ($BatchSize -gt 0)   { $BatchSize }   else { $pCfg.Batch }
+if ($FinalNp -ge 2 -and $MtpDraftMax -lt 0 -and $FinalMtp -gt 0) {
+    # Measured: plain T=1 beats MTP-2 at >=2 concurrent streams (211 vs 193 tok/s) with zero draft jitter
+    $FinalMtp = 0
+}
 $FinalCacheRam = if ($CacheRamMiB -gt 0) {
     $CacheRamMiB
 } elseif ($FinalNcMoe -ge 12) {
@@ -281,7 +295,7 @@ if ($DFlash2) {
     $FinalMtp = 0
 }
 
-$EstServerMiB = Get-EstServerMiB $FinalCtx $FinalK $FinalV $FinalMtp $FinalNcMoe $FinalMoeCache $UbatchSize ([bool]$DFlash2) $LoopPasses
+$EstServerMiB = Get-EstServerMiB $FinalCtx $FinalK $FinalV $FinalMtp $FinalNcMoe $FinalMoeCache $UbatchSize ([bool]$DFlash2) $LoopPasses $FinalNp
 
 if ($vramChecked) {
     $headroomMiB = [math]::Round($freeForLlamaMiB - $EstServerMiB, 0)
@@ -293,7 +307,7 @@ if ($vramChecked) {
     Write-Host ("  Desktop VRAM in use : {0,6:N0} MiB ({1:N2} GiB)" -f $desktopUsedMiB, ($desktopUsedMiB / 1024.0))
     Write-Host ("  Available for llama : {0,6:N0} MiB ({1:N2} GiB)" -f $freeForLlamaMiB, ($freeForLlamaMiB / 1024.0))
     $loopTag = if ($ActiveLoop) { "T=$LoopPasses" } else { "Off" }
-    Write-Host ("  Estimated server    : {0,6:N0} MiB ({1:N2} GiB)  [Ctx={2}, KV={3}/{4}, MTP={5}, Loop={6}, ncmoe={7}, cache={8}]" -f $EstServerMiB, ($EstServerMiB / 1024.0), $FinalCtx, $FinalK, $FinalV, $FinalMtp, $loopTag, $FinalNcMoe, $FinalMoeCache)
+    Write-Host ("  Estimated server    : {0,6:N0} MiB ({1:N2} GiB)  [Ctx={2}, np={3}, KV={4}/{5}, MTP={6}, Loop={7}, ncmoe={8}, cache={9}]" -f $EstServerMiB, ($EstServerMiB / 1024.0), $FinalCtx, $FinalNp, $FinalK, $FinalV, $FinalMtp, $loopTag, $FinalNcMoe, $FinalMoeCache)
 
     if ($headroomMiB -lt 0) {
         Write-Host ("  WARNING: Projected OVER WDDM budget by ~{0:N0} MiB! Expect WDDM shared-RAM spill (~25-40 tok/s)." -f [math]::Abs($headroomMiB)) -ForegroundColor Red
@@ -341,7 +355,7 @@ $ArgsList = @(
     "--cache-ram", "$FinalCacheRam",
     "--cache-idle-slots",
     "--jinja",
-    "-np", "1"
+    "-np", "$FinalNp"
 )
 
 if ($ActivePle) {
@@ -407,7 +421,7 @@ Write-Host "  Model Alias  : qwen4-35b-a3b"
 Write-Host "  API Key File : $KeyFile"
 Write-Host "  PLE Table    : $PleLabel"
 Write-Host "  Recurrence   : $LoopLabel"
-Write-Host "  Config       : Profile=$SelectedProfile | Ctx=$FinalCtx | KV=$FinalK/$FinalV | Spec=$SpecLabel | ncmoe=$FinalNcMoe (cache=${FinalMoeCache}MiB) | b=$FinalBatch/$UbatchSize | CacheRAM=${FinalCacheRam}MiB" -ForegroundColor DarkGray
+Write-Host "  Config       : Profile=$SelectedProfile | Ctx=$FinalCtx | np=$FinalNp | KV=$FinalK/$FinalV | Spec=$SpecLabel | ncmoe=$FinalNcMoe (cache=${FinalMoeCache}MiB) | b=$FinalBatch/$UbatchSize | CacheRAM=${FinalCacheRam}MiB" -ForegroundColor DarkGray
 Write-Host ""
 
 if ($DryRun) {

@@ -12,6 +12,8 @@ Custom **AMD RDNA 3 (`gfx1100`) Vulkan compute shader & runtime optimizations** 
 
 ![Qwen4-35B-A3B RDNA 3 Vulkan 128K-1M Benchmark Showcase](assets/benchmark-showcase.png)
 
+![Qwen4-35B-A3B Multi-Agent Concurrency & Looped-Qwen4 Showcase](assets/multi-agent-showcase.png)
+
 ### Verified Benchmarks (Stock `llama.cpp` `0570c97` / Pre-Opt vs Custom RDNA 3 Patches `0001–0009`)
 
 All measurements taken on the same RX 7900 XTX (`gfx1100`, Vulkan, Windows 11) with ReBAR enabled, overlay layers disabled, and verified zero WDDM spill:
@@ -33,6 +35,9 @@ All measurements taken on the same RX 7900 XTX (`gfx1100`, Vulkan, Windows 11) w
 | **Fixed MTP-3 / DFlash-2 Q8 (`n=3`)** | `128K` | `q4_0/q4_0`, 512 tok | `120.8 tok/s` *(stock)* | **`150.5 / 146.4 tok/s`** | **`+24.6%`** |
 | **Looped-Qwen4 `T=2` / `T=3` (Opt-in)** | `128K` | `q4_0/q4_0`, `ncmoe=0` | `56 / 72` eff. layers | **`97.0 / 77.1 tok/s`** (`70.1` @ 53K) | **100% GPU** |
 | **Looped-Qwen4 `T=3` + Fixed MTP-2** | `128K` | `q4_0/q4_0`, `ncmoe=0` | `72` eff. layers, `75%` acc | **`121.5 tok/s`** (thinking) | **`+57.6%` vs base `T=3`** |
+| **Multi-Agent `2×` Streams (`T=1`, `-np 4`)** | `256K` | `q4_0/q4_0`, unified KV | `129.5 tok/s` *(solo)* | **`105.5 × 2 = 211.1 tok/s`** | **`1.63×` agg (`17 ms` max ITL)** |
+| **Multi-Agent `4×` Streams (`T=1`, `4×12.5K`)** | `256K` | `q4_0/q4_0`, unified KV | `129.5 tok/s` *(solo)* | **`80.8 × 4 = 323.4 tok/s`** | **`2.50×` agg (`27 ms` max ITL)** |
+| **Multi-Agent `2×` / `4×` (`Looped T=3`)** | `128K` | `ncmoe=0` / `ncmoe=4` | `77.1 tok/s` *(solo)* | **`124.7 / 175.8 tok/s`** agg | **`62.3 / 44.0` ea** |
 
 **Correctness & ISA Gates (100% Pass):**
 - **Perplexity:** `2.039` (stock) vs `2.039` (custom) — **`0.0000%` delta** (`+0.17%` at 24K long-context PPL, inside `±0.010` noise).
@@ -58,8 +63,10 @@ Both launchers (`scripts/start_qwen4_tailnet.cmd` and `scripts/start_qwen4_serve
 | **`256k-q8`** | **`256K`** | **`q8_0/q8_0`** | `ncmoe=8`, `1G` cache | `~20.1 GiB` | `~38 GB` | **`1,832 t/s`** | **`102 / 90 t/s`** | Zero-KV-quant 256K even with desktop apps open |
 | **`512k`** | **`512K`** | `q4_0/q4_0` | `ncmoe=8`, `1.5G` cache | `~20.9 GiB` | `~38 GB` | **`1,649 t/s`** | **`96 / 83 t/s`** | Half-million token repos |
 | **`1m`** | **`1M`** | `q4_0/q4_0` | `ncmoe=17`, `2G` cache | `~21.6 GiB` | `~42 GB` | **`1,381 t/s`** | **`77 / 68 t/s`** | Full native `1,048,576` context on one 24 GiB GPU |
+| **`agents`** | **`256K`** | `q4_0/q4_0` | **`-np 4`**, `ncmoe=6`, `1G` cache, `-b 512` | `~20.6 GiB` | `~37 GB` | `~2,000 t/s` | **`~65–80 × 4 t/s`** | 2 main threads + 2 subagents, low prefill jitter (`~195 ms`) |
+| **`agents-512k`** | **`512K`** | `q4_0/q4_0` | **`-np 4`**, `ncmoe=11`, `1.5G` cache, `-b 512` | `~21.0 GiB` | `~40 GB` | `~1,550 t/s` | **`~55–68 × 4 t/s`** | Heavy 4-agent workflows (`~128K` avg/agent, avoids KV overflow) |
 
-*\*RAM includes the **20.5B `Q8_0` Engram PLE table (`21.76 GB`)** pinned in DDR5 (`-ot per_layer_token_embd=CPU`, **14× lower RMSE** than `IQ4_NL`: `0.0053` vs `0.0758`, **0 VRAM**) plus prompt prefix cache (`8–12 GiB`) and any `-ncmoe` offloaded MoE layers (`416 MiB/layer`).*
+*\*RAM includes the **20.5B `Q8_0` Engram PLE table (`21.76 GB`)** pinned in DDR5 (`-ot per_layer_token_embd=CPU`, **14× lower RMSE** than `IQ4_NL`: `0.0053` vs `0.0758`, **0 VRAM**) plus prompt prefix cache (`8–12 GiB`) and any `-ncmoe` offloaded MoE layers (`416 MiB/layer`). Multi-slot note: each extra `-np` slot adds `~450 MiB` VRAM on `T=1` (`~800 MiB` on `T=3`) for GDN recurrent checkpoints; plain `T=1` is faster than MTP-2 at `>=2` streams (so launchers auto-disable MTP when `-Parallel >= 2`), and `--kv-unified` must fit all simultaneously active agents' contexts or `llama-server` cancels active slots.*
 
 ### Quick Start
 
@@ -67,9 +74,11 @@ Both launchers (`scripts/start_qwen4_tailnet.cmd` and `scripts/start_qwen4_serve
 # Auto-select best spill-free profile (max -> balanced -> safe) over Tailnet
 .\scripts\start_qwen4_tailnet.cmd
 
-# Force a specific context / quality tier or run a live VRAM pre-flight dry-run
+# Force a specific context / quality tier or multi-agent concurrency profile
 .\scripts\start_qwen4_tailnet.cmd -Profile balanced
-.\scripts\start_qwen4_tailnet.cmd -Profile 256k
+.\scripts\start_qwen4_tailnet.cmd -Profile 256k -Parallel 2
+.\scripts\start_qwen4_tailnet.cmd -Profile agents            # 4 parallel slots, 256K unified KV
+.\scripts\start_qwen4_tailnet.cmd -Profile agents-512k       # 4 parallel slots, 512K unified KV
 .\scripts\start_qwen4_tailnet.cmd -Profile 256k-q8
 .\scripts\start_qwen4_tailnet.cmd -Profile 512k
 .\scripts\start_qwen4_tailnet.cmd -Profile 1m
@@ -121,9 +130,10 @@ On Windows with the local portable `llvm-mingw` + Ninja + Vulkan SDK toolchain (
 
 | Script | Purpose |
 |---|---|
-| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Primary Tailnet/Headscale `llama-server` launcher (`auto/safe/balanced/256k/256k-q8/512k/1m`, `-Loop`, live WDDM check, persistent `.api-key.txt`, auto `Q8_0` PLE) |
-| `scripts/start_qwen4_tailnet_loop.cmd` | One-click Tailnet launcher with Looped-Qwen4 `T=3` enabled (`-Loop`; accepts `-LoopDepth 2`, `-LoopCd 0.15`, `-Profile ...`) |
+| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Primary Tailnet/Headscale `llama-server` launcher (`auto/safe/balanced/256k/256k-q8/512k/1m/agents/agents-512k`, `-Parallel`, `-Loop`, live WDDM check, `.api-key.txt`, auto `Q8_0` PLE) |
+| `scripts/start_qwen4_tailnet_loop.cmd` | One-click Tailnet launcher with Looped-Qwen4 `T=3` enabled (`-Loop`; accepts `-LoopDepth 2`, `-LoopCd 0.15`, `-Parallel ...`, `-Profile ...`) |
 | `scripts/start_qwen4_server.{cmd,ps1}` | Localhost (`127.0.0.1`) equivalent (`start_qwen4_server_loop.cmd` toggles `-Loop` on) |
+| `scripts/bench_multi_agent.py` | Live multi-stream (`-np 2`/`-np 4`) SSE throughput, ITL stall-spike, RAM-cache restore, and unified KV-overflow stress benchmark |
 | `scripts/convert_qwen4_loop_gguf.py` | Pure-Python stdlib converter from official `Looped-Qwen4-35B-A3B` `mlx/default_t{2,3}` safetensors to GGUF v3 sidecars |
 | `scripts/rga_analyze.py` | Compiles `.comp` or inspects `.spv` via `glslc` + AMD RGA 2.15 (`gfx1100`): VGPRs, SGPRs, LDS, spills, Wave32/64 occupancy, ISA diff |
 | `scripts/shader_gate.py` | Automated AutoKernel/AKO gate: build -> RGA check -> parity -> `llama-bench` + `GGML_VK_PERF_LOGGER=1` -> JSONL log |

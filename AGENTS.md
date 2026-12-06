@@ -21,6 +21,8 @@ Future agents cannot guess these constraints from the scripts alone — treat th
      - **`256k-q8`** (`256K`, `q8/q8`, `ncmoe=8`, `1024 MiB` cache): `~20.1 GiB` VRAM, `~38 GB` RAM — zero KV quant loss even on a busy desktop (`1,832 pp` / `90–102 tg`).
      - **`512k`** (`512K`, `q4/q4`, `ncmoe=8`, `1536 MiB` cache): `~20.9 GiB` VRAM, `~38 GB` RAM (`1,649 pp` / `83–96 tg`).
      - **`1m`** (`1,048,576`, `q4/q4`, `ncmoe=17`, `2048 MiB` cache): `~21.6 GiB` VRAM, `~42 GB` RAM (`1,381 pp` / `68–77 tg`).
+     - **`agents`** (`256K` unified KV, `-np 4`, `ncmoe=6`, `1024 MiB` cache, `-b 512`): `~20.6 GiB` VRAM, `~37 GB` RAM — 4 parallel agents (`~450 MiB`/extra slot GDN checkpoints; plain `T=1` beats MTP-2 at `>=2` streams).
+     - **`agents-512k`** (`512K` unified KV, `-np 4`, `ncmoe=11`, `1536 MiB` cache, `-b 512`): `~21.0 GiB` VRAM, `~40 GB` RAM — heavy 4-agent workflows (`~128K` avg/agent, prevents `--kv-unified` overflow aborts).
 3. **System RAM & Q8_0 Engram PLE Offload:**
    - The `64 GB DDR5-6000` host RAM holds the **20.5B `Q8_0` Engram PLE table (`21.76 GB`, `models/Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`)** via `-ot per_layer_token_embd=CPU --ple ...` (**0 extra VRAM**, 14× lower RMSE than default `IQ4_NL` shard 2: `0.0053` vs `0.0758`), plus prompt cache (`8–12 GiB`) and any `-ncmoe` layers (`416 MiB/layer`) -> **`~34–42 GB` total RAM**.
    - Both server launchers auto-detect this `Q8_0` PLE file when present (disable with `-NoQ8Ple`).
@@ -106,8 +108,9 @@ All Python wrappers auto-resolve `tools/rga/` and `tools/VulkanSDK/Bin/` relativ
 
 | Tool / Script | Purpose | Typical Command |
 |---|---|---|
-| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Tailnet `llama-server` with `-Profile auto\|safe\|balanced\|max\|256k\|256k-q8\|512k\|1m`, `-Loop` (`-LoopDepth 2\|3`, `-LoopCd`), live WDDM check, `.api-key.txt`, auto `Q8_0` PLE | `.\scripts\start_qwen4_tailnet.cmd [-Loop] [-Profile ...]` or `.\scripts\start_qwen4_tailnet_loop.cmd` |
-| `scripts/start_qwen4_server.{cmd,ps1}` | Localhost (`127.0.0.1`) `llama-server` with identical profile, `-Loop`, & WDDM logic | `.\scripts\start_qwen4_server.cmd [-Loop]` or `.\scripts\start_qwen4_server_loop.cmd` |
+| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Tailnet `llama-server` with `-Profile auto\|safe\|balanced\|max\|256k\|256k-q8\|512k\|1m\|agents\|agents-512k`, `-Parallel`, `-Loop` (`-LoopDepth 2\|3`, `-LoopCd`), live WDDM check, `.api-key.txt`, auto `Q8_0` PLE | `.\scripts\start_qwen4_tailnet.cmd [-Profile agents] [-Parallel N] [-Loop]` |
+| `scripts/start_qwen4_server.{cmd,ps1}` | Localhost (`127.0.0.1`) `llama-server` with identical profile, `-Parallel`, `-Loop`, & WDDM logic | `.\scripts\start_qwen4_server.cmd [-Profile agents] [-Parallel N] [-Loop]` |
+| `scripts/bench_multi_agent.py` | Multi-stream (`-np 2`/`-np 4`) SSE throughput, ITL stall-spike, RAM-cache restore, and unified KV-overflow benchmark | `python scripts/bench_multi_agent.py --configs A,B,F,C,D` |
 | `scripts/convert_qwen4_loop_gguf.py` | Pure-Python stdlib converter from `Looped-Qwen4-35B-A3B` `mlx/default_t{2,3}` safetensors to GGUF v3 sidecars | `python scripts/convert_qwen4_loop_gguf.py --in-dir ... --out ...` |
 | `scripts/vk_hw_caps.py` | Live RX 7900 XTX Vulkan spec card + WMMA shapes | `python scripts/vk_hw_caps.py [--json]` |
 | `scripts/rga_analyze.py` | Compile `.comp` or inspect `.spv` via `glslc` + `rga` (`gfx1100`): VGPRs, SGPRs, LDS, spills, Wave32/64 occupancy, ISA mix, `--diff`, `--livereg`, `--dump-isa` | `python scripts/rga_analyze.py lightning_indexer_f32_cm1 --spec 0=8 --spec 1=34 --spec 2=256` |
