@@ -379,6 +379,8 @@ $env:DISABLE_VK_LAYER_VALVE_steam_overlay_1 = "1"
 $env:DISABLE_VK_LAYER_VALVE_steam_fossilize_1 = "1"
 $env:EOS_OVERLAY_DISABLE = "1"
 
+$OtValue = if ($Dmtp -or ($FinalMtp -eq 1)) { "per_layer_token_embd=CPU,^token_embd\.weight$=Vulkan0" } else { "per_layer_token_embd=CPU" }
+
 $ArgsList = @(
     "-m", $ModelPath,
     "--alias", "qwen4-35b-a3b",
@@ -397,7 +399,7 @@ $ArgsList = @(
     "-ctv", $FinalV,
     "-lzm", "off",
     "--load-mode", "none",
-    "-ot", "per_layer_token_embd=CPU",
+    "-ot", $OtValue,
     "--kv-unified",
     "--cache-ram", "$FinalCacheRam",
     "--cache-idle-slots",
@@ -441,8 +443,7 @@ if ($Dmtp) {
         "--spec-draft-n-max", "$DmtpDraftMax",
         "--spec-draft-p-min", "0",
         "-ctkd", $FinalK,
-        "-ctvd", $FinalV,
-        "-ot", "^token_embd\.weight$=Vulkan0"
+        "-ctvd", $FinalV
     )
 } elseif ($DFlash2) {
     $ArgsList += @(
@@ -459,9 +460,6 @@ if ($Dmtp) {
         "-ctkd", $FinalK,
         "-ctvd", $FinalV
     )
-    if ($FinalMtp -eq 1) {
-        $ArgsList += @("-ot", "^token_embd\.weight$=Vulkan0")
-    }
 }
 
 if ($NoThinking) {
