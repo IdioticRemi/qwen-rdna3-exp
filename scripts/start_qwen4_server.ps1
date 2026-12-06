@@ -37,12 +37,17 @@ param(
     [int]$CacheRamMiB = 0,
     [string]$PleFile = "",
     [switch]$Loop,
+    [switch]$LoopV3,
+    [switch]$LoopDecodeOnly,
     [ValidateSet(2, 3)]
     [int]$LoopDepth = 3,
     [string]$LoopFile = "",
     [double]$LoopCd = 0.0,
     [ValidateSet("first", "prev")]
     [string]$LoopCdRef = "first",
+    [switch]$Dmtp,
+    [ValidateRange(1, 7)]
+    [int]$DmtpDraftMax = 5,
     [switch]$DFlash2,
     [int]$DFlashDraftMax = 3,
     [switch]$NoQ8Ple,
@@ -57,6 +62,7 @@ $ProjRoot  = Split-Path -Parent $PSScriptRoot
 $ServerExe = Join-Path $ProjRoot "llama.cpp\build\bin\llama-server.exe"
 $ModelPath = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 $DefaultQ8Ple   = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\engram\Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+$DefaultDmtp    = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\dmtp\dmtp-Qwen4-35B-A3B-BF16.gguf"
 $DefaultDFlash2 = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\dflash2\dflash2-Qwen4-35B-A3B-Q8_0.gguf"
 $DefaultLoopDir = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\loop"
 
@@ -69,10 +75,20 @@ if ($PleFile) {
 
 $ActiveLoop = ""
 $LoopPasses = 1
+$LoopVariant = ""
 if ($LoopFile) {
     if (-not (Test-Path $LoopFile)) { throw "Specified -LoopFile not found: $LoopFile" }
     $ActiveLoop = $LoopFile
     $LoopPasses = $LoopDepth
+    $LoopVariant = if ($LoopV3) { "v3.0" } else { "custom" }
+} elseif ($LoopV3) {
+    $candLoop = Join-Path $DefaultLoopDir ("qwen4-35b-a3b-loop4hc-v30-t{0}.gguf" -f $LoopDepth)
+    if (-not (Test-Path $candLoop)) {
+        throw "Loop4-HC v3.0 T=$LoopDepth sidecar not found at $candLoop. Convert it via: python scripts\convert_qwen4_loop_gguf.py"
+    }
+    $ActiveLoop = $candLoop
+    $LoopPasses = $LoopDepth
+    $LoopVariant = "v3.0"
 } elseif ($Loop) {
     $candLoop = Join-Path $DefaultLoopDir ("qwen4-35b-a3b-loop-t{0}.gguf" -f $LoopDepth)
     if (-not (Test-Path $candLoop)) {
@@ -80,6 +96,7 @@ if ($LoopFile) {
     }
     $ActiveLoop = $candLoop
     $LoopPasses = $LoopDepth
+    $LoopVariant = "v4"
 }
 
 $WddmBudgetMiB = 23600.0
@@ -123,8 +140,8 @@ if ($Profile -eq "auto") {
         if ($freeForLlamaMiB -ge (21600 + $extraMiB + 150)) { $SelectedProfile = "balanced" }
         elseif ($freeForLlamaMiB -ge (20350 + $extraMiB + 350)) { $SelectedProfile = "safe" }
         else { $SelectedProfile = "safe"; $AutoLoopNcMoe = 2 }
-    } elseif ($freeForLlamaMiB -ge $Profiles["max"].MinFree) { $SelectedProfile = "max" }
-    elseif ($freeForLlamaMiB -ge $Profiles["balanced"].MinFree) { $SelectedProfile = "balanced" }
+    } elseif ($freeForLlamaMiB -ge $Profiles["balanced"].MinFree) { $SelectedProfile = "balanced" }
+    elseif ($freeForLlamaMiB -ge $Profiles["max"].MinFree) { $SelectedProfile = "max" }
     else { $SelectedProfile = "safe" }
 }
 
@@ -152,6 +169,13 @@ $FinalCacheRam = if ($CacheRamMiB -gt 0) {
     16384
 }
 
+if ($Dmtp -and $DFlash2) {
+    throw "Cannot combine -Dmtp and -DFlash2. Pick one speculative drafter."
+}
+if ($Dmtp) {
+    if (-not (Test-Path $DefaultDmtp)) { throw "D-MTP drafter not found at $DefaultDmtp. Convert it via: python scripts\convert_qwen4_dmtp_gguf.py" }
+    $FinalMtp = 0
+}
 if ($DFlash2) {
     if (-not (Test-Path $DefaultDFlash2)) { throw "DFlash-2 drafter not found at $DefaultDFlash2" }
     $FinalMtp = 0
@@ -191,6 +215,7 @@ if ($FinalKvHost) { $ArgsList += @("--qsa-kv-host") }
 if ($FinalIdx) { $ArgsList += @("--idx-type", $FinalIdx) }
 if ($ActiveLoop) {
     $ArgsList += @("--qwen4-loop", $ActiveLoop)
+    if ($LoopDecodeOnly) { $ArgsList += @("--qwen4-loop-decode-only") }
     if ($LoopCd -ne 0.0) {
         $ArgsList += @("--qwen4-loop-cd", "$LoopCd", "--qwen4-loop-cd-ref", $LoopCdRef)
     }
@@ -199,7 +224,9 @@ if ($FinalNcMoe -gt 0) {
     $ArgsList += @("-ncmoe", "$FinalNcMoe")
     if ($FinalMoeCache -gt 0) { $ArgsList += @("--moe-cache-mib", "$FinalMoeCache") }
 }
-if ($DFlash2) {
+if ($Dmtp) {
+    $ArgsList += @("-md", $DefaultDmtp, "-ngld", "999", "--spec-type", "draft-dmtp", "--spec-draft-n-max", "$DmtpDraftMax", "--spec-draft-p-min", "0", "-ctkd", $FinalK, "-ctvd", $FinalV, "-ot", "^token_embd\.weight$=Vulkan0")
+} elseif ($DFlash2) {
     $ArgsList += @("-md", $DefaultDFlash2, "-ngld", "999", "--spec-type", "draft-dflash2", "--spec-draft-n-max", "$DFlashDraftMax", "--spec-draft-p-min", "0")
 } elseif ($FinalMtp -gt 0) {
     $ArgsList += @("--spec-type", "draft-mtp", "--spec-draft-n-max", "$FinalMtp", "-ctkd", $FinalK, "-ctvd", $FinalV)
@@ -213,9 +240,13 @@ if ($NoThinking) {
 if ($ExtraArgs) { $ArgsList += $ExtraArgs }
 
 $PleLabel = if ($ActivePle) { "Q8_0 (DDR5)" } else { "IQ4_NL (DDR5)" }
-$SpecLabel = if ($DFlash2) { "DFlash2-Q8(n=$DFlashDraftMax)" } elseif ($FinalMtp -gt 0) { "MTP-$FinalMtp" } else { "Off" }
+$SpecLabel = if ($Dmtp) { "D-MTP(n=$DmtpDraftMax)" } elseif ($DFlash2) { "DFlash2-Q8(n=$DFlashDraftMax)" } elseif ($FinalMtp -gt 0) { "MTP-$FinalMtp" } else { "Off" }
 $LoopLabel = if ($ActiveLoop) {
-    if ($LoopCd -ne 0.0) { "ON(T=$LoopPasses,CD=$LoopCd/$LoopCdRef)" } else { "ON(T=$LoopPasses)" }
+    $lExtra = @()
+    if ($LoopVariant) { $lExtra += $LoopVariant }
+    if ($LoopDecodeOnly) { $lExtra += "Prompt-Split" }
+    if ($LoopCd -ne 0.0) { $lExtra += "CD=$LoopCd/$LoopCdRef" }
+    if ($lExtra.Count -gt 0) { "ON(T=$LoopPasses,$($lExtra -join ','))" } else { "ON(T=$LoopPasses)" }
 } else { "Off" }
 Write-Host "Starting Qwen4-35B-A3B (RDNA 3 Vulkan) at http://${HostAddr}:${Port}/v1" -ForegroundColor Cyan
 $KvLocLabel = if ($FinalKvHost) { if ($FinalIdx) { "SysMem(idx=$FinalIdx)" } else { "SysMem" } } else { "VRAM" }

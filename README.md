@@ -12,11 +12,11 @@ Custom **AMD RDNA 3 (`gfx1100`) Vulkan compute shader & runtime optimizations** 
 
 ![Qwen4-35B-A3B RDNA 3 Vulkan 128K-1M Benchmark Showcase](assets/benchmark-showcase.svg)
 
-![Qwen4-35B-A3B Optimization Trajectory Across Patches 0001-0022](assets/optimization-trajectory.svg)
+![Qwen4-35B-A3B Optimization Trajectory Across Patches 0001-0023](assets/optimization-trajectory.svg)
 
 ![Qwen4-35B-A3B Multi-Agent Concurrency & Looped-Qwen4 Showcase](assets/multi-agent-showcase.svg)
 
-### Verified Benchmarks (Stock `llama.cpp` `0570c97` / Pre-Opt vs Custom RDNA 3 Patches `0001–0022`)
+### Verified Benchmarks (Stock `llama.cpp` `0570c97` / Pre-Opt vs Custom RDNA 3 Patches `0001–0023`)
 
 All measurements taken on the same RX 7900 XTX (`gfx1100`, Vulkan, Windows 11) with ReBAR enabled, overlay layers disabled, and verified zero WDDM spill:
 
@@ -34,8 +34,8 @@ All measurements taken on the same RX 7900 XTX (`gfx1100`, Vulkan, Windows 11) w
 | **Q8 KV Decode (`53K`, `0013`)** | `256K` | **`q8_0/q8_0`**, `ncmoe=0` | `85.7 tok/s` *(pre-0005)* | **`113.5 tok/s`** (`19.5 GiB`) | **`+32.4%`** |
 | **Half-Million Decode (`53K`, `0013`)** | `512K` | `q4_0/q4_0`, `ncmoe=0` | `80.3 tok/s` *(pre-0005)* | **`117.3 tok/s`** (`19.9 GiB`) | **`+46.0%`** |
 | **Native 1M Decode (`53K`, q4 / Q8 KV)** | **`1M`** | `ncmoe=0`, `--qsa-kv-host` (`0018`) | `49.6 tok/s` *(pre-0005)* | **`120.2 / 118.4 tok/s`** (`20.9 GiB`) | **`2.42×` (`Q8 ≈ q4`!)** |
-| **Peak Zero-Draft Code (Fused MTP-1+SL, `0022`)** | `128K` | `q4_0/q4_0`, `8K` shortlist | `141.7 tok/s` *(stock)* | **`183.1 tok/s`** (**`201.2` edit!**) | **`+29.2%`** (`+42%` edit) |
-| **D-MTP Block-Diffusion (`n=7/5/3`, `0021–22`)** | `128K` | `dmtp BF16` + `Q8 N≥5` fix | `141.7 tok/s` *(stock)* | **`372.9` edit** (`172.5` `n=3` fresh) | **`2.63×` edit!** |
+| **Peak Zero-Draft Code (Fused MTP-1+SL, `0022`)** | `128K` | `q4_0/q4_0`, `8K` shortlist | `141.7 tok/s` *(stock)* | **`185.0 tok/s`** (**`200.8` edit!**) | **`+30.6%`** (`+42%` edit) |
+| **D-MTP + 16K Shortlist (`n=5 / n=7`, `0023`)** | `128K` | `dmtp BF16` + `16K` SL (`20.6 GiB`) | `141.7 tok/s` *(stock)* | **`381.9` edit** / **`182.9` fresh (`n=5`)** | **`2.70×` edit!** |
 | **Loop4-HC v3.0 `T=3` (`Depth-AttnRes`, `0020`)** | `128K` | `--qwen4-loop-decode-only` | `77.1 tg / 1,636 pp` *(v4)* | **`81.0 tg` / `2,451 pp`** (`19.5 GiB`) | **`1.50×` prefill!** |
 | **Looped-Qwen4 `T=3` + Fixed MTP-2** | `128K` | `q4_0/q4_0`, `ncmoe=0` | `72` eff. layers, `75%` acc | **`121.5 tok/s`** (thinking) | **`+57.6%` vs base `T=3`** |
 | **Multi-Agent `4×` Streams (`256K` / `512K`)** | `256K` / `512K` | `ncmoe=0`, `--qsa-kv-host` (`0011`) | `129.5 tok/s` *(solo)* | **`322.2 / 317.9 tok/s`** agg | **`19.3 / 19.9 GiB` VRAM!** |
@@ -92,6 +92,13 @@ Both launchers (`scripts/start_qwen4_tailnet.cmd` and `scripts/start_qwen4_serve
 # Localhost-only equivalent (127.0.0.1:8080)
 .\scripts\start_qwen4_server.cmd -Profile 256k
 
+# Toggle ON D-MTP block-diffusion drafting (182.9 fresh / 351.2 edit at n=5; 381.9 edit at n=7)
+.\scripts\start_qwen4_tailnet.cmd -Dmtp
+.\scripts\start_qwen4_tailnet.cmd -Dmtp -DmtpDraftMax 7
+
+# Toggle ON Loop4-HC v3.0 (Depth-AttnRes + Prompt-Split: 2,451 pp / 81.0 tg, 19.5 GiB)
+.\scripts\start_qwen4_tailnet.cmd -LoopV3 -LoopDecodeOnly
+
 # Toggle ON Looped-Qwen4 v4 recurrent depth (T=3 default: +18.33 pp LiveCodeBench v6)
 .\scripts\start_qwen4_tailnet_loop.cmd
 .\scripts\start_qwen4_tailnet_loop.cmd -LoopDepth 2          # Faster T=2 (~97 tok/s base)
@@ -99,11 +106,11 @@ Both launchers (`scripts/start_qwen4_tailnet.cmd` and `scripts/start_qwen4_serve
 .\scripts\start_qwen4_server_loop.cmd                        # Localhost Looped T=3
 ```
 
-*(Use the `.cmd` wrappers on Windows so PowerShell's default Restricted execution policy is bypassed cleanly. Pass `-DFlash2` to test external `dflash2-Qwen4-35B-A3B-Q8_0.gguf`, or `-Loop` / `start_qwen4_*_loop.cmd` to toggle [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) on or off — zero overhead when off. Convert official `mlx/default_t{2,3}` safetensors sidecars to GGUF v3 via `python scripts/convert_qwen4_loop_gguf.py`.)*
+*(Use the `.cmd` wrappers on Windows so PowerShell's default Restricted execution policy is bypassed cleanly. Pass `-Dmtp` (`-DmtpDraftMax 5|7`) for D-MTP block-diffusion drafting, `-DFlash2` for external `dflash2-Qwen4-35B-A3B-Q8_0.gguf`, or `-LoopV3 -LoopDecodeOnly` / `-Loop` to toggle [Loop4-HC v3.0 / Looped-Qwen4](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) on or off — zero overhead when off. Convert safetensors via `python scripts/convert_qwen4_loop_gguf.py` or `python scripts/convert_qwen4_dmtp_gguf.py`.)*
 
 ---
 
-## What Changed: The 22-Patch RDNA 3 Optimization Series
+## What Changed: The 23-Patch RDNA 3 Optimization Series
 
 The custom `llama.cpp` fork (`rdna3-qwen4-opt`, based on `ggml-org/llama.cpp` commit `0570c97`) is exported cleanly in [`patches/`](patches/):
 
@@ -128,7 +135,8 @@ The custom `llama.cpp` fork (`rdna3-qwen4-opt`, based on `ggml-org/llama.cpp` co
 19. **[`0019`](patches/0019-qwen4exp-vulkan-one-sync-fused-MTP-1-blk.40-in-targe.patch)** — **One-Sync Fused MTP-1 (`blk.40` cached inside target KV, zero `ctx_dft`, zero catch-up decode) & Wide-Vocab `argmax_wide.comp` (`22 / 11` VGPRs, `0` spills, `100%` Wave64 occ, replaces serial `argmax.comp` for `ne0 >= 16384`):** appends `blk.40` directly onto the tail of `qwen4exp::graph` (`build_post_sampling()`), reusing target rollback/prompt-cache/QSA mirror automatically — lifts fresh C++ `draft-mtp (n=1)` from `157.8 → 172.8 tok/s` (host `token_embd`) and **`181.1 tok/s` fresh / `191.0 tok/s` edit** with `-ot ^token_embd\.weight$=Vulkan0` (`+23.4 tok/s` vs legacy `n=1`, `+20.2 tok/s` faster than legacy `MTP-2` `160.9`!), `0.0000%` PPL delta (`LLAMA_MTP_FUSED=0` to toggle)!
 20. **[`0020`](patches/0020-qwen4exp-Loop4-HC-v3.0-Depth-AttnRes-Prompt-Split-qw.patch)** — **Loop4-HC v3.0 (`Depth-AttnRes` + Prompt-Split, `--qwen4-loop-prompt-passes` / `--qwen4-loop-decode-only`):** auto-detects `depth_attnres_v3` sidecars (`51` T2 / `66` T3 tensors, preserving `v4` compatibility), adds Prompt-Split (1-pass prefill mirroring K/V, indexer, conv, & GDN state into virtual pass slots) — lifts `T=3` short decode to **`81.0 tok/s`** and jumps 53K `128K` prefill **`1.50×`** (`1,636 → 2,451 tok/s`, exact `0x7900XTX_A3B_42` needle recall at `19.5 GiB` VRAM)!
 21. **[`0021`](patches/0021-dflash-qwen4exp-D-MTP-draft-model-post_next_hc_mix-t.patch)** — **D-MTP Block-Diffusion Draft Model (`--spec-type draft-dmtp`):** full 111-tensor `dmtp-Qwen4-35B-A3B-BF16.gguf` loader & forward graph (4-stream HC, block-local conv, `T1` low-rank residual, 16-candidate selector, clipped SwiGLU, interleaved M-RoPE, inclusive SWA), `post_next_hc_mix` target taps `[0, 10, 20, 30, 39]`, and fused `(T1, h_MTP)` 7-token block drafting (`[A, T1, MASK×6]`, zero CPU splits on draft, `3.5 ms` draft time) — reaches **`372.9 tok/s`** (`260/267 = 97.4%` acc, byte-exact!) on code edits (`335.7` at `n=5`, `172.5` fresh at `n=3`)!
-22. **[`0022`](patches/0022-vulkan-qwen4exp-lossless-session-hot-vocab-shortlist.patch)** — **Lossless Session Hot-Vocab Shortlist (`SPEC 2`, `mul_mat_vec_q6_k_shortlist.comp`, `52/71/87/105` VGPRs at `n=1/2/6/8`, `0` spills) & Targeted RDNA 3 `Q8_0` `N>=5` Spill Fix:** scores the fused `blk.40` draft `lm_head` over a fixed-shape `8,192`-slot hot shortlist (`4K` base + `4K` session tokens, target verify stays full `248,320` vocab -> **`183.1 tok/s` fresh / `201.2 tok/s` edit**, `+9.7 tok/s` edit, byte-exact!) and fixes `Q8_0` `rows=4` `464 B` scratch spills at `N>=5` (leaving `Q5_K`/`IQ4_XS` on `rows=4`) — rocketing D-MTP `n=7` from **`115.0 → 136.4 tok/s` fresh (`+18.6%`)** and **`309.7 → 370.1–372.9 tok/s` edit (`+20.5%`)**!
+22. **[`0022`](patches/0022-vulkan-qwen4exp-lossless-session-hot-vocab-shortlist.patch)** — **Lossless Session Hot-Vocab Shortlist (`SPEC 2`, `mul_mat_vec_q6_k_shortlist.comp`, `52/71/87/105` VGPRs at `n=1/2/6/8`, `0` spills) & Targeted RDNA 3 `Q8_0` `N>=5` Spill Fix:** scores the fused `blk.40` draft `lm_head` over a fixed-shape `8,192`-slot hot shortlist (`4K` base + `4K` session tokens, target verify stays full `248,320` vocab -> **`185.0 tok/s` fresh / `200.8–201.2 tok/s` edit**, `+9.7 tok/s` edit, byte-exact!) and fixes `Q8_0` `rows=4` `464 B` scratch spills at `N>=5` (leaving `Q5_K`/`IQ4_XS` on `rows=4`) — rocketing D-MTP `n=7` from **`115.0 → 136.4 tok/s` fresh (`+18.6%`)** and **`309.7 → 370.1–372.9 tok/s` edit (`+20.5%`)**!
+23. **[`0023`](patches/0023-dmtp-wire-lossless-session-hot-vocab-shortlist-16384.patch)** — **D-MTP Lossless Session Hot-Vocab Shortlist (`16,384` default = `12K` static + `4K` session, `LLAMA_DMTP_SHORTLIST=0|1`, `LLAMA_DMTP_SHORTLIST_SIZE`):** plugs `GGML_OP_MUL_MAT_ROWS` (`mul_mat_vec_q6_k_shortlist.comp`, `87` VGPRs at `n=6`, `0` spills, `splits = 1` zero CPU splits) directly into D-MTP's 6-slot draft `lm_head` & maps top-16 selector candidates back to global vocab IDs while target verify stays full `248,320` — slashes draft `lm_head` **`743.7 → 23.9 µs` (`31.1×`)** and `TOP_K` **`391.2 → 12.4 µs` (`31.7×`)**, lifting D-MTP `n=5` to **`182.9 tok/s` fresh / `351.2 tok/s` edit** (`100%` acc) and `n=7` to **`166.8 tok/s` fresh (`+22.0%`!) / `381.9 tok/s` edit** (`97.4%` acc, byte-exact, `20.62 GiB` VRAM)!
 
 ### Reproducing the Fork from Upstream `llama.cpp`
 
@@ -148,7 +156,7 @@ On Windows with the local portable `llvm-mingw` + Ninja + Vulkan SDK toolchain (
 
 | Script | Purpose |
 |---|---|
-| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Primary Tailnet/Headscale `llama-server` launcher (`auto/safe/balanced/256k/256k-q8/512k/1m/agents/agents-512k`, `-Parallel`, `-Loop`, live WDDM check, `.api-key.txt`, auto `Q8_0` PLE) |
+| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Primary Tailnet/Headscale `llama-server` launcher (`auto/safe/balanced/256k/256k-q8/512k/1m/agents/agents-512k`, `-Parallel`, `-Dmtp`, `-LoopV3 -LoopDecodeOnly`, `-Loop`, live WDDM check, `.api-key.txt`, auto `Q8_0` PLE) |
 | `scripts/start_qwen4_tailnet_loop.cmd` | One-click Tailnet launcher with Looped-Qwen4 `T=3` enabled (`-Loop`; accepts `-LoopDepth 2`, `-LoopCd 0.15`, `-Parallel ...`, `-Profile ...`) |
 | `scripts/start_qwen4_server.{cmd,ps1}` | Localhost (`127.0.0.1`) equivalent (`start_qwen4_server_loop.cmd` toggles `-Loop` on) |
 | `scripts/bench_multi_agent.py` | Live multi-stream (`-np 2`/`-np 4`) SSE throughput, ITL stall-spike, RAM-cache restore, and unified KV-overflow stress benchmark |

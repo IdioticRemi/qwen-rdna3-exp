@@ -28,7 +28,10 @@ with auto-selected (or forceable) 128K–1M VRAM profiles, live WDDM headroom pr
 .\scripts\start_qwen4_tailnet.cmd -Profile 512k
 .\scripts\start_qwen4_tailnet.cmd -Profile 1m
 .\scripts\start_qwen4_tailnet.cmd -Profile 1m-q8
+.\scripts\start_qwen4_tailnet.cmd -Dmtp
+.\scripts\start_qwen4_tailnet.cmd -Dmtp -DmtpDraftMax 7
 .\scripts\start_qwen4_tailnet.cmd -Loop
+.\scripts\start_qwen4_tailnet.cmd -LoopV3 -LoopDecodeOnly
 .\scripts\start_qwen4_tailnet_loop.cmd -Profile 512k
 .\scripts\start_qwen4_tailnet_loop.cmd -LoopDepth 2
 .\scripts\start_qwen4_tailnet_loop.cmd -LoopCd 0.15
@@ -56,12 +59,17 @@ param(
     [string]$BindIp = "",
     [string]$PleFile = "",
     [switch]$Loop,
+    [switch]$LoopV3,
+    [switch]$LoopDecodeOnly,
     [ValidateSet(2, 3)]
     [int]$LoopDepth = 3,
     [string]$LoopFile = "",
     [double]$LoopCd = 0.0,
     [ValidateSet("first", "prev")]
     [string]$LoopCdRef = "first",
+    [switch]$Dmtp,
+    [ValidateRange(1, 7)]
+    [int]$DmtpDraftMax = 5,
     [switch]$DFlash2,
     [int]$DFlashDraftMax = 3,
     [switch]$NoQ8Ple,
@@ -76,6 +84,7 @@ $ProjRoot  = Split-Path -Parent $PSScriptRoot
 $ServerExe = Join-Path $ProjRoot "llama.cpp\build\bin\llama-server.exe"
 $ModelPath = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 $DefaultQ8Ple   = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\engram\Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+$DefaultDmtp    = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\dmtp\dmtp-Qwen4-35B-A3B-BF16.gguf"
 $DefaultDFlash2 = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\dflash2\dflash2-Qwen4-35B-A3B-Q8_0.gguf"
 $DefaultLoopDir = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\loop"
 
@@ -147,13 +156,23 @@ if ($PleFile) {
     $ActivePle = $DefaultQ8Ple
 }
 
-# 3b. Resolve optional Looped-Qwen4 v4 sidecar (-Loop / -LoopFile)
+# 3b. Resolve optional Looped-Qwen4 v4 / Loop4-HC v3.0 sidecar (-Loop / -LoopV3 / -LoopFile)
 $ActiveLoop = ""
 $LoopPasses = 1
+$LoopVariant = ""
 if ($LoopFile) {
     if (-not (Test-Path $LoopFile)) { throw "Specified -LoopFile not found: $LoopFile" }
     $ActiveLoop = $LoopFile
     $LoopPasses = $LoopDepth
+    $LoopVariant = if ($LoopV3) { "v3.0" } else { "custom" }
+} elseif ($LoopV3) {
+    $candLoop = Join-Path $DefaultLoopDir ("qwen4-35b-a3b-loop4hc-v30-t{0}.gguf" -f $LoopDepth)
+    if (-not (Test-Path $candLoop)) {
+        throw "Loop4-HC v3.0 T=$LoopDepth sidecar not found at $candLoop. Convert it via: python scripts\convert_qwen4_loop_gguf.py"
+    }
+    $ActiveLoop = $candLoop
+    $LoopPasses = $LoopDepth
+    $LoopVariant = "v3.0"
 } elseif ($Loop) {
     $candLoop = Join-Path $DefaultLoopDir ("qwen4-35b-a3b-loop-t{0}.gguf" -f $LoopDepth)
     if (-not (Test-Path $candLoop)) {
@@ -161,6 +180,7 @@ if ($LoopFile) {
     }
     $ActiveLoop = $candLoop
     $LoopPasses = $LoopDepth
+    $LoopVariant = "v4"
 }
 
 # 4. Calibrated VRAM estimator (RX 7900 XTX, Patches 0001-0011 incl. --qsa-kv-host + kpool reserve fix + --idx-type)
@@ -179,7 +199,7 @@ $WddmBudgetMiB = 23600.0
 $ModelCoreMiB  = 18656.0  # Measured Vulkan0 model buffer size for UD-IQ4_XS (ncmoe=0)
 $ExpertLayerMiB = 416.0   # 136 + 136 (IQ4_XS gate/up) + 144 (Q4_K down)
 
-function Get-EstServerMiB([int]$ctx, [string]$ctk, [string]$ctv, [int]$mtp, [int]$ncmoe, [int]$moeCache, [int]$ub, [bool]$useDf2, [int]$loopT = 1, [int]$np = 1, [bool]$kvHost = $false, [string]$idxT = "") {
+function Get-EstServerMiB([int]$ctx, [string]$ctk, [string]$ctv, [int]$mtp, [int]$ncmoe, [int]$moeCache, [int]$ub, [bool]$useDf2, [int]$loopT = 1, [int]$np = 1, [bool]$kvHost = $false, [string]$idxT = "", [bool]$useDmtp = $false) {
     # 10 physical QSA layers (+4 virtual QSA layers per extra loop pass) x 2 KV heads x 256 head_dim
     # Indexer cache: 10 physical (+4/extra pass) QSA layers x 256 elems/tok at idxT (defaults to ctk)
     $kBpe   = Get-KvBytesPerElem $ctk
@@ -199,7 +219,7 @@ function Get-EstServerMiB([int]$ctx, [string]$ctk, [string]$ctv, [int]$mtp, [int
     $computeMiB = 260.0 + ($ctx * ($ub / 512.0) * 0.68 / 1024.0)
     $weightsMiB = $ModelCoreMiB - ($ncmoe * $ExpertLayerMiB) + $moeCache + $loopWeightsMiB
     $mtpKvBase  = ($ctx * (5120.0 * ($kBpe + $vBpe) + 2560.0 * $iBpe)) / 1MB
-    $specMiB = if ($useDf2) { 940.0 } elseif ($mtp -gt 0) { 880.0 + ($(if ($kvHost) { $idxKvMiB * 0.10 } else { $mtpKvBase * 0.10 })) } else { 0.0 }
+    $specMiB = if ($useDmtp) { 1650.0 } elseif ($useDf2) { 940.0 } elseif ($mtp -gt 0) { 880.0 + ($(if ($kvHost) { $idxKvMiB * 0.10 } else { $mtpKvBase * 0.10 })) } else { 0.0 }
     return [math]::Round($weightsMiB + $kvBaseVram + $rsMiB + $computeMiB + $specMiB + 220.0, 0)
 }
 
@@ -309,12 +329,19 @@ $FinalCacheRam = if ($CacheRamMiB -gt 0) {
     16384
 }
 
+if ($Dmtp -and $DFlash2) {
+    throw "Cannot combine -Dmtp and -DFlash2. Pick one speculative drafter."
+}
+if ($Dmtp) {
+    if (-not (Test-Path $DefaultDmtp)) { throw "D-MTP drafter not found at $DefaultDmtp. Convert it via: python scripts\convert_qwen4_dmtp_gguf.py" }
+    $FinalMtp = 0
+}
 if ($DFlash2) {
     if (-not (Test-Path $DefaultDFlash2)) { throw "DFlash-2 drafter not found at $DefaultDFlash2" }
     $FinalMtp = 0
 }
 
-$EstServerMiB = Get-EstServerMiB $FinalCtx $FinalK $FinalV $FinalMtp $FinalNcMoe $FinalMoeCache $UbatchSize ([bool]$DFlash2) $LoopPasses $FinalNp $FinalKvHost $FinalIdx
+$EstServerMiB = Get-EstServerMiB $FinalCtx $FinalK $FinalV $FinalMtp $FinalNcMoe $FinalMoeCache $UbatchSize ([bool]$DFlash2) $LoopPasses $FinalNp $FinalKvHost $FinalIdx ([bool]$Dmtp)
 
 if ($vramChecked) {
     $headroomMiB = [math]::Round($freeForLlamaMiB - $EstServerMiB, 0)
@@ -391,6 +418,9 @@ if ($FinalIdx) {
 
 if ($ActiveLoop) {
     $ArgsList += @("--qwen4-loop", $ActiveLoop)
+    if ($LoopDecodeOnly) {
+        $ArgsList += @("--qwen4-loop-decode-only")
+    }
     if ($LoopCd -ne 0.0) {
         $ArgsList += @("--qwen4-loop-cd", "$LoopCd", "--qwen4-loop-cd-ref", $LoopCdRef)
     }
@@ -403,7 +433,18 @@ if ($FinalNcMoe -gt 0) {
     }
 }
 
-if ($DFlash2) {
+if ($Dmtp) {
+    $ArgsList += @(
+        "-md", $DefaultDmtp,
+        "-ngld", "999",
+        "--spec-type", "draft-dmtp",
+        "--spec-draft-n-max", "$DmtpDraftMax",
+        "--spec-draft-p-min", "0",
+        "-ctkd", $FinalK,
+        "-ctvd", $FinalV,
+        "-ot", "^token_embd\.weight$=Vulkan0"
+    )
+} elseif ($DFlash2) {
     $ArgsList += @(
         "-md", $DefaultDFlash2,
         "-ngld", "999",
@@ -434,9 +475,13 @@ if ($ExtraArgs) {
 }
 
 $PleLabel = if ($ActivePle) { "Q8_0 (0.0053 RMSE, DDR5)" } else { "IQ4_NL bundled (DDR5)" }
-$SpecLabel = if ($DFlash2) { "DFlash2-Q8(n=$DFlashDraftMax)" } elseif ($FinalMtp -gt 0) { "MTP-$FinalMtp" } else { "Off" }
+$SpecLabel = if ($Dmtp) { "D-MTP(n=$DmtpDraftMax)" } elseif ($DFlash2) { "DFlash2-Q8(n=$DFlashDraftMax)" } elseif ($FinalMtp -gt 0) { "MTP-$FinalMtp" } else { "Off" }
 $LoopLabel = if ($ActiveLoop) {
-    if ($LoopCd -ne 0.0) { "ON (T=$LoopPasses, LoopCD=$LoopCd/$LoopCdRef)" } else { "ON (T=$LoopPasses)" }
+    $lExtra = @()
+    if ($LoopVariant) { $lExtra += $LoopVariant }
+    if ($LoopDecodeOnly) { $lExtra += "Prompt-Split" }
+    if ($LoopCd -ne 0.0) { $lExtra += "LoopCD=$LoopCd/$LoopCdRef" }
+    if ($lExtra.Count -gt 0) { "ON (T=$LoopPasses, $($lExtra -join ', '))" } else { "ON (T=$LoopPasses)" }
 } else { "Off (T=1)" }
 
 Write-Host ""

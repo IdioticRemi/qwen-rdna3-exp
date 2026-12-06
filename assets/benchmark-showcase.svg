@@ -41,7 +41,7 @@
 
   <!-- Header -->
   <text x="36" y="48" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="25" font-weight="700" letter-spacing="-0.3">Qwen4-35B-A3B · AMD RX 7900 XTX (RDNA 3 Vulkan)</text>
-  <text x="36" y="72" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13">Patches 0001–0022 · UD-IQ4_XS + Q8_0 PLE · --qsa-kv-host + QSA Mirror + Fused MTP Shortlist + D-MTP + Loop v3.0 · 0.0000% PPL</text>
+  <text x="36" y="72" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13">Patches 0001–0023 · UD-IQ4_XS + Q8_0 PLE · --qsa-kv-host + QSA Mirror + Fused MTP/D-MTP Shortlist + Loop v3.0 · 0.0000% PPL</text>
   <rect x="980" y="25" width="224" height="34" rx="17" fill="#0c223d" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="1.2"/>
   <text x="1092" y="47" text-anchor="middle" fill="#7dd3fc" font-family="Consolas, monospace" font-size="12.5" font-weight="700">1,168 dispatches/tok (-660)</text>
 
@@ -63,8 +63,8 @@
     <rect width="278" height="86" rx="12" fill="url(#cardBg)" stroke="#1e293b" stroke-width="1.2"/>
     <rect x="0" y="0" width="4" height="86" rx="2" fill="#fb923c"/>
     <text x="18" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.5">PEAK CODE (MTP / D-MTP)</text>
-    <text x="18" y="57" fill="#fb923c" font-family="Consolas, monospace" font-size="26" font-weight="700">201 / 372.9</text>
-    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">Fused MTP+SL: 183/201 · D-MTP: 373!</text>
+    <text x="18" y="57" fill="#fb923c" font-family="Consolas, monospace" font-size="26" font-weight="700">201 / 381.9</text>
+    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">D-MTP n=5: 183/351 · n=7: 382!</text>
   </g>
   <g transform="translate(926.0, 94)">
     <rect width="278" height="86" rx="12" fill="url(#cardBg)" stroke="#1e293b" stroke-width="1.2"/>
@@ -81,7 +81,7 @@
   <rect x="58" y="264" width="12" height="7" rx="2" fill="#475569"/>
   <text x="75" y="271" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Stock / Pre-0005</text>
   <rect x="178" y="264" width="12" height="7" rx="2" fill="url(#gCyan)"/>
-  <text x="195" y="271" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0022)</text>
+  <text x="195" y="271" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0023)</text>
   <line x1="222.0" y1="282" x2="222.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
   <text x="222.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">0</text>
   <line x1="304.0" y1="282" x2="304.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
@@ -138,7 +138,7 @@
   <rect x="652" y="264" width="12" height="7" rx="2" fill="#475569"/>
   <text x="669" y="271" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Stock / Pre-0005</text>
   <rect x="772" y="264" width="12" height="7" rx="2" fill="url(#gOrange)"/>
-  <text x="789" y="271" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0022)</text>
+  <text x="789" y="271" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0023)</text>
   <line x1="816.0" y1="282" x2="816.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
   <text x="816.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">0</text>
   <line x1="876.0" y1="282" x2="876.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
@@ -187,15 +187,15 @@
   <text x="652" y="532.5" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Code Fused MTP-1+SL</text>
   <rect x="816" y="517.5" width="85.0" height="9" rx="3.5" fill="#334155"/>
   <text x="907.0" y="526.0" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">141.7</text>
-  <rect x="816" y="529.5" width="109.9" height="13" rx="4" fill="url(#gPurple)"/>
-  <text x="932.9" y="540.0" fill="#c084fc" font-family="Consolas, monospace" font-size="11.5" font-weight="700">183.1</text>
+  <rect x="816" y="529.5" width="111.0" height="13" rx="4" fill="url(#gPurple)"/>
+  <text x="934.0" y="540.0" fill="#c084fc" font-family="Consolas, monospace" font-size="11.5" font-weight="700">185.0</text>
   <rect x="1120" y="521.5" width="68" height="20" rx="10" fill="#2e1065" stroke="#c084fc" stroke-opacity="0.55" stroke-width="1"/>
   <text x="1154" y="535.0" text-anchor="middle" fill="#c084fc" font-family="Consolas, monospace" font-size="10" font-weight="700">201 edit</text>
   <text x="652" y="577.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Code Edit (D-MTP n=7)</text>
   <rect x="816" y="562.0" width="85.0" height="9" rx="3.5" fill="#334155"/>
   <text x="907.0" y="570.5" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">141.7</text>
-  <rect x="816" y="574.0" width="223.7" height="13" rx="4" fill="url(#gTeal)"/>
-  <text x="1046.7" y="584.5" fill="#2dd4bf" font-family="Consolas, monospace" font-size="11.5" font-weight="700">372.9</text>
+  <rect x="816" y="574.0" width="229.1" height="13" rx="4" fill="url(#gTeal)"/>
+  <text x="1052.1" y="584.5" fill="#2dd4bf" font-family="Consolas, monospace" font-size="11.5" font-weight="700">381.9</text>
   <rect x="1120" y="566.0" width="68" height="20" rx="10" fill="#042f2e" stroke="#2dd4bf" stroke-opacity="0.55" stroke-width="1"/>
-  <text x="1154" y="579.5" text-anchor="middle" fill="#2dd4bf" font-family="Consolas, monospace" font-size="10" font-weight="700">2.63×!</text>
+  <text x="1154" y="579.5" text-anchor="middle" fill="#2dd4bf" font-family="Consolas, monospace" font-size="10" font-weight="700">2.70×!</text>
 </svg>

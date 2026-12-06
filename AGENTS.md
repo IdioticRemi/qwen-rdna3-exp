@@ -54,7 +54,7 @@ Future agents cannot guess these constraints from the scripts alone — treat th
 
 ## Current Optimization State & Verified Baseline
 
-The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 22 patches in `patches/`:
+The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 23 patches in `patches/`:
 
 | Patch / Commit | Key Changes |
 |---|---|
@@ -79,11 +79,12 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 | `0019` (`bef99cc`) | One-Sync Fused MTP-1 (`blk.40` inside target KV, zero `ctx_dft`, zero catch-up decode, `build_post_sampling()`) + wide-vocab `argmax_wide.comp` (`22 / 11` VGPRs, `0` spills, `100%` Wave64 occ, replaces serial `argmax.comp` for `ne0 >= 16384`): lifts `draft-mtp (n=1)` from `157.8 -> 172.8` (host embd) and **`181.1 tok/s` fresh / `191.0 tok/s` edit** with `-ot ^token_embd\.weight$=Vulkan0` (`+23.4 tok/s` vs legacy `n=1`, `+20.2 tok/s` vs legacy `MTP-2`), `0.0000%` PPL (`LLAMA_MTP_FUSED=0` to toggle)! |
 | `0020` (`7e9ca54`) | Loop4-HC v3.0 (`Depth-AttnRes` + Prompt-Split, `--qwen4-loop-prompt-passes` / `--qwen4-loop-decode-only`): auto-detects `depth_attnres_v3` sidecars (`51` T2 / `66` T3 tensors, preserving v4), mirrors Pass-0 K/V/indexer/conv/GDN into virtual slots on multi-token prefill -> **`81.0 tok/s`** short decode, **`2,451 tok/s`** 53K prefill (`1.50×` v4), exact 53K needle @ `19.5 GiB` VRAM! |
 | `0021` (`6bb2473`) | D-MTP block-diffusion draft (`--spec-type draft-dmtp`): 111-tensor `dmtp-Qwen4-35B-A3B-BF16.gguf` loader & forward graph, `post_next_hc_mix` target taps `[0, 10, 20, 30, 39]`, fused `(T1, h_MTP)` 7-token drafting (`3.5 ms` 1-split Vulkan draft) -> **`372.9 tok/s` edit** (`260/267 = 97.4%` acc, byte-exact!), `335.7` (`n=5`), `172.5` fresh (`n=3`)! |
-| `0022` (`92ac73c`) | Lossless session hot-vocab shortlist (`SPEC 2`, `mul_mat_vec_q6_k_shortlist.comp`, `52/71/87/105` VGPRs `n=1/2/6/8`, `0` spills, `LLAMA_MTP_SHORTLIST=0\|1`, `8,192` fixed shortlist on fused `blk.40` draft `lm_head`, full `248K` target verify -> **`183.1 fresh / 201.2 edit tok/s`**!) + targeted RDNA 3 `Q8_0`-only `use_default_rows` (`N>=5`, `GGML_VK_RDNA3_Q8_DEFAULT_ROWS=0\|1`, fixes `464 B` scratch spills -> D-MTP `n=7` `115.0 -> 136.4` fresh & `309.7 -> 372.9` edit, `+20%`!) |
+| `0022` (`92ac73c`) | Lossless session hot-vocab shortlist (`SPEC 2`, `mul_mat_vec_q6_k_shortlist.comp`, `52/71/87/105` VGPRs `n=1/2/6/8`, `0` spills, `LLAMA_MTP_SHORTLIST=0\|1`, `8,192` fixed shortlist on fused `blk.40` draft `lm_head`, full `248K` target verify -> **`185.0 fresh / 200.8–201.2 edit tok/s`**!) + targeted RDNA 3 `Q8_0`-only `use_default_rows` (`N>=5`, `GGML_VK_RDNA3_Q8_DEFAULT_ROWS=0\|1`, fixes `464 B` scratch spills -> D-MTP `n=7` `115.0 -> 136.4` fresh & `309.7 -> 372.9` edit, `+20%`!) |
+| `0023` (`fb1b90c`) | D-MTP lossless session hot-vocab shortlist (`16,384` default = `12K` static + `4K` session, `LLAMA_DMTP_SHORTLIST=0\|1`, `LLAMA_DMTP_SHORTLIST_SIZE`): wires `GGML_OP_MUL_MAT_ROWS` (`87` VGPRs @ `n=6`, `0` spills, `splits=1`) into D-MTP's 6-slot draft `lm_head`, cutting draft `lm_head` `743.7 -> 23.9 µs` (`31.1×`) & `TOP_K` `391.2 -> 12.4 µs` (`31.7×`) -> **`182.9 fresh / 351.2 edit tok/s` (`n=5`, `100%` acc)** and **`166.8 fresh (+22%) / 381.9 edit tok/s` (`n=7`, `97.4%` acc, byte-exact, `20.62 GiB`)**! |
 
-**Current Verified Numbers (`0001–0022`, ALL `ncmoe = 0` via `--qsa-kv-host`):**
+**Current Verified Numbers (`0001–0023`, ALL `ncmoe = 0` via `--qsa-kv-host`):**
 - **Prefill:** `53K (256K ctx)` **`2,780 tok/s`** (`+47.9%` vs stock `1,880`), `128K` **`2,544 tok/s`** (**`3.26×`** stock `781`), `200K` **`2,242 tok/s`** (**`3.61×`** stock `622`), `512K` **`2,621 tok/s`**, `1M q4_0` **`2,802 tok/s`** (**`2.44×`** pre-0005), `1M Q8_0` **`2,491 tok/s`**, `Loop4-HC v3.0 T=3 Prompt-Split (53K)` **`2,451 tok/s`** (`1.50×` v4).
-- **Decode:** `0K Base` **`154.7 tok/s`** (`+24.9%` vs stock `123.9`), `128K Base` **`129.7 tok/s`** (`+36.5%` vs stock `95.0`), `256K Q8 KV` **`113.5+ tok/s`** (`19.5 GiB`), `512K q4` **`117.3+ tok/s`** (`19.9 GiB`), `1M q4 / Q8 KV` **`120.2 / 118.4 tok/s`** (`20.9 GiB`, **`2.42×`** pre-0005, **`Q8 ≈ 98.5%` of `q4` speed!**), **Zero-Draft Code Fused MTP-1 + Shortlist** **`183.1 tok/s`** fresh / **`201.2 tok/s`** edit, **D-MTP (`n=7/5/3`)** **`372.9 / 335.7 / 264.7 tok/s`** edit & **`136.4 / 163.5 / 172.5 tok/s`** fresh, **Loop4-HC v3.0 `T=3`** **`81.0 tok/s`** (`68.0` @ `53K`, `19.5 GiB`), **Multi-Agent `4×` (`256K`/`512K`/`1M`)** **`322.2 / 317.9 / 300.2 tok/s` agg** (`19.3–21.0 GiB`).
+- **Decode:** `0K Base` **`154.7 tok/s`** (`+24.9%` vs stock `123.9`), `128K Base` **`129.7 tok/s`** (`+36.5%` vs stock `95.0`), `256K Q8 KV` **`113.5+ tok/s`** (`19.5 GiB`), `512K q4` **`117.3+ tok/s`** (`19.9 GiB`), `1M q4 / Q8 KV` **`120.2 / 118.4 tok/s`** (`20.9 GiB`, **`2.42×`** pre-0005, **`Q8 ≈ 98.5%` of `q4` speed!**), **Zero-Draft Code Fused MTP-1 + Shortlist** **`185.0 tok/s`** fresh / **`200.8–201.2 tok/s`** edit, **D-MTP + 16K Shortlist (`n=7/5/3`)** **`381.9 / 351.2 / 276.2 tok/s`** edit & **`166.8 / 182.9 / 176.1 tok/s`** fresh (`20.62 GiB`), **Loop4-HC v3.0 `T=3`** **`81.0 tok/s`** (`68.0` @ `53K`, `19.5 GiB`), **Multi-Agent `4×` (`256K`/`512K`/`1M`)** **`322.2 / 317.9 / 300.2 tok/s` agg** (`19.3–21.0 GiB`).
 - **Parity & ISA:** PPL `2.039 vs 2.039` (`0.0000%` delta; `+0.17%` at 24K long-ctx PPL), byte-exact Base/MTP-2/MTP-3 decode, 53K needle `0x7900XTX_A3B_42` recalled at `53K / 256K / 512K / 1M` and `128K–512K Looped T=3`, `VGPR_SPILLS=0`, `SCRATCH_MEM=0`.
 
 ### Known Dead Ends / Reverted Experiments (Do NOT Retry)
@@ -110,7 +111,7 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 |---|---|---|
 | `llama.cpp/` | Separate git repo (`rdna3-qwen4-opt` off `0570c97`) | **NEVER push to `ggml-org/llama.cpp`** — export commits to `patches/` instead |
 | `llama.cpp/build/` | Ninja/CMake build dir (`bin/`, `vulkan-shaders.spv/`) | Rebuild via `cmd /c "scripts\env.cmd && cmake --build llama.cpp\build --parallel"` (`llvm-mingw` needs `-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000000`) |
-| `patches/` | Exported `git format-patch` series (`0001..0022`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
+| `patches/` | Exported `git format-patch` series (`0001..0023`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
 | `bin-stock/` | Untouched stock reference binaries (`0570c97`) | **READ-ONLY — NEVER overwrite or modify** |
 | `models/` | Local GGUF weights + `Q8_0` Engram PLE + `dflash2` Q8_0 (gitignored) | Read-only |
 | `bench_data/` | Deterministic coding prompts, PPL corpus, 53K sparse needle | Read-only reference inputs |
@@ -127,7 +128,7 @@ All Python wrappers auto-resolve `tools/rga/` and `tools/VulkanSDK/Bin/` relativ
 
 | Tool / Script | Purpose | Typical Command |
 |---|---|---|
-| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Tailnet `llama-server` with `-Profile auto\|safe\|balanced\|max\|256k\|256k-q8\|512k\|1m\|agents\|agents-512k`, `-Parallel`, `-Loop` (`-LoopDepth 2\|3`, `-LoopCd`), live WDDM check, `.api-key.txt`, auto `Q8_0` PLE | `.\scripts\start_qwen4_tailnet.cmd [-Profile agents] [-Parallel N] [-Loop]` |
+| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Tailnet `llama-server` with `-Profile auto\|safe\|balanced\|max\|256k\|256k-q8\|512k\|1m\|agents\|agents-512k`, `-Parallel`, `-Dmtp` (`-DmtpDraftMax 5\|7`), `-LoopV3`, `-LoopDecodeOnly`, `-Loop` (`-LoopDepth 2\|3`, `-LoopCd`), live WDDM check, `.api-key.txt`, auto `Q8_0` PLE | `.\scripts\start_qwen4_tailnet.cmd [-Dmtp] [-LoopV3 -LoopDecodeOnly] [-Profile agents]` |
 | `scripts/start_qwen4_server.{cmd,ps1}` | Localhost (`127.0.0.1`) `llama-server` with identical profile, `-Parallel`, `-Loop`, & WDDM logic | `.\scripts\start_qwen4_server.cmd [-Profile agents] [-Parallel N] [-Loop]` |
 | `scripts/bench_multi_agent.py` | Multi-stream (`-np 2`/`-np 4`) SSE throughput, ITL stall-spike, RAM-cache restore, and unified KV-overflow benchmark | `python scripts/bench_multi_agent.py --configs A,B,F,C,D` |
 | `scripts/convert_qwen4_loop_gguf.py` | Pure-Python stdlib converter from `Looped-Qwen4-35B-A3B` `mlx/default_t{2,3}` safetensors to GGUF v3 sidecars | `python scripts/convert_qwen4_loop_gguf.py --in-dir ... --out ...` |
