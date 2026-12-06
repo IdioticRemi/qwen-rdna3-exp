@@ -4,18 +4,20 @@ Launch custom RDNA 3 (gfx1100) Vulkan llama-server on localhost with auto-select
 VRAM profiles, --load-mode none, and automatic Q8_0 Engram PLE table (--ple) pickup.
 
 .PROFILES (-Profile)
-  auto        : (Default) Inspects live WDDM free VRAM and picks max -> balanced -> safe automatically.
-  safe        : 128K ctx (131072), q4_0/q4_0 KV, MTP=0, ncmoe=0, np=1 (~19.7 GiB).
-  balanced    : 128K ctx (131072), q4_0/q4_0 KV, MTP-2, ncmoe=0, np=1 (~20.5 GiB; ~144-164 tok/s coding).
-  max|256k    : 256K ctx (262144), q4_0/q4_0 KV, MTP=0, ncmoe=0, np=1 (~20.9 GiB; 100% GPU).
-  256k-q8     : 256K ctx (262144), q8_0/q8_0 KV, ncmoe=8 + 1024 MiB MoE cache, np=1 (~20.1 GiB).
-  512k        : 512K ctx (524288), q4_0/q4_0 KV, ncmoe=8 + 1536 MiB MoE cache, np=1 (~20.9 GiB).
-  1m          : 1M ctx  (1048576), q4_0/q4_0 KV, ncmoe=17 + 2048 MiB MoE cache, np=1 (~21.6 GiB).
-  agents      : 256K unified KV, np=4, MTP=0, ncmoe=6 + 1024 MiB cache, b=512 (~20.6 GiB; 4 parallel agents).
-  agents-512k : 512K unified KV, np=4, MTP=0, ncmoe=11 + 1536 MiB cache, b=512 (~21.0 GiB; ~128K avg/agent).
+  auto        : (Default) Inspects live WDDM free VRAM and picks balanced -> max -> safe automatically.
+  safe        : 128K ctx (131072), q4_0/q4_0 KV, --qsa-kv-host, MTP=0, ncmoe=0, np=1 (~19.4 GiB).
+  balanced    : 128K ctx (131072), q4_0/q4_0 KV, --qsa-kv-host, MTP-2, ncmoe=0, np=1 (~19.8 GiB; ~154-164 tok/s coding).
+  max|256k    : 256K ctx (262144), q4_0/q4_0 KV, --qsa-kv-host, MTP=0, ncmoe=0, np=1 (~19.5 GiB; 100% GPU).
+  256k-q8     : 256K ctx (262144), q8_0/q8_0 KV, --qsa-kv-host --idx-type q4_0, ncmoe=0 (~19.8 GiB).
+  512k        : 512K ctx (524288), q4_0/q4_0 KV, --qsa-kv-host, ncmoe=0 (~19.9 GiB).
+  1m          : 1M ctx  (1048576), q4_0/q4_0 KV, --qsa-kv-host, ncmoe=0 (~20.9 GiB; 100% GPU).
+  1m-q8       : 1M ctx  (1048576), q8_0/q8_0 KV, --qsa-kv-host --idx-type q4_0, ncmoe=0 (~20.9 GiB).
+  agents      : 256K unified KV, np=4, --qsa-kv-host, ncmoe=0, b=512 (~19.3 GiB; 322 t/s agg).
+  agents-512k : 512K unified KV, np=4, --qsa-kv-host, ncmoe=0, b=512 (~19.9 GiB; 318 t/s agg).
+  agents-1m   : 1M unified KV, np=4, --qsa-kv-host, ncmoe=0, b=512 (~21.0 GiB; 300 t/s agg).
 #>
 param(
-    [ValidateSet("auto", "safe", "balanced", "max", "256k", "256k-q8", "512k", "1m", "agents", "agents-512k")]
+    [ValidateSet("auto", "safe", "balanced", "max", "256k", "256k-q8", "512k", "1m", "1m-q8", "agents", "agents-512k", "agents-1m")]
     [string]$Profile = "auto",
     [string]$HostAddr = "127.0.0.1",
     [int]$Port = 8080,
@@ -23,6 +25,9 @@ param(
     [int]$Parallel = 0,
     [string]$CacheTypeK = "",
     [string]$CacheTypeV = "",
+    [string]$IdxType = "",
+    [switch]$QsaKvHost,
+    [switch]$NoQsaKvHost,
     [int]$MtpDraftMax = -1,
     [int]$NcMoe = -1,
     [int]$MoeCacheMiB = -1,
@@ -79,15 +84,17 @@ if ($LoopFile) {
 
 $WddmBudgetMiB = 23600.0
 $Profiles = @{
-    "safe"        = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  Np = 1; MinFree = 0     }
-    "balanced"    = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Mtp = 2; NcMoe = 0;  MoeCache = 0;    Batch = 512;  Np = 1; MinFree = 21600 }
-    "max"         = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  Np = 1; MinFree = 22300 }
-    "256k"        = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 0;  MoeCache = 0;    Batch = 512;  Np = 1; MinFree = 22300 }
-    "256k-q8"     = @{ Ctx = 262144;  K = "q8_0"; V = "q8_0"; Mtp = 0; NcMoe = 8;  MoeCache = 1024; Batch = 2048; Np = 1; MinFree = 21400 }
-    "512k"        = @{ Ctx = 524288;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 8;  MoeCache = 1536; Batch = 2048; Np = 1; MinFree = 22000 }
-    "1m"          = @{ Ctx = 1048576; K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 17; MoeCache = 2048; Batch = 2048; Np = 1; MinFree = 22600 }
-    "agents"      = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 6;  MoeCache = 1024; Batch = 512;  Np = 4; MinFree = 21600 }
-    "agents-512k" = @{ Ctx = 524288;  K = "q4_0"; V = "q4_0"; Mtp = 0; NcMoe = 11; MoeCache = 1536; Batch = 512;  Np = 4; MinFree = 22000 }
+    "safe"        = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 512;  Np = 1; MinFree = 0     }
+    "balanced"    = @{ Ctx = 131072;  K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 2; NcMoe = 0; MoeCache = 0; Batch = 512;  Np = 1; MinFree = 20700 }
+    "max"         = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 512;  Np = 1; MinFree = 20400 }
+    "256k"        = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 512;  Np = 1; MinFree = 20400 }
+    "256k-q8"     = @{ Ctx = 262144;  K = "q8_0"; V = "q8_0"; Idx = "q4_0"; KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 2048; Np = 1; MinFree = 20600 }
+    "512k"        = @{ Ctx = 524288;  K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 2048; Np = 1; MinFree = 20900 }
+    "1m"          = @{ Ctx = 1048576; K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 2048; Np = 1; MinFree = 21900 }
+    "1m-q8"       = @{ Ctx = 1048576; K = "q8_0"; V = "q8_0"; Idx = "q4_0"; KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 2048; Np = 1; MinFree = 21900 }
+    "agents"      = @{ Ctx = 262144;  K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 512;  Np = 4; MinFree = 20400 }
+    "agents-512k" = @{ Ctx = 524288;  K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 512;  Np = 4; MinFree = 21000 }
+    "agents-1m"   = @{ Ctx = 1048576; K = "q4_0"; V = "q4_0"; Idx = "";     KvHost = $true; Mtp = 0; NcMoe = 0; MoeCache = 0; Batch = 512;  Np = 4; MinFree = 22000 }
 }
 
 $freeForLlamaMiB = 21000
@@ -126,6 +133,8 @@ $FinalCtx      = if ($CtxSize -gt 0)     { $CtxSize }     else { $pCfg.Ctx }
 $FinalNp       = if ($Parallel -gt 0)    { $Parallel }    else { $pCfg.Np }
 $FinalK        = if ($CacheTypeK)        { $CacheTypeK }  else { $pCfg.K }
 $FinalV        = if ($CacheTypeV)        { $CacheTypeV }  else { $pCfg.V }
+$FinalIdx      = if ($IdxType)           { $IdxType }     else { $pCfg.Idx }
+$FinalKvHost   = if ($NoQsaKvHost)       { $false }       elseif ($QsaKvHost) { $true } else { [bool]$pCfg.KvHost }
 $FinalMtp      = if ($MtpDraftMax -ge 0) { $MtpDraftMax } else { $pCfg.Mtp }
 $FinalNcMoe    = if ($NcMoe -ge 0)       { $NcMoe }       elseif ($AutoLoopNcMoe -ge 0) { $AutoLoopNcMoe } else { $pCfg.NcMoe }
 $FinalMoeCache = if ($MoeCacheMiB -ge 0) { $MoeCacheMiB } else { $pCfg.MoeCache }
@@ -178,6 +187,8 @@ $ArgsList = @(
 )
 
 if ($ActivePle) { $ArgsList += @("--ple", $ActivePle) }
+if ($FinalKvHost) { $ArgsList += @("--qsa-kv-host") }
+if ($FinalIdx) { $ArgsList += @("--idx-type", $FinalIdx) }
 if ($ActiveLoop) {
     $ArgsList += @("--qwen4-loop", $ActiveLoop)
     if ($LoopCd -ne 0.0) {
@@ -206,7 +217,8 @@ $LoopLabel = if ($ActiveLoop) {
     if ($LoopCd -ne 0.0) { "ON(T=$LoopPasses,CD=$LoopCd/$LoopCdRef)" } else { "ON(T=$LoopPasses)" }
 } else { "Off" }
 Write-Host "Starting Qwen4-35B-A3B (RDNA 3 Vulkan) at http://${HostAddr}:${Port}/v1" -ForegroundColor Cyan
-Write-Host "  Profile=$SelectedProfile | Ctx=$FinalCtx | np=$FinalNp | KV=$FinalK/$FinalV | Spec=$SpecLabel | Loop=$LoopLabel | ncmoe=$FinalNcMoe (cache=${FinalMoeCache}MiB) | b=$FinalBatch/$UbatchSize | PLE=$PleLabel | CacheRAM=${FinalCacheRam}MiB" -ForegroundColor DarkGray
+$KvLocLabel = if ($FinalKvHost) { if ($FinalIdx) { "SysMem(idx=$FinalIdx)" } else { "SysMem" } } else { "VRAM" }
+Write-Host "  Profile=$SelectedProfile | Ctx=$FinalCtx | np=$FinalNp | KV=$FinalK/$FinalV[$KvLocLabel] | Spec=$SpecLabel | Loop=$LoopLabel | ncmoe=$FinalNcMoe (cache=${FinalMoeCache}MiB) | b=$FinalBatch/$UbatchSize | PLE=$PleLabel | CacheRAM=${FinalCacheRam}MiB" -ForegroundColor DarkGray
 
 if ($DryRun) {
     Write-Host "[DryRun] $ServerExe $($ArgsList -join ' ')" -ForegroundColor Yellow

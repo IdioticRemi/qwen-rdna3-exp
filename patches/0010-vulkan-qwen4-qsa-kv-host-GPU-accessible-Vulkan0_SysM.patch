@@ -1,0 +1,685 @@
+From 0563c216abe3813f0ed4d4b2bc51e93940808786 Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Sun, 6 Dec 2026 14:15:04 +0100
+Subject: [PATCH 10/11] vulkan(qwen4): --qsa-kv-host GPU-accessible
+ Vulkan0_SysMem sparse QSA KV cache (1M ncmoe=0)
+
+---
+ common/arg.cpp                               |  8 +++
+ common/common.cpp                            |  1 +
+ common/common.h                              |  1 +
+ common/fit.cpp                               | 16 +++++-
+ ggml/include/ggml-vulkan.h                   |  5 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp | 55 ++++++++++++++++++--
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h    |  1 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h     |  4 ++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp         | 39 ++++++++++++--
+ include/llama.h                              |  4 ++
+ src/llama-context.cpp                        |  2 +
+ src/llama-cparams.h                          |  1 +
+ src/llama-kv-cache.cpp                       | 45 +++++++++++++++-
+ src/llama-kv-cache.h                         | 10 +++-
+ src/llama-memory-hybrid-idx.cpp              |  5 +-
+ src/llama-memory-hybrid-idx.h                |  4 +-
+ src/llama-memory-hybrid.cpp                  |  8 ++-
+ src/llama-memory-hybrid.h                    |  4 +-
+ src/llama-model.cpp                          | 16 +++++-
+ src/models/qwen4exp.cpp                      |  6 ++-
+ tools/llama-bench/llama-bench.cpp            |  5 ++
+ 21 files changed, 219 insertions(+), 21 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 70c1c2b..48a44da 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3090,6 +3090,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.qwen4_loop_cd_ref_prev = value == "prev";
+         }
+     ).set_env("LLAMA_ARG_QWEN4_LOOP_CD_REF"));
++    add_opt(common_arg(
++        {"--qsa-kv-host"},
++        "[EXPERIMENTAL] keep the K/V cache of sparse (QSA) attention layers in GPU-accessible system memory\n"
++        "instead of VRAM (Vulkan only); the indexer cache, recurrent states and dense layers stay in VRAM",
++        [](common_params & params) {
++            params.qsa_kv_host = true;
++        }
++    ).set_env("LLAMA_ARG_QSA_KV_HOST"));
+     add_opt(common_arg(
+         {"-mu", "--model-url"}, "MODEL_URL",
+         "model download url (default: unused)",
+diff --git a/common/common.cpp b/common/common.cpp
+index f5cd3d0..831d065 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1783,6 +1783,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+     cparams.qwen4_loop_cd         = params.qwen4_loop_cd;
+     cparams.qwen4_loop_cd_ref_prev = params.qwen4_loop_cd_ref_prev;
++    cparams.qsa_kv_host            = params.qsa_kv_host;
+ 
+     return cparams;
+ }
+diff --git a/common/common.h b/common/common.h
+index 28f08ca..e850b01 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -536,6 +536,7 @@ struct common_params {
+     std::string qwen4_loop_path;
+     float qwen4_loop_cd = 0.0f;
+     bool qwen4_loop_cd_ref_prev = false;
++    bool qsa_kv_host = false; // sparse (QSA) attention K/V in GPU-accessible system memory
+ 
+     std::set<std::string> model_alias;     // model aliases                                                 // NOLINT
+     std::set<std::string> model_tags;      // model tags (informational, not used for routing)              // NOLINT
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 7ab89cc..828b3cf 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -29,6 +29,18 @@ class common_params_fit_exception : public std::runtime_error {
+     using std::runtime_error::runtime_error;
+ };
+ 
++// GPU-accessible system memory (e.g. Vulkan0_SysMem, see --qsa-kv-host) is host RAM, although a GPU device owns the buffer type
++static bool common_buft_is_sysmem(ggml_backend_buffer_type_t buft) {
++    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
++    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++    if (!reg) {
++        return false;
++    }
++    using sysmem_buft_fn_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
++    auto * fn = (sysmem_buft_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_sysmem_buffer_type");
++    return fn && fn(dev) == buft;
++}
++
+ // RAII: send llama logs below min_level to the debug log
+ struct common_fit_log_scope {
+     common_fit_log_scope(ggml_log_level min_level) : min_level(min_level) {
+@@ -88,7 +100,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
+ 
+     for (const auto & [buft, mb] : memory_breakdown) {
+-        if (ggml_backend_buft_is_host(buft)) {
++        if (ggml_backend_buft_is_host(buft) || common_buft_is_sysmem(buft)) {
+             ret.back().mb.model   += mb.model;
+             ret.back().mb.context += mb.context;
+             ret.back().mb.compute += mb.compute;
+@@ -1026,7 +1038,7 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
+     for (const auto & buft_mb : memory_breakdown) {
+         ggml_backend_buffer_type_t          buft = buft_mb.first;
+         const llama_memory_breakdown_data & mb   = buft_mb.second;
+-        if (ggml_backend_buft_is_host(buft)) {
++        if (ggml_backend_buft_is_host(buft) || common_buft_is_sysmem(buft)) {
+             mb_host.model   += mb.model;
+             mb_host.context += mb.context;
+             mb_host.compute += mb.compute;
+diff --git a/ggml/include/ggml-vulkan.h b/ggml/include/ggml-vulkan.h
+index ed5ea5f..f4399f9 100644
+--- a/ggml/include/ggml-vulkan.h
++++ b/ggml/include/ggml-vulkan.h
+@@ -19,6 +19,11 @@ GGML_BACKEND_API void ggml_backend_vk_get_device_description(int device, char *
+ GGML_BACKEND_API void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total);
+ 
+ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num);
++// GPU-accessible system memory (a host-visible, non-DEVICE_LOCAL heap) that the device's shaders use directly.
++// Same buffer interface as ggml_backend_vk_buffer_type, so its tensors never leave the Vulkan backend.
++// Also reachable without linking ggml-vulkan: ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_sysmem_buffer_type")
++// returns a ggml_backend_buffer_type_t (*)(ggml_backend_dev_t).
++GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_sysmem_buffer_type(size_t dev_num);
+ // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
+ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type(void);
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 7a47b46..6c3e789 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -1,5 +1,6 @@
+ #include "ggml-vulkan-common.h"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <mutex>
+@@ -36,13 +37,19 @@ ggml_backend_buffer_type_i ggml_backend_vk_buffer_type_interface = {
+     /* .is_host             = */ NULL,
+ };
+ 
+-static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDeviceMemoryProperties* mem_props, vk::MemoryRequirements* mem_req, vk::MemoryPropertyFlags flags) {
++// excl_flags: memory types with any of these property flags are skipped; excluding eDeviceLocal also skips
++// DEVICE_LOCAL heaps, so a host-visible request cannot land in ReBAR VRAM
++static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDeviceMemoryProperties* mem_props, vk::MemoryRequirements* mem_req, vk::MemoryPropertyFlags flags,
++                                                            vk::MemoryPropertyFlags excl_flags = {}) {
+     std::vector<uint32_t> indices;
+ 
+     for (uint32_t i = 0; i < mem_props->memoryTypeCount; ++i) {
+         vk::MemoryType memory_type = mem_props->memoryTypes[i];
+         if ((mem_req->memoryTypeBits & ((uint64_t)1 << i)) &&
+             (flags & memory_type.propertyFlags) == flags &&
++            !(memory_type.propertyFlags & excl_flags) &&
++            !((excl_flags & vk::MemoryPropertyFlagBits::eDeviceLocal) &&
++              (mem_props->memoryHeaps[memory_type.heapIndex].flags & vk::MemoryHeapFlagBits::eDeviceLocal)) &&
+             mem_props->memoryHeaps[memory_type.heapIndex].size >= mem_req->size) {
+             indices.push_back(i);
+         }
+@@ -51,7 +58,7 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
+ }
+ 
+ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std::initializer_list<vk::MemoryPropertyFlags> & req_flags_list,
+-                                       void *import_ptr = nullptr) {
++                                       void *import_ptr = nullptr, vk::MemoryPropertyFlags excl_flags = {}) {
+     VK_LOG_DEBUG("ggml_vk_create_buffer(" << device->name << ", " << size << ", " << to_string(req_flags_list.begin()[0]) << ", " << to_string(req_flags_list.begin()[req_flags_list.size()-1]) << ")");
+     if (size > device->max_buffer_size) {
+         throw vk::OutOfDeviceMemoryError("Requested buffer size exceeds device buffer size limit");
+@@ -155,7 +162,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
+         for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
+             const auto & req_flags = *it;
+ 
+-            const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags);
++            const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags, excl_flags);
+ 
+             if (memory_type_indices.empty()) {
+                 continue;
+@@ -264,6 +271,48 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
+     return buf;
+ }
+ 
++// GPU-accessible system memory: host-visible + coherent, never DEVICE_LOCAL. On a ReBAR GPU the VRAM heap is host-visible
++// and coherent as well, so DEVICE_LOCAL is explicitly excluded to guarantee the allocation lands in the host heap.
++// Shaders read it over PCIe, so it suits data that is touched sparsely per token (e.g. a sparse-attention KV cache).
++vk_buffer ggml_vk_create_buffer_sysmem(vk_device& device, size_t size) {
++    vk_buffer buf;
++    try {
++        buf = ggml_vk_create_buffer(device, size,
++            {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
++             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent},
++            nullptr, vk::MemoryPropertyFlagBits::eDeviceLocal);
++    } catch (const vk::SystemError& e) {
++        std::cerr << "ggml_vulkan: System memory allocation of size " << size << " failed." << std::endl;
++        std::cerr << "ggml_vulkan: " << e.what() << std::endl;
++        throw e;
++    }
++
++    if (buf->size > 0) {
++        GGML_ASSERT(!(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal));
++
++        // report the chosen memory type once per device
++        static std::atomic<uint32_t> logged_devices {0};
++        const uint32_t bit = 1u << (device->idx % 32);
++        if (!(logged_devices.fetch_or(bit) & bit)) {
++            const vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
++            uint32_t heap_index = UINT32_MAX;
++            for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
++                if (mem_props.memoryTypes[i].propertyFlags == buf->memory_property_flags &&
++                    !(mem_props.memoryHeaps[mem_props.memoryTypes[i].heapIndex].flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
++                    heap_index = mem_props.memoryTypes[i].heapIndex;
++                    break;
++                }
++            }
++            GGML_LOG_INFO("ggml_vulkan: %s_SysMem: allocating from host heap %d (%.2f GiB), memory flags %s\n",
++                device->name.c_str(), heap_index == UINT32_MAX ? -1 : (int) heap_index,
++                heap_index == UINT32_MAX ? 0.0 : mem_props.memoryHeaps[heap_index].size / 1024.0 / 1024.0 / 1024.0,
++                vk::to_string(buf->memory_property_flags).c_str());
++        }
++    }
++
++    return buf;
++}
++
+ void ggml_vk_destroy_buffer(vk_buffer& buf) {
+     if (buf == nullptr) {
+         return;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index ead6e88..06fb959 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -44,6 +44,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
+ // buffers
+ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::MemoryPropertyFlags req_flags, vk::MemoryPropertyFlags fallback_flags = vk::MemoryPropertyFlags(0));
+ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size);
++vk_buffer ggml_vk_create_buffer_sysmem(vk_device& device, size_t size);
+ void ggml_vk_destroy_buffer(vk_buffer& buf);
+ void * ggml_vk_host_malloc(size_t size);
+ void ggml_vk_host_free(void * ptr);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 8355436..6ab1a0e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -328,6 +328,8 @@ typedef std::weak_ptr<vk_buffer_struct> vk_buffer_ref;
+ struct ggml_backend_vk_buffer_type_context {
+     std::string name;
+     vk_device device;
++    // GPU-accessible host (system RAM) memory instead of VRAM, see ggml_backend_vk_sysmem_buffer_type
++    bool sysmem = false;
+ };
+ 
+ struct vk_command_buffer {
+@@ -1110,6 +1112,8 @@ struct vk_device_struct {
+     vk_buffer iq_grid_buf;
+ 
+     ggml_backend_buffer_type buffer_type;
++    // same buffer interface as buffer_type, but the memory is allocated from a non-DEVICE_LOCAL host heap
++    ggml_backend_buffer_type sysmem_buffer_type;
+ 
+     bool disable_fusion;
+     std::atomic<bool> fusion_stats_enabled {false};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 32a1e6a..1c4e697 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5980,6 +5980,13 @@ vk_device ggml_vk_get_device(size_t idx) {
+             /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name, device },
+         };
+ 
++        // same interface (and get_name), so ggml_backend_buffer_is_vk and supports_buft accept it like the VRAM type
++        device->sysmem_buffer_type = {
++            /* .iface    = */ ggml_backend_vk_buffer_type_interface,
++            /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_vk_reg(), idx),
++            /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name + "_SysMem", device, true },
++        };
++
+         device->idx = idx;
+ 
+         device->serialize_submissions = getenv("GGML_VK_SERIALIZE_SUBMISSIONS") != nullptr;
+@@ -15395,6 +15402,11 @@ bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer) {
+     return buffer->buft->iface.get_name == ggml_backend_vk_buffer_type_name;
+ }
+ 
++// a device buffer type of this device: the VRAM type or the GPU-accessible system memory type
++static bool ggml_vk_buft_is_device(ggml_backend_buffer_type_t buft, const vk_device & device) {
++    return buft == &device->buffer_type || buft == &device->sysmem_buffer_type;
++}
++
+ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     VK_LOG_MEMORY("ggml_backend_vk_buffer_free_buffer()");
+     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+@@ -15572,7 +15584,7 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
+ 
+     vk_buffer dev_buffer = nullptr;
+     try {
+-        dev_buffer = ggml_vk_create_buffer_device(ctx->device, size);
++        dev_buffer = ctx->sysmem ? ggml_vk_create_buffer_sysmem(ctx->device, size) : ggml_vk_create_buffer_device(ctx->device, size);
+     } catch (const vk::SystemError& e) {
+         return nullptr;
+     }
+@@ -15608,6 +15620,16 @@ ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num) {
+     return &dev->buffer_type;
+ }
+ 
++ggml_backend_buffer_type_t ggml_backend_vk_sysmem_buffer_type(size_t dev_num) {
++    ggml_vk_instance_init();
++
++    VK_LOG_DEBUG("ggml_backend_vk_sysmem_buffer_type(" << dev_num << ")");
++
++    vk_device dev = ggml_vk_get_device(dev_num);
++
++    return &dev->sysmem_buffer_type;
++}
++
+ static const char * ggml_backend_vk_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
+     return GGML_VK_NAME "_Host";
+ 
+@@ -15706,7 +15728,7 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_2d_async(" << size << ", " << n_copies << ")");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+-    GGML_ASSERT((tensor->buffer->buft == ggml_backend_vk_get_default_buffer_type(backend) || tensor->buffer->buft == ggml_backend_vk_host_buffer_type()) && "unsupported buffer type");
++    GGML_ASSERT((ggml_vk_buft_is_device(tensor->buffer->buft, ctx->device) || tensor->buffer->buft == ggml_backend_vk_host_buffer_type()) && "unsupported buffer type");
+ 
+     if (size == 0) {
+         return;
+@@ -15773,7 +15795,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
+                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+     VK_LOG_DEBUG("ggml_backend_vk_get_tensor_2d_async(" << size << ", " << n_copies << ")");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+-    GGML_ASSERT((tensor->buffer->buft == ggml_backend_vk_get_default_buffer_type(backend) || tensor->buffer->buft == ggml_backend_vk_host_buffer_type()) && "unsupported buffer type");
++    GGML_ASSERT((ggml_vk_buft_is_device(tensor->buffer->buft, ctx->device) || tensor->buffer->buft == ggml_backend_vk_host_buffer_type()) && "unsupported buffer type");
+ 
+     if (size == 0) {
+         return;
+@@ -15869,7 +15891,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
+         return true;
+     }
+ 
+-    if (dst->buffer->buft != ggml_backend_vk_get_default_buffer_type(backend_dst)) {
++    if (!ggml_vk_buft_is_device(dst->buffer->buft, ctx->device)) {
+         return false;
+     }
+ 
+@@ -19175,8 +19197,17 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
+     return devices[device];
+ }
+ 
++// the GPU-accessible system memory buffer type of a Vulkan device, see ggml_backend_vk_sysmem_buffer_type
++static ggml_backend_buffer_type_t ggml_backend_vk_dev_sysmem_buffer_type(ggml_backend_dev_t dev) {
++    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
++    return ggml_backend_vk_sysmem_buffer_type(ctx->device);
++}
++
+ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     UNUSED(reg);
++    if (strcmp(name, "ggml_backend_dev_sysmem_buffer_type") == 0) {
++        return (void *) ggml_backend_vk_dev_sysmem_buffer_type;
++    }
+ #if !defined(_WIN32)
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *) ggml_backend_vk_comm_init;
+diff --git a/include/llama.h b/include/llama.h
+index c0cf8d3..13fed82 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -441,6 +441,10 @@ extern "C" {
+ 
+         float qwen4_loop_cd;          // LoopCD-Hidden extrapolation strength, 0 = disabled
+         bool  qwen4_loop_cd_ref_prev; // select the penultimate pass instead of the first
++
++        // [EXPERIMENTAL] keep the K/V of sparse (QSA) attention layers in GPU-accessible system memory instead of VRAM
++        // requires a backend exposing "ggml_backend_dev_sysmem_buffer_type" (Vulkan), ignored otherwise
++        bool  qsa_kv_host;
+     };
+ 
+     struct llama_model_tensor_override {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a3be662..c9ab2a7 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -357,6 +357,7 @@ llama_context::llama_context(
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+     cparams.qwen4_loop_cd         = params.qwen4_loop_cd;
+     cparams.qwen4_loop_cd_ref_prev = params.qwen4_loop_cd_ref_prev;
++    cparams.qsa_kv_host            = params.qsa_kv_host;
+ 
+     // resolved after flash attention, see resolve_fused_ops()
+     {
+@@ -4501,6 +4502,7 @@ llama_context_params llama_context_default_params() {
+         /*.ctx_other                   =*/ nullptr,
+         /*.qwen4_loop_cd               =*/ 0.0f,
+         /*.qwen4_loop_cd_ref_prev      =*/ false,
++        /*.qsa_kv_host                 =*/ false,
+     };
+ 
+     return result;
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 6bffba0..eb74aaf 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -60,6 +60,7 @@ struct llama_cparams {
+     float  moe_cache_cpu_share;
+     float  qwen4_loop_cd;
+     bool   qwen4_loop_cd_ref_prev;
++    bool   qsa_kv_host;            // sparse (QSA) attention K/V in GPU-accessible system memory
+ 
+     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 80742ed..00e9565 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -58,6 +58,18 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
+     }
+ }
+ 
++// the GPU-accessible system memory buffer type of a device, nullptr if its backend does not provide one
++// resolved through the backend registry, so libllama does not link against a specific backend
++static ggml_backend_buffer_type_t llama_dev_sysmem_buft(ggml_backend_dev_t dev) {
++    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++    if (!reg) {
++        return nullptr;
++    }
++    using sysmem_buft_fn_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
++    auto * fn = (sysmem_buft_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_sysmem_buffer_type");
++    return fn ? fn(dev) : nullptr;
++}
++
+ //
+ // llama_kv_cache
+ //
+@@ -80,7 +92,8 @@ llama_kv_cache::llama_kv_cache(
+     const  layer_reuse_cb & reuse,
+     const  layer_share_cb & share,
+                const char * name_tag,
+-                     bool   is_indexer) :
++                     bool   is_indexer,
++    const layer_filter_cb & filter_host) :
+     model(model), hparams(hparams), v_trans(v_trans),
+     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
+@@ -162,6 +175,8 @@ llama_kv_cache::llama_kv_cache(
+ 
+     const bool is_mla = hparams.is_mla();
+ 
++    uint32_t n_layer_host = 0;
++
+     for (uint32_t il = 0; il < n_layer; il++) {
+         if (!hparams.has_kv(il)) {
+             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
+@@ -218,6 +233,24 @@ llama_kv_cache::llama_kv_cache(
+             buft = ggml_backend_dev_buffer_type(dev);
+ 
+             dev_name = ggml_backend_dev_name(dev);
++
++            // the layer reads its K/V sparsely: keep them in GPU-accessible system memory instead of VRAM
++            if (filter_host && filter_host(il)) {
++                ggml_backend_buffer_type_t buft_host = llama_dev_sysmem_buft(dev);
++                if (buft_host) {
++                    buft_host_to_dev[buft_host] = buft;
++                    buft     = buft_host;
++                    dev_name = ggml_backend_buft_name(buft_host);
++                    n_layer_host++;
++                } else {
++                    static bool warned = false;
++                    if (!warned) {
++                        LLAMA_LOG_WARN("%s: device %s has no GPU-accessible system memory buffer type, keeping the K/V in device memory\n",
++                                __func__, ggml_backend_dev_name(dev));
++                        warned = true;
++                    }
++                }
++            }
+         }
+ 
+         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
+@@ -273,6 +306,10 @@ llama_kv_cache::llama_kv_cache(
+         }
+     }
+ 
++    if (n_layer_host > 0) {
++        LLAMA_LOG_INFO("%s: %u layers keep their K/V in GPU-accessible system memory\n", __func__, n_layer_host);
++    }
++
+     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
+     for (auto & [buft, ctx] : ctx_map) {
+         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+@@ -387,7 +424,11 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
+                 continue;
+             }
+ 
+-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
++            auto buft = ggml_backend_buffer_get_type(cache->buffer);
++            // every token reads the matrices: keep them in VRAM when the K/V live in system memory
++            if (const auto it = buft_host_to_dev.find(buft); it != buft_host_to_dev.end()) {
++                buft = it->second;
++            }
+             auto & ctx = ctx_map[buft];
+             if (!ctx) {
+                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index acff46e..f543e02 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -5,6 +5,7 @@
+ #include "llama-kv-cells.h"
+ #include "llama-memory.h"
+ 
++#include <map>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -116,7 +117,10 @@ public:
+         // a model can hold more than one cache, so the tensor names have to stay unique
+                  const char *   name_tag = "",
+         // lightning indexer keys are rotated with the indexer RoPE parameters
+-                       bool   is_indexer = false);
++                       bool   is_indexer = false,
++        // offloaded layers that keep their K/V in the device's GPU-accessible system memory instead of VRAM
++        // (the backend must expose "ggml_backend_dev_sysmem_buffer_type"), nullptr for none
++        const layer_filter_cb & filter_host = nullptr);
+ 
+     ~llama_kv_cache() = default;
+ 
+@@ -318,6 +322,10 @@ private:
+     // keep constants separate from mutable KV buffers
+     llama_memory_bufs attn_rot_bufs;
+ 
++    // system memory K/V buffer type -> the VRAM buffer type of the same device, so that constants such as the
++    // rotation matrices stay in VRAM when the K/V are placed in system memory (see filter_host)
++    std::map<ggml_backend_buffer_type_t, ggml_backend_buffer_type_t> buft_host_to_dev;
++
+     void init_rotation(const char * name_tag);
+ 
+     // env: LLAMA_KV_CACHE_DEBUG
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3866d59..a42d67d 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -39,14 +39,15 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+                             /* layer filters */
+     const layer_filter_cb & filter_attn,
+     const layer_filter_cb & filter_recr,
+-    const layer_filter_cb & filter_idx) :
++    const layer_filter_cb & filter_idx,
++    const layer_filter_cb & filter_attn_host) :
+     llama_memory_hybrid(
+         model,
+         no_alloc,
+         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
+         type_r, type_s, rs_size,
+         n_seq_max, n_rs_seq, rs_replay, offload, unified,
+-        filter_attn, filter_recr),
++        filter_attn, filter_recr, filter_attn_host),
+     hparams_idx(model.hparams),
+     mem_idx(filter_idx == nullptr ? nullptr : [&] {
+         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index ebd082a..09610bb 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -40,7 +40,9 @@ public:
+     const layer_filter_cb & filter_attn,
+     const layer_filter_cb & filter_recr,
+                             /* the indexer cache exists only if this is given */
+-    const layer_filter_cb & filter_idx);
++    const layer_filter_cb & filter_idx,
++                            /* attention layers with K/V in GPU-accessible system memory, the indexer cache stays on device */
++    const layer_filter_cb & filter_attn_host = nullptr);
+ 
+     // Defined out of line because kpool_layout is incomplete here.
+     ~llama_memory_hybrid_idx();
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index a93e256..b24e7d0 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -30,7 +30,8 @@ llama_memory_hybrid::llama_memory_hybrid(
+                      bool   unified,
+                             /* layer filters */
+     const layer_filter_cb & filter_attn,
+-    const layer_filter_cb & filter_recr) :
++    const layer_filter_cb & filter_recr,
++    const layer_filter_cb & filter_attn_host) :
+     hparams(model.hparams),
+     mem_attn(new llama_kv_cache(
+         model,
+@@ -50,7 +51,10 @@ llama_memory_hybrid::llama_memory_hybrid(
+             [&](int32_t il) { return !hparams.is_recr(il); }
+             : filter_attn,
+         nullptr,
+-        nullptr
++        nullptr,
++        "",
++        false,
++        filter_attn_host
+     )),
+     mem_recr(new llama_memory_recurrent(
+         model,
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index b4df21f..e35335c 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -40,7 +40,9 @@ public:
+                      bool   unified,
+                             /* layer filters */
+     const layer_filter_cb & filter_attn = nullptr,
+-    const layer_filter_cb & filter_recr = nullptr);
++    const layer_filter_cb & filter_recr = nullptr,
++                            /* attention layers with K/V in GPU-accessible system memory */
++    const layer_filter_cb & filter_attn_host = nullptr);
+ 
+     ~llama_memory_hybrid() = default;
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 407b4f8..06b6ac6 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3487,6 +3487,19 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* filter_attn       */ std::move(filter_attn),
+                             /* filter_recr       */ std::move(filter_recr));
+                     } else if (needs_mem_idx) {
++                        // --qsa-kv-host: the QSA layers attend to only the indexer-selected cells, so their K/V can live in
++                        // GPU-accessible system memory. Dense attention layers, the indexer cache, the recurrent states and the
++                        // rotation matrices stay in VRAM.
++                        llama_memory_hybrid::layer_filter_cb filter_attn_host = nullptr;
++                        if (arch == LLM_ARCH_QWEN4EXP && cparams.qsa_kv_host && cparams.offload_kqv && filter_idx) {
++                            filter_attn_host = [&](uint32_t il) { return hparams.dsv4_compress_ratios[il] > 0; };
++                            if (!cparams.flash_attn && !cparams.auto_fa) {
++                                LLAMA_LOG_WARN("%s: --qsa-kv-host without flash attention attends to the whole system-memory cache, use -fa on\n", __func__);
++                            }
++                        } else if (cparams.qsa_kv_host) {
++                            LLAMA_LOG_WARN("%s: --qsa-kv-host needs a Qwen4Exp QSA model with an offloaded KV cache, ignored\n", __func__);
++                        }
++
+                         // sparse attention over a per-token indexer cache, in its own memory type
+                         res = new llama_memory_hybrid_idx(
+                             /* model             */ *this,
+@@ -3507,7 +3520,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* unified           */ cparams.kv_unified,
+                             /* filter_attn       */ std::move(filter_attn),
+                             /* filter_recr       */ std::move(filter_recr),
+-                            /* filter_idx        */ std::move(filter_idx));
++                            /* filter_idx        */ std::move(filter_idx),
++                            /* filter_attn_host  */ std::move(filter_attn_host));
+                     } else {
+                         res = new llama_memory_hybrid(
+                             /* model             */ *this,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 137ff47..c848758 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1105,8 +1105,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+         static const bool cells_disabled = getenv("LLAMA_QSA_CELLS_DISABLE") != nullptr;
+         const int64_t n_sel = inp_kpool->n_sel;
+         const int64_t min_ratio = n_tokens > 8 ? 3 : 4;
+-        if (!cells_disabled && cparams.flash_attn && !cparams.auto_fa &&
+-                inp_kpool->n_kv >= std::max<int64_t>(4096, min_ratio*n_sel)) {
++        // with --qsa-kv-host the K/V sit in system memory, where a dense pass streams the whole cache over PCIe,
++        // so the cell list is used as soon as it drops any cell
++        const int64_t min_kv = cparams.qsa_kv_host ? n_sel + 1 : std::max<int64_t>(4096, min_ratio*n_sel);
++        if (!cells_disabled && cparams.flash_attn && !cparams.auto_fa && inp_kpool->n_kv >= min_kv) {
+             ggml_tensor * cells = ggml_top_k_cells(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                     inp_kpool->n_kv, n_sel); // [n_sel, n_tokens]
+             res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, cells, il});
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index 981599d..29de77f 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -1287,6 +1287,11 @@ struct cmd_params_instance {
+         cparams.op_offload      = !no_op_offload;
+         cparams.swa_full        = false;
+ 
++        // [EXPERIMENTAL] --qsa-kv-host has no llama-bench flag, it follows the environment of the other tools
++        if (const char * qsa_kv_host = getenv("LLAMA_ARG_QSA_KV_HOST")) {
++            cparams.qsa_kv_host = common_arg_utils::is_truthy(qsa_kv_host);
++        }
++
+         return cparams;
+     }
+ };
+-- 
+2.56.0.windows.4
+

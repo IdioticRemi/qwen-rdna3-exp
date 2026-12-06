@@ -1,7 +1,7 @@
 From 556a3c1321234812bece9f7a2f340a38bd38681e Mon Sep 17 00:00:00 2001
 From: zefoks <github.sandpit974@passmail.com>
 Date: Sat, 5 Dec 2026 14:41:25 +0100
-Subject: [PATCH 8/9] qwen4exp: backport upstream MTP nextn.hnorm full-width
+Subject: [PATCH 08/11] qwen4exp: backport upstream MTP nextn.hnorm full-width
  RMSNorm (#33778) and 2D mtp_eh_proj (#33702)
 
 ---
