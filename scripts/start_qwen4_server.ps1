@@ -28,6 +28,7 @@ param(
     [string]$IdxType = "",
     [switch]$QsaKvHost,
     [switch]$NoQsaKvHost,
+    [switch]$GpuTokenEmbd,
     [int]$MtpDraftMax = -1,
     [int]$NcMoe = -1,
     [int]$MoeCacheMiB = -1,
@@ -185,7 +186,7 @@ $env:DISABLE_VK_LAYER_VALVE_steam_overlay_1 = "1"
 $env:DISABLE_VK_LAYER_VALVE_steam_fossilize_1 = "1"
 $env:EOS_OVERLAY_DISABLE = "1"
 
-$OtValue = if ($Dmtp -or ($FinalMtp -eq 1)) { "per_layer_token_embd=CPU,^token_embd\.weight$=Vulkan0" } else { "per_layer_token_embd=CPU" }
+$OtValue = if ($GpuTokenEmbd -or $Dmtp -or ($FinalMtp -eq 1)) { "per_layer_token_embd=CPU,^token_embd\.weight$=Vulkan0" } else { "per_layer_token_embd=CPU" }
 
 $ArgsList = @(
     "-m", $ModelPath,

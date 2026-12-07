@@ -48,6 +48,7 @@ param(
     [string]$IdxType = "",
     [switch]$QsaKvHost,
     [switch]$NoQsaKvHost,
+    [switch]$GpuTokenEmbd,
     [int]$MtpDraftMax = -1,
     [int]$NcMoe = -1,
     [int]$MoeCacheMiB = -1,
@@ -199,7 +200,7 @@ $WddmBudgetMiB = 23600.0
 $ModelCoreMiB  = 18656.0  # Measured Vulkan0 model buffer size for UD-IQ4_XS (ncmoe=0)
 $ExpertLayerMiB = 416.0   # 136 + 136 (IQ4_XS gate/up) + 144 (Q4_K down)
 
-function Get-EstServerMiB([int]$ctx, [string]$ctk, [string]$ctv, [int]$mtp, [int]$ncmoe, [int]$moeCache, [int]$ub, [bool]$useDf2, [int]$loopT = 1, [int]$np = 1, [bool]$kvHost = $false, [string]$idxT = "", [bool]$useDmtp = $false) {
+function Get-EstServerMiB([int]$ctx, [string]$ctk, [string]$ctv, [int]$mtp, [int]$ncmoe, [int]$moeCache, [int]$ub, [bool]$useDf2, [int]$loopT = 1, [int]$np = 1, [bool]$kvHost = $false, [string]$idxT = "", [bool]$useDmtp = $false, [bool]$gpuEmbd = $false) {
     # 10 physical QSA layers (+4 virtual QSA layers per extra loop pass) x 2 KV heads x 256 head_dim
     # Indexer cache: 10 physical (+4/extra pass) QSA layers x 256 elems/tok at idxT (defaults to ctk)
     $kBpe   = Get-KvBytesPerElem $ctk
@@ -220,7 +221,8 @@ function Get-EstServerMiB([int]$ctx, [string]$ctk, [string]$ctv, [int]$mtp, [int
     $weightsMiB = $ModelCoreMiB - ($ncmoe * $ExpertLayerMiB) + $moeCache + $loopWeightsMiB
     $mtpKvBase  = ($ctx * (5120.0 * ($kBpe + $vBpe) + 2560.0 * $iBpe)) / 1MB
     $specMiB = if ($useDmtp) { 1650.0 } elseif ($useDf2) { 940.0 } elseif ($mtp -gt 0) { 880.0 + ($(if ($kvHost) { $idxKvMiB * 0.10 } else { $mtpKvBase * 0.10 })) } else { 0.0 }
-    return [math]::Round($weightsMiB + $kvBaseVram + $rsMiB + $computeMiB + $specMiB + 220.0, 0)
+    $embdMiB = if ($gpuEmbd -and -not $useDmtp -and $mtp -ne 1) { 333.0 } else { 0.0 }
+    return [math]::Round($weightsMiB + $kvBaseVram + $rsMiB + $computeMiB + $specMiB + $embdMiB + 220.0, 0)
 }
 
 $Profiles = @{
@@ -341,7 +343,7 @@ if ($DFlash2) {
     $FinalMtp = 0
 }
 
-$EstServerMiB = Get-EstServerMiB $FinalCtx $FinalK $FinalV $FinalMtp $FinalNcMoe $FinalMoeCache $UbatchSize ([bool]$DFlash2) $LoopPasses $FinalNp $FinalKvHost $FinalIdx ([bool]$Dmtp)
+$EstServerMiB = Get-EstServerMiB $FinalCtx $FinalK $FinalV $FinalMtp $FinalNcMoe $FinalMoeCache $UbatchSize ([bool]$DFlash2) $LoopPasses $FinalNp $FinalKvHost $FinalIdx ([bool]$Dmtp) ([bool]$GpuTokenEmbd)
 
 if ($vramChecked) {
     $headroomMiB = [math]::Round($freeForLlamaMiB - $EstServerMiB, 0)
@@ -379,7 +381,7 @@ $env:DISABLE_VK_LAYER_VALVE_steam_overlay_1 = "1"
 $env:DISABLE_VK_LAYER_VALVE_steam_fossilize_1 = "1"
 $env:EOS_OVERLAY_DISABLE = "1"
 
-$OtValue = if ($Dmtp -or ($FinalMtp -eq 1)) { "per_layer_token_embd=CPU,^token_embd\.weight$=Vulkan0" } else { "per_layer_token_embd=CPU" }
+$OtValue = if ($GpuTokenEmbd -or $Dmtp -or ($FinalMtp -eq 1)) { "per_layer_token_embd=CPU,^token_embd\.weight$=Vulkan0" } else { "per_layer_token_embd=CPU" }
 
 $ArgsList = @(
     "-m", $ModelPath,
