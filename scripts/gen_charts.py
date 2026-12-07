@@ -84,7 +84,7 @@ def build_benchmark_showcase() -> str:
 
   <!-- Header -->
   <text x="36" y="48" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="25" font-weight="700" letter-spacing="-0.3">Qwen4-35B-A3B · AMD RX 7900 XTX (RDNA 3 Vulkan)</text>
-  <text x="36" y="72" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13">Patches 0001–0027 · UD-IQ4_XS + Q8_0 PLE · *Dec 7 Official MTP Weights (3.07 acc) + Fast MTP-3 + CM1 Prefill · 0.0000% PPL</text>
+  <text x="36" y="72" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13">Patches 0001–0028 · UD-IQ4_XS + Q8_0 PLE · *Dec 7 Official MTP Weights + Compact QSA Idx (-2.1 GiB) + Fast MTP-3 · 0.0000% PPL</text>
   <rect x="980" y="25" width="224" height="34" rx="17" fill="#0c223d" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="1.2"/>
   <text x="1092" y="47" text-anchor="middle" fill="#7dd3fc" font-family="Consolas, monospace" font-size="12.5" font-weight="700">1,168 dispatches/tok (-660)</text>
 ''']
@@ -93,8 +93,8 @@ def build_benchmark_showcase() -> str:
     kpis = [
         ("53K / 1M PREFILL", "3,272 / 2,802", "0027 ub=1024 (1.74×) · 1M q4 2.44×", "#38bdf8", "#0c253d"),
         ("1M DECODE (q4 / Q8)", "120.2 / 118.4", "2.42× pre-0005 · Q8 = 98.5% of q4!", "#34d399", "#062a20"),
-        ("BUILT-IN MTP-3* (0 VRAM)", "219.8 / 286.2", "0026: 220 t=1 · 214 f0 · 225 @ 53K!", "#fb923c", "#30170a"),
-        ("D-MTP & NGRAM+MTP3*", "395.5 / 568.1", "D-MTP n=7 395.5 · Ngram+MTP3* 568!", "#c084fc", "#23103a"),
+        ("WORK 512K LOOP T=3 (2×)", "159.1 / 117.2", "0028: +45% 2s / +52% 1s · 20.7 GiB!", "#fb923c", "#30170a"),
+        ("MTP-3* / D-MTP / NGRAM", "286 / 396 / 568", "MTP-3* 220 t=1 · D-MTP 396 · Ngram 568", "#c084fc", "#23103a"),
     ]
     kx = 36
     kw = 278
@@ -121,7 +121,7 @@ def build_benchmark_showcase() -> str:
     parts.append(f'''  <rect x="{px+22}" y="{py+64}" width="12" height="7" rx="2" fill="#475569"/>
   <text x="{px+39}" y="{py+71}" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Stock / Pre-0005</text>
   <rect x="{px+142}" y="{py+64}" width="12" height="7" rx="2" fill="url(#gCyan)"/>
-  <text x="{px+159}" y="{py+71}" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0027)</text>''')
+  <text x="{px+159}" y="{py+71}" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0028)</text>''')
 
     # Prefill gridlines: bar_x = px+186, max_w = 246 (for 3500 tok/s)
     pbar_x = px + 186
@@ -165,7 +165,7 @@ def build_benchmark_showcase() -> str:
     parts.append(f'''  <rect x="{dx+22}" y="{dy+64}" width="12" height="7" rx="2" fill="#475569"/>
   <text x="{dx+39}" y="{dy+71}" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Stock / Pre-0005</text>
   <rect x="{dx+142}" y="{dy+64}" width="12" height="7" rx="2" fill="url(#gOrange)"/>
-  <text x="{dx+159}" y="{dy+71}" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0027)</text>''')
+  <text x="{dx+159}" y="{dy+71}" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0028)</text>''')
 
     dbar_x = dx + 186
     dmax_w = 240.0
@@ -201,7 +201,7 @@ def build_benchmark_showcase() -> str:
 
 
 def build_optimization_trajectory() -> str:
-    W, H = 1240, 1476
+    W, H = 1240, 1534
 
     parts = [f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}">
   <defs>
@@ -239,7 +239,7 @@ def build_optimization_trajectory() -> str:
   <rect x="1" y="1" width="{W-2}" height="{H-2}" rx="17" fill="none" stroke="#1e293b" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="36" y="46" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="23" font-weight="700" letter-spacing="-0.3">Patch-by-Patch Optimization Trajectory (Stock 0570c97 → Patch 0027)</text>
+  <text x="36" y="46" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="23" font-weight="700" letter-spacing="-0.3">Patch-by-Patch Optimization Trajectory (Stock 0570c97 → Patch 0028)</text>
   <text x="36" y="68" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="12.5">RX 7900 XTX (gfx1100, Vulkan, Windows 11) · Qwen4-35B-A3B UD-IQ4_XS · *Dec 7 Official MTP Weights Marked Separately · 0.0000% PPL &amp; 0 Spills</text>
 ''']
 
@@ -423,12 +423,12 @@ def build_optimization_trajectory() -> str:
     # =========================================================================
     # PANEL 3 (BOTTOM FULL WIDTH): WHAT EACH PATCH GAINED + DISPATCH COLLAPSE
     # =========================================================================
-    p3x, p3y, p3w, p3h = 36, 450, 1168, 1004
+    p3x, p3y, p3w, p3h = 36, 450, 1168, 1062
     parts.append(f'''
   <!-- PANEL 3: WHAT EACH PATCH GAINED + DISPATCH COLLAPSE -->
   <rect x="{p3x}" y="{p3y}" width="{p3w}" height="{p3h}" rx="14" fill="url(#cardGrad)" stroke="#1e293b" stroke-width="1.2"/>
   <text x="{p3x+22}" y="{p3y+31}" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="15.5" font-weight="700">3. What Each Patch Gained — Attribution Breakdown &amp; Dispatch Collapse</text>
-  <text x="{p3x+22}" y="{p3y+50}" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Grouped only where tightly coupled (0001–11); individual per-patch gains shown for every recent optimization (0012 → 0027 + *Dec 7 MTP Weights)</text>''')
+  <text x="{p3x+22}" y="{p3y+50}" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Grouped only where tightly coupled (0001–11); individual per-patch gains shown for every recent optimization (0012 → 0028 + *Dec 7 MTP Weights)</text>''')
 
     # 2 columns of crisp patch cards (6 left = 0001..0011, 7 right = 0012..0018)
     left_cards = [
@@ -457,6 +457,7 @@ def build_optimization_trajectory() -> str:
         ("0025", "Multi-Token N=2..8 HC_PRE+HC_POST", "395.5 D-MTP · 198.5 MTP3*", "#34d399", "#052e16", "Dual T=1 210.8 (+3.5%), Dual Loop3 117.0 (+3.5%), 49 RGA 0-spill!"),
         ("0026", "Fast GPU MTP-2..4 + 32K Shortlist", "219.8 t=1 · 286 edit · 225@53K!", "#c084fc", "#2e1065", "GPU ctx_dft rows + 32K SL + Ngram+MTP3* 568 edit + multi-stream Loop split"),
         ("0027", "RDNA 3 W32 CM1 Prefill (Q5+Q8LM)", "3,272 pp @ 53K (+1.65%!)", "#38bdf8", "#082f49", "Q8_0 low-M (-19.6%) + Q5_K (-7.0%) W32 CM1: 0 spills, 2,865/3,272 @ 53K"),
+        ("0028", "Compact QSA Idx + Lean MTP ctx_dft", "-2.6 GiB · Work +45–111%!", "#fb923c", "#431407", "Raw idx->SysMem, 1/8 compact kpool (2448→306 MiB): Work 512K 2× Loop T=3 159 t/s!"),
     ]
 
     # Render Left Column (Foundations 0001..0011) + Dispatch Collapse Mini-Bar at bottom-left
@@ -490,7 +491,7 @@ def build_optimization_trajectory() -> str:
     <text x="14" y="61" fill="#38bdf8" font-family="Consolas, monospace" font-size="11.0">-MtpDraftMax 3*     : 0026 Fast MTP-3 + 32K → 220 t=1 / 214 f0 / 286 edit</text>
     <text x="14" y="80" fill="#fb923c" font-family="Consolas, monospace" font-size="11.0">ngram-mod,draft-mtp*: 0026 + 32K SL (n=3)   → 219 t=1 / 568 edit (289/289)</text>
     <text x="14" y="99" fill="#34d399" font-family="Consolas, monospace" font-size="11.0">-Dmtp -DmtpDraftMax 7: D-MTP + 16K + N=8    → 395.5 edit (20.6 GiB VRAM)</text>
-    <text x="14" y="118" fill="#f472b6" font-family="Consolas, monospace" font-size="11.0">start_qwen4_work    : 512K Q8 KV+Idx, 2× Loop v3 → 116-117 agg / 22.0 GiB</text>
+    <text x="14" y="118" fill="#f472b6" font-family="Consolas, monospace" font-size="11.0">start_qwen4_work*   : 512K Q8+Idx, 2× Loop T=3+MTP3 → 159 2s / 117 1s (20.7G!)</text>
     <text x="14" y="137" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.4">53K Sparse Needle + MTP-3* (0026): 224.7 tok/s decode · 3,272 pp (ub=1024)</text>
   </g>''')
 
@@ -501,12 +502,12 @@ def build_optimization_trajectory() -> str:
     <text x="14" y="21" fill="#fcd34d" font-family="Segoe UI, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.4">*MODEL WEIGHTS NOTE: DEC 7 OFFICIAL QWEN4 MTP UPDATE (e45bb95)</text>
     <text x="14" y="40" fill="#fde68a" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">Grafted via Unsloth MTP/graft_mtp.py (0.59 GB blk.40, SHA-256 verified).</text>
     <text x="14" y="57" fill="#d6c592" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Raises MTP-3 acceptance 87/49/16% → 85/68/54% (mean 2.51 → 3.07 tok/step).</text>
-    <text x="14" y="73" fill="#d6c592" font-family="Segoe UI, Arial, sans-serif" font-size="10.2">Kept separate from code gains: 0024/0025/0026/0027 A/Bs ran on identical weights!</text>
+    <text x="14" y="73" fill="#d6c592" font-family="Segoe UI, Arial, sans-serif" font-size="10.2">Kept separate from code gains: 0024–0028 A/Bs ran on identical weights!</text>
   </g>''')
 
-    # Render Right Column (Individual Recent Patches 0012..0027)
+    # Render Right Column (Individual Recent Patches 0012..0028)
     rx, ry0, rw, rh = p3x + 592, p3y + 82, 554, 51
-    parts.append(f'  <text x="{rx}" y="{ry0-6}" fill="#7dd3fc" font-family="Segoe UI, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.6">INDIVIDUAL KERNEL, SPECULATIVE &amp; LOOP PATCHES (0012 → 0027)</text>')
+    parts.append(f'  <text x="{rx}" y="{ry0-6}" fill="#7dd3fc" font-family="Segoe UI, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.6">INDIVIDUAL KERNEL, SPECULATIVE &amp; LOOP PATCHES (0012 → 0028)</text>')
     for idx, (pid, title, gain, fg, bgp, desc) in enumerate(right_cards):
         cy = ry0 + 4 + idx * (rh + 6)
         parts.append(f'''  <g transform="translate({rx}, {cy})">

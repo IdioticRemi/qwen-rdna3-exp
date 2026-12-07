@@ -211,7 +211,8 @@ function Get-EstServerMiB([int]$ctx, [string]$ctk, [string]$ctv, [int]$mtp, [int
     $extraSlots  = [math]::Max(0, $np - 1)
     $kvLayerMult = 1.0 + (0.4 * $extraPasses)
     $attnKvMiB = if ($kvHost) { 0.0 } else { (($ctx * (5120.0 * ($kBpe + $vBpe))) / 1MB) * $kvLayerMult }
-    $idxKvMiB  = (($ctx * (2560.0 * $iBpe)) / 1MB) * $kvLayerMult
+    # Patch 0028: with --qsa-kv-host, raw indexer keys live in SysMem and pooled keys are compact (1/8 size) in VRAM
+    $idxKvMiB  = if ($kvHost) { (($ctx * (320.0 * $iBpe)) / 1MB) * $kvLayerMult } else { (($ctx * (2560.0 * $iBpe)) / 1MB) * $kvLayerMult }
     $kvBaseVram = $attnKvMiB + $idxKvMiB
     # Post-Patch-0011 kpool reserve fix: extra -np slot adds only ~52 MiB GDN state at T=1 (~100 MiB at T=3)
     $rsMiB = 63.0 + (24.0 * $extraPasses) + ($extraSlots * (52.0 + 24.0 * $extraPasses))
@@ -220,7 +221,7 @@ function Get-EstServerMiB([int]$ctx, [string]$ctk, [string]$ctv, [int]$mtp, [int
     $computeMiB = 260.0 + ($ctx * ($ub / 512.0) * 0.68 / 1024.0)
     $weightsMiB = $ModelCoreMiB - ($ncmoe * $ExpertLayerMiB) + $moeCache + $loopWeightsMiB
     $mtpKvBase  = ($ctx * (5120.0 * ($kBpe + $vBpe) + 2560.0 * $iBpe)) / 1MB
-    $specMiB = if ($useDmtp) { 1650.0 } elseif ($useDf2) { 940.0 } elseif ($mtp -gt 0) { 880.0 + ($(if ($kvHost) { $idxKvMiB * 0.10 } else { $mtpKvBase * 0.10 })) } else { 0.0 }
+    $specMiB = if ($useDmtp) { 1650.0 } elseif ($useDf2) { 940.0 } elseif ($mtp -eq 1) { 350.0 } elseif ($mtp -gt 1) { 850.0 + ($(if ($kvHost) { $idxKvMiB * 0.06 } else { $mtpKvBase * 0.10 })) } else { 0.0 }
     $embdMiB = if ($gpuEmbd -and -not $useDmtp -and $mtp -ne 1) { 333.0 } else { 0.0 }
     return [math]::Round($weightsMiB + $kvBaseVram + $rsMiB + $computeMiB + $specMiB + $embdMiB + 220.0, 0)
 }
@@ -456,11 +457,14 @@ if ($Dmtp) {
         "--spec-draft-p-min", "0"
     )
 } elseif ($FinalMtp -gt 0) {
+    $dftK = if ($FinalMtp -gt 1) { "q4_0" } else { $FinalK }
+    $dftV = if ($FinalMtp -gt 1) { "q4_0" } else { $FinalV }
     $ArgsList += @(
         "--spec-type", "draft-mtp",
         "--spec-draft-n-max", "$FinalMtp",
-        "-ctkd", $FinalK,
-        "-ctvd", $FinalV
+        "--spec-draft-p-min", "0",
+        "-ctkd", $dftK,
+        "-ctvd", $dftV
     )
 }
 

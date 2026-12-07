@@ -41,7 +41,7 @@
 
   <!-- Header -->
   <text x="36" y="48" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="25" font-weight="700" letter-spacing="-0.3">Qwen4-35B-A3B · AMD RX 7900 XTX (RDNA 3 Vulkan)</text>
-  <text x="36" y="72" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13">Patches 0001–0027 · UD-IQ4_XS + Q8_0 PLE · *Dec 7 Official MTP Weights (3.07 acc) + Fast MTP-3 + CM1 Prefill · 0.0000% PPL</text>
+  <text x="36" y="72" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13">Patches 0001–0028 · UD-IQ4_XS + Q8_0 PLE · *Dec 7 Official MTP Weights + Compact QSA Idx (-2.1 GiB) + Fast MTP-3 · 0.0000% PPL</text>
   <rect x="980" y="25" width="224" height="34" rx="17" fill="#0c223d" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="1.2"/>
   <text x="1092" y="47" text-anchor="middle" fill="#7dd3fc" font-family="Consolas, monospace" font-size="12.5" font-weight="700">1,168 dispatches/tok (-660)</text>
 
@@ -62,16 +62,16 @@
   <g transform="translate(629.3, 94)">
     <rect width="278" height="86" rx="12" fill="url(#cardBg)" stroke="#1e293b" stroke-width="1.2"/>
     <rect x="0" y="0" width="4" height="86" rx="2" fill="#fb923c"/>
-    <text x="18" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.5">BUILT-IN MTP-3* (0 VRAM)</text>
-    <text x="18" y="57" fill="#fb923c" font-family="Consolas, monospace" font-size="26" font-weight="700">219.8 / 286.2</text>
-    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">0026: 220 t=1 · 214 f0 · 225 @ 53K!</text>
+    <text x="18" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.5">WORK 512K LOOP T=3 (2×)</text>
+    <text x="18" y="57" fill="#fb923c" font-family="Consolas, monospace" font-size="26" font-weight="700">159.1 / 117.2</text>
+    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">0028: +45% 2s / +52% 1s · 20.7 GiB!</text>
   </g>
   <g transform="translate(926.0, 94)">
     <rect width="278" height="86" rx="12" fill="url(#cardBg)" stroke="#1e293b" stroke-width="1.2"/>
     <rect x="0" y="0" width="4" height="86" rx="2" fill="#c084fc"/>
-    <text x="18" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.5">D-MTP &amp; NGRAM+MTP3*</text>
-    <text x="18" y="57" fill="#c084fc" font-family="Consolas, monospace" font-size="26" font-weight="700">395.5 / 568.1</text>
-    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">D-MTP n=7 395.5 · Ngram+MTP3* 568!</text>
+    <text x="18" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.5">MTP-3* / D-MTP / NGRAM</text>
+    <text x="18" y="57" fill="#c084fc" font-family="Consolas, monospace" font-size="26" font-weight="700">286 / 396 / 568</text>
+    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">MTP-3* 220 t=1 · D-MTP 396 · Ngram 568</text>
   </g>
 
   <!-- Left Panel: Prompt Prefill (First!) -->
@@ -81,7 +81,7 @@
   <rect x="58" y="264" width="12" height="7" rx="2" fill="#475569"/>
   <text x="75" y="271" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Stock / Pre-0005</text>
   <rect x="178" y="264" width="12" height="7" rx="2" fill="url(#gCyan)"/>
-  <text x="195" y="271" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0027)</text>
+  <text x="195" y="271" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0028)</text>
   <line x1="222.0" y1="282" x2="222.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
   <text x="222.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">0</text>
   <line x1="292.3" y1="282" x2="292.3" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
@@ -138,7 +138,7 @@
   <rect x="652" y="264" width="12" height="7" rx="2" fill="#475569"/>
   <text x="669" y="271" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Stock / Pre-0005</text>
   <rect x="772" y="264" width="12" height="7" rx="2" fill="url(#gOrange)"/>
-  <text x="789" y="271" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0027)</text>
+  <text x="789" y="271" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0028)</text>
   <line x1="816.0" y1="282" x2="816.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
   <text x="816.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">0</text>
   <line x1="876.0" y1="282" x2="876.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>

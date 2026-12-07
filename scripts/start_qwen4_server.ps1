@@ -232,7 +232,9 @@ if ($Dmtp) {
 } elseif ($DFlash2) {
     $ArgsList += @("-md", $DefaultDFlash2, "-ngld", "999", "--spec-type", "draft-dflash2", "--spec-draft-n-max", "$DFlashDraftMax", "--spec-draft-p-min", "0")
 } elseif ($FinalMtp -gt 0) {
-    $ArgsList += @("--spec-type", "draft-mtp", "--spec-draft-n-max", "$FinalMtp", "-ctkd", $FinalK, "-ctvd", $FinalV)
+    $dftK = if ($FinalMtp -gt 1) { "q4_0" } else { $FinalK }
+    $dftV = if ($FinalMtp -gt 1) { "q4_0" } else { $FinalV }
+    $ArgsList += @("--spec-type", "draft-mtp", "--spec-draft-n-max", "$FinalMtp", "--spec-draft-p-min", "0", "-ctkd", $dftK, "-ctvd", $dftV)
 }
 if ($NoThinking) {
     $ArgsList += @("--temp", "0.7", "--top-p", "0.80", "--top-k", "20", "--min-p", "0.0", "--presence-penalty", "1.5", "--repeat-penalty", "1.0")
