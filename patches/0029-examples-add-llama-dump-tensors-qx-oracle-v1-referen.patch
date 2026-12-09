@@ -1,0 +1,542 @@
+From e1fd0b0899582a8f3d4efa18cce5ea14e4756ee9 Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Wed, 9 Dec 2026 20:58:45 +0100
+Subject: [PATCH] examples: add llama-dump-tensors (qx-oracle-v1 reference
+ tensor dumps)
+
+Teacher-forced schedule runner (--schedule pN,dN,bN over --tokens-from)
+that streams every evaluated graph tensor (or --filter REGEX matches,
+result_output always) to tensors.bin as contiguous native-type payloads
+with FNV-1a hashes, plus a manifest.json (format: engine/crates/qx-oracle/
+FORMAT.md in the outer repo). Used as the parity oracle for the Rust
+RDNA 3 engine.
+
+Phase 1 gate on RX 7900 XTX (all-GPU, q8_0 KV): `short` (52 tokens,
+60,313 tensors) bit-identical across runs; `needle` (53,333 tokens,
+2,090 tensors) bit-identical except radix TOP_K row order (atomicAdd
+slot assignment), whose per-row sets are identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/arg.cpp                              |  33 ++
+ common/common.h                             |  10 +
+ examples/CMakeLists.txt                     |   1 +
+ examples/dump-tensors/CMakeLists.txt        |  17 +
+ examples/dump-tensors/dump-tensors.cpp      | 363 ++++++++++++++++++++
+ examples/dump-tensors/oracle-revision.cmake |  26 ++
+ 6 files changed, 450 insertions(+)
+ create mode 100644 examples/dump-tensors/CMakeLists.txt
+ create mode 100644 examples/dump-tensors/dump-tensors.cpp
+ create mode 100644 examples/dump-tensors/oracle-revision.cmake
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index bcae5e5..1e2f77c 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3311,6 +3311,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.tokenize_ids = true;
+         }
+     ).set_examples({LLAMA_EXAMPLE_TOKENIZE}));
++    add_opt(common_arg(
++        {"--case"}, "NAME", "name to record in the qx-oracle-v1 manifest",
++        [](common_params & params, const std::string & value) { params.dump_case = value; }
++    ).set_examples({LLAMA_EXAMPLE_DUMP_TENSORS}));
++    add_opt(common_arg(
++        {"--out"}, "DIR", "directory for manifest.json and tensors.bin",
++        [](common_params & params, const std::string & value) { params.dump_out = value; }
++    ).set_examples({LLAMA_EXAMPLE_DUMP_TENSORS}));
++    add_opt(common_arg(
++        {"--tokens-from"}, "FILE", "tokenize a raw text file with the model's BOS default",
++        [](common_params & params, const std::string & value) { params.dump_tokens_from = value; }
++    ).set_examples({LLAMA_EXAMPLE_DUMP_TENSORS}));
++    add_opt(common_arg(
++        {"--max-tokens"}, "N", "truncate the tokenized input to at most N tokens",
++        [](common_params & params, int value) {
++            if (value <= 0) {
++                throw std::invalid_argument("expected a positive token limit");
++            }
++            params.dump_max_tokens = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_DUMP_TENSORS}));
++    add_opt(common_arg(
++        {"--schedule"}, "SPEC", "comma-separated pN (prefill), dN (single-token decodes), bN (all-logits batch)",
++        [](common_params & params, const std::string & value) { params.dump_schedule = value; }
++    ).set_examples({LLAMA_EXAMPLE_DUMP_TENSORS}));
++    add_opt(common_arg(
++        {"--filter"}, "REGEX", "dump names matching this ECMAScript regex (result_output is always included)",
++        [](common_params & params, const std::string & value) { params.dump_filter = value; }
++    ).set_examples({LLAMA_EXAMPLE_DUMP_TENSORS}));
++    add_opt(common_arg(
++        {"--force"}, "allow replacing dump files in a non-empty output directory",
++        [](common_params & params) { params.dump_force = true; }
++    ).set_examples({LLAMA_EXAMPLE_DUMP_TENSORS}));
+     add_opt(common_arg(
+         {"--stdin"},
+         string_format("read the prompt from stdin (takes precedence over -f/--file and -p/--prompt) (default: %s)", params.tokenize_stdin ? "true" : "false"),
+diff --git a/common/common.h b/common/common.h
+index ea64a52..0bdc20f 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -113,6 +113,7 @@ enum llama_example {
+     LLAMA_EXAMPLE_EXPORT_GRAPH_OPS,
+     LLAMA_EXAMPLE_DOWNLOAD,
+     LLAMA_EXAMPLE_TOKENIZE,
++    LLAMA_EXAMPLE_DUMP_TENSORS,
+ 
+     LLAMA_EXAMPLE_COUNT,
+ };
+@@ -799,6 +800,15 @@ struct common_params {
+     bool tokenize_no_bos     = false; // if true, do not add the BOS token
+     bool tokenize_show_count = false; // if true, print the total token count
+ 
++    // dump-tensors params
++    std::string dump_case;
++    std::string dump_out;
++    std::string dump_tokens_from;
++    std::string dump_schedule;
++    std::string dump_filter;
++    int32_t dump_max_tokens = 0;
++    bool dump_force = false;
++
+     // common params
+     std::string out_file; // output filename for all example programs
+     // optional callback for model loading progress and cancellation:
+diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
+index 39f802d..58f1342 100644
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -16,6 +16,7 @@ if (EMSCRIPTEN)
+ else()
+     add_subdirectory(batched)
+     add_subdirectory(debug)
++    add_subdirectory(dump-tensors)
+     add_subdirectory(embedding)
+     add_subdirectory(eval-callback)
+ 
+diff --git a/examples/dump-tensors/CMakeLists.txt b/examples/dump-tensors/CMakeLists.txt
+new file mode 100644
+index 0000000..681af1b
+--- /dev/null
++++ b/examples/dump-tensors/CMakeLists.txt
+@@ -0,0 +1,17 @@
++set(TARGET llama-dump-tensors)
++add_executable(${TARGET} dump-tensors.cpp)
++install(TARGETS ${TARGET} RUNTIME)
++target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
++target_include_directories(${TARGET} PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
++
++# Refresh provenance on every build, including when only the Git status changed.
++add_custom_target(${TARGET}-revision
++    COMMAND ${CMAKE_COMMAND}
++        "-DGIT=${GIT_EXECUTABLE}"
++        "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
++        "-DHEADER=${CMAKE_CURRENT_BINARY_DIR}/oracle-revision.h"
++        -P "${CMAKE_CURRENT_SOURCE_DIR}/oracle-revision.cmake"
++    BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/oracle-revision.h"
++    VERBATIM)
++add_dependencies(${TARGET} ${TARGET}-revision)
+diff --git a/examples/dump-tensors/dump-tensors.cpp b/examples/dump-tensors/dump-tensors.cpp
+new file mode 100644
+index 0000000..d43e079
+--- /dev/null
++++ b/examples/dump-tensors/dump-tensors.cpp
+@@ -0,0 +1,363 @@
++#include "arg.h"
++#include "common.h"
++#include "ggml-backend.h"
++#include "llama.h"
++#include "log.h"
++#include "oracle-revision.h"
++
++#include <nlohmann/json.hpp>
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <clocale>
++#include <cstring>
++#include <ctime>
++#include <exception>
++#include <filesystem>
++#include <fstream>
++#include <limits>
++#include <optional>
++#include <regex>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++using json = nlohmann::ordered_json;
++namespace fs = std::filesystem;
++
++struct schedule_entry {
++    char kind;
++    int32_t count;
++};
++
++static std::vector<schedule_entry> parse_schedule(const std::string & spec) {
++    std::vector<schedule_entry> entries;
++    size_t start = 0;
++    do {
++        const size_t comma = spec.find(',', start);
++        const size_t end = comma == std::string::npos ? spec.size() : comma;
++        if (end - start < 2) {
++            throw std::invalid_argument("expected pN, dN or bN in --schedule");
++        }
++        const char kind = spec[start];
++        int32_t count = 0;
++        const char * last = spec.data() + end;
++        const auto result = std::from_chars(spec.data() + start + 1, last, count);
++        if ((kind != 'p' && kind != 'd' && kind != 'b') || result.ec != std::errc{} ||
++                result.ptr != last || count < (kind == 'b' ? 2 : 1)) {
++            throw std::invalid_argument("invalid schedule entry: " + spec.substr(start, end - start));
++        }
++        entries.push_back({kind, count});
++        start = end + 1;
++    } while (start <= spec.size());
++    return entries;
++}
++
++static std::string read_input(const fs::path & path) {
++    std::ifstream in(path, std::ios::binary);
++    if (!in) {
++        throw std::runtime_error("cannot open token input: " + path.u8string());
++    }
++    std::ostringstream content;
++    content << in.rdbuf();
++    if (in.bad() || content.bad()) {
++        throw std::runtime_error("cannot read token input: " + path.u8string());
++    }
++    return content.str();
++}
++
++static std::string utc_timestamp() {
++    const std::time_t now = std::time(nullptr);
++    const std::tm * utc = std::gmtime(&now);
++    char stamp[32];
++    if (!utc || !std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", utc)) {
++        throw std::runtime_error("cannot format UTC timestamp");
++    }
++    return stamp;
++}
++
++static std::string fnv1a64(const uint8_t * data, size_t size) {
++    uint64_t hash = UINT64_C(14695981039346656037);
++    for (size_t i = 0; i < size; ++i) {
++        hash ^= data[i];
++        hash *= UINT64_C(1099511628211);
++    }
++    char hex[17] = {};
++    for (int i = 15; i >= 0; --i) {
++        hex[i] = "0123456789abcdef"[hash & 15];
++        hash >>= 4;
++    }
++    return hex;
++}
++
++struct tensor_dump {
++    std::optional<std::regex> filter;
++    std::ofstream payloads;
++    json tensors = json::array();
++    std::exception_ptr error;
++    size_t step = 0;
++    size_t seq = 0;
++    size_t logits_nodes = 0;
++    uint64_t offset = 0;
++    std::vector<uint8_t> readback;
++    std::vector<uint8_t> gathered;
++
++    void write_tensor(const ggml_tensor * t) {
++        const size_t span = ggml_nbytes(t);
++        const size_t block_size = ggml_type_size(t->type);
++        const size_t blocks_in_row = t->ne[0] / ggml_blck_size(t->type);
++        const size_t row_size = blocks_in_row * block_size;
++        const size_t size = span == 0 ? 0 : row_size * t->ne[1] * t->ne[2] * t->ne[3];
++        const uint8_t * data = nullptr;
++        if (size != 0) {
++            const auto buffer = t->view_src ? t->view_src->buffer : t->buffer;
++            if (ggml_backend_buffer_is_host(buffer)) {
++                data = static_cast<const uint8_t *>(t->data);
++            } else {
++                readback.resize(span);
++                ggml_backend_tensor_get(t, readback.data(), 0, span);
++                data = readback.data();
++            }
++            if (!ggml_is_contiguous(t)) {
++                gathered.resize(size);
++                uint8_t * out = gathered.data();
++                for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
++                    for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
++                        for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
++                            const uint8_t * row = data + i3*t->nb[3] + i2*t->nb[2] + i1*t->nb[1];
++                            if (t->nb[0] == block_size) {
++                                std::memcpy(out, row, row_size);
++                            } else {
++                                for (size_t i0 = 0; i0 < blocks_in_row; ++i0) {
++                                    std::memcpy(out + i0*block_size, row + i0*t->nb[0], block_size);
++                                }
++                            }
++                            out += row_size;
++                        }
++                    }
++                }
++                data = gathered.data();
++            }
++        }
++
++        constexpr std::array<char, 64> padding{};
++        const size_t pad = (padding.size() - offset % padding.size()) % padding.size();
++        if (pad) {
++            payloads.write(padding.data(), pad);
++        }
++        offset += pad;
++        if (size) {
++            payloads.write(reinterpret_cast<const char *>(data), size);
++        }
++        tensors.push_back({
++            {"step", step},
++            {"seq", seq++},
++            {"name", t->name},
++            {"op", ggml_op_desc(t)},
++            {"type", ggml_type_name(t->type)},
++            {"ne", t->ne},
++            {"offset", offset},
++            {"nbytes", size},
++            {"fnv1a64", fnv1a64(data, size)},
++        });
++        offset += size;
++        logits_nodes += std::strcmp(t->name, "result_output") == 0;
++    }
++};
++
++static bool dump_cb_eval(ggml_tensor * t, bool ask, void * user_data) {
++    auto & dump = *static_cast<tensor_dump *>(user_data);
++    if (ask) {
++        return !dump.error && (std::strcmp(t->name, "result_output") == 0 || !dump.filter ||
++                std::regex_search(t->name, *dump.filter));
++    }
++    try {
++        dump.write_tensor(t);
++    } catch (...) {
++        // Let the scheduler finish the current decode before reporting a write failure.
++        dump.error = std::current_exception();
++    }
++    return true;
++}
++
++static void check_output_dir(const fs::path & dir, bool force) {
++    if (fs::exists(dir) && (!fs::is_directory(dir) || (!force && !fs::is_empty(dir)))) {
++        throw std::runtime_error("output must be an empty directory (use --force to reuse a directory): " + dir.u8string());
++    }
++}
++
++static void run(common_params & params, const std::vector<std::string> & args) {
++    if (params.dump_case.empty() || params.dump_out.empty() || params.dump_tokens_from.empty() || params.dump_schedule.empty()) {
++        throw std::invalid_argument("--case, --out, --tokens-from and --schedule are required");
++    }
++    const uint16_t endian = 1;
++    if (*reinterpret_cast<const unsigned char *>(&endian) != 1) {
++        throw std::runtime_error("qx-oracle-v1 requires a little-endian host");
++    }
++
++    const auto dir = fs::u8path(params.dump_out);
++    check_output_dir(dir, params.dump_force);
++    const auto schedule = parse_schedule(params.dump_schedule);
++    const auto input = read_input(fs::u8path(params.dump_tokens_from));
++    const auto created_utc = utc_timestamp();
++
++    int64_t total = 0;
++    int32_t batch_capacity = 1;
++    int32_t output_capacity = 1;
++    for (const auto & entry : schedule) {
++        total += entry.count;
++        if (entry.kind != 'd') {
++            batch_capacity = std::max(batch_capacity, entry.count);
++        }
++        if (entry.kind == 'b') {
++            output_capacity = std::max(output_capacity, entry.count);
++        }
++    }
++    if (total > std::numeric_limits<int32_t>::max() ||
++            (params.dump_max_tokens > 0 && total > params.dump_max_tokens)) {
++        throw std::invalid_argument("schedule exceeds the token limit");
++    }
++
++    tensor_dump dump;
++    if (!params.dump_filter.empty()) {
++        dump.filter.emplace(params.dump_filter, std::regex::ECMAScript | std::regex::optimize);
++    }
++    params.cb_eval = dump_cb_eval;
++    params.cb_eval_user_data = &dump;
++    params.warmup = false;
++    params.sampling.backend_sampling = false;
++    params.n_outputs_max = output_capacity;
++    if (batch_capacity > params.n_batch) {
++        // One schedule entry is one decode, even when it spans many physical ubatches.
++        if (params.n_batch > 0) {
++            params.n_ubatch = params.n_ubatch == 0 ? params.n_batch : std::min(params.n_ubatch, params.n_batch);
++        }
++        LOG_INF("raising logical batch capacity from %d to %d for the schedule\n", params.n_batch, batch_capacity);
++        params.n_batch = batch_capacity;
++    }
++
++    llama_backend_init();
++    llama_numa_init(params.numa);
++    auto init = common_init_from_params(params);
++    auto * ctx = init->context();
++    auto * model = init->model();
++    if (!model || !ctx) {
++        throw std::runtime_error("failed to initialize model and context");
++    }
++    const auto * vocab = llama_model_get_vocab(model);
++    auto tokens = common_tokenize(vocab, input, llama_vocab_get_add_bos(vocab), false);
++    if (params.dump_max_tokens > 0 && tokens.size() > size_t(params.dump_max_tokens)) {
++        tokens.resize(params.dump_max_tokens);
++    }
++    if (size_t(total) > tokens.size()) {
++        throw std::invalid_argument("schedule requires " + std::to_string(total) + " tokens but input has " +
++                std::to_string(tokens.size()));
++    }
++    if (uint64_t(total) > llama_n_ctx_seq(ctx) || uint32_t(batch_capacity) > llama_n_batch(ctx)) {
++        throw std::invalid_argument("schedule exceeds the initialized context or batch capacity");
++    }
++    tokens.resize(total);
++
++    fs::create_directories(dir);
++    check_output_dir(dir, params.dump_force);
++    fs::remove(dir / "manifest.json");
++    dump.payloads.exceptions(std::ios::failbit | std::ios::badbit);
++    dump.payloads.open(dir / "tensors.bin", std::ios::binary | std::ios::trunc);
++
++    json steps = json::array();
++    common_batch batch(ctx);
++    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
++    int32_t pos = 0;
++    for (const auto & entry : schedule) {
++        const bool all = entry.kind == 'b';
++        const int32_t n = entry.kind == 'd' ? 1 : entry.count;
++        const int32_t repeats = entry.kind == 'd' ? entry.count : 1;
++        const char * kind = all ? "batch" : entry.kind == 'p' ? "prefill" : "decode";
++        for (int32_t repeat = 0; repeat < repeats; ++repeat) {
++            batch.clear();
++            for (int32_t row = 0; row < n; ++row) {
++                batch.add(tokens[pos + row], pos + row, 0, all || row == n - 1);
++            }
++            dump.step = steps.size();
++            dump.seq = 0;
++            dump.logits_nodes = 0;
++            LOG_INF("step %zu %s: %d tokens at position %d\n", dump.step, kind, n, pos);
++            const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++            if (dump.error) {
++                std::rethrow_exception(dump.error);
++            }
++            if (rc != 0 || dump.logits_nodes == 0) {
++                throw std::runtime_error("decode failed or result_output missing at step " + std::to_string(dump.step) +
++                        " (llama_decode returned " + std::to_string(rc) + ")");
++            }
++            const int32_t n_outputs = all ? n : 1;
++            std::vector<llama_token> argmax;
++            argmax.reserve(n_outputs);
++            for (int32_t row = n - n_outputs; row < n; ++row) {
++                const float * logits = llama_get_logits_ith(ctx, row);
++                if (!logits) {
++                    throw std::runtime_error("missing logits at step " + std::to_string(dump.step));
++                }
++                argmax.push_back(std::max_element(logits, logits + n_vocab) - logits);
++            }
++            steps.push_back({
++                {"step", dump.step},
++                {"kind", kind},
++                {"pos0", pos},
++                {"n_tokens", n},
++                {"token_range", {pos, pos + n}},
++                {"argmax", std::move(argmax)},
++                {"n_outputs", n_outputs},
++            });
++            pos += n;
++        }
++    }
++    dump.payloads.close();
++
++    const size_t tensor_count = dump.tensors.size();
++    const json manifest = {
++        {"format", "qx-oracle-v1"},
++        {"case", params.dump_case},
++        {"created_utc", created_utc},
++        {"llama_commit", ORACLE_LLAMA_COMMIT},
++        {"model", fs::absolute(fs::u8path(params.model.path)).lexically_normal().generic_u8string()},
++        {"args", args},
++        {"n_ctx", llama_n_ctx(ctx)},
++        {"kv_type", {{"k", ggml_type_name(params.cache_type_k)}, {"v", ggml_type_name(params.cache_type_v)}}},
++        {"tokens", std::move(tokens)},
++        {"steps", std::move(steps)},
++        {"tensors", std::move(dump.tensors)},
++    };
++
++    const auto temp = dir / "manifest.json.tmp";
++    std::ofstream out;
++    out.exceptions(std::ios::failbit | std::ios::badbit);
++    out.open(temp, std::ios::binary | std::ios::trunc);
++    out << manifest << '\n';
++    out.close();
++    fs::rename(temp, dir / "manifest.json");
++    LOG_INF("wrote %zu tensors (%llu payload file bytes)\n", tensor_count, (unsigned long long) dump.offset);
++}
++
++int main(int argc, char ** argv) {
++    std::setlocale(LC_NUMERIC, "C");
++    common_init();
++
++    common_params params;
++    const std::vector<std::string> args(argv + 1, argv + argc);
++    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_DUMP_TENSORS)) {
++        return 1;
++    }
++
++    int rc = 0;
++    try {
++        run(params, args);
++    } catch (const std::exception & err) {
++        LOG_ERR("llama-dump-tensors: %s\n", err.what());
++        rc = 1;
++    }
++    llama_backend_free();
++    return rc;
++}
+diff --git a/examples/dump-tensors/oracle-revision.cmake b/examples/dump-tensors/oracle-revision.cmake
+new file mode 100644
+index 0000000..f7e7c2a
+--- /dev/null
++++ b/examples/dump-tensors/oracle-revision.cmake
+@@ -0,0 +1,26 @@
++execute_process(
++    COMMAND "${GIT}" rev-parse --short HEAD
++    WORKING_DIRECTORY "${SOURCE_DIR}"
++    OUTPUT_VARIABLE revision OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET
++    RESULT_VARIABLE result)
++if(result EQUAL 0)
++    execute_process(
++        COMMAND "${GIT}" status --porcelain --untracked-files=normal
++        WORKING_DIRECTORY "${SOURCE_DIR}"
++        OUTPUT_VARIABLE status RESULT_VARIABLE status_result)
++    if(NOT status_result EQUAL 0)
++        message(FATAL_ERROR "Unable to read Git status for ${SOURCE_DIR}")
++    endif()
++    if(NOT status STREQUAL "")
++        string(APPEND revision "+dirty")
++    endif()
++else()
++    set(revision "unknown")
++endif()
++set(contents "#define ORACLE_LLAMA_COMMIT \"${revision}\"\n")
++if(EXISTS "${HEADER}")
++    file(READ "${HEADER}" old_contents)
++endif()
++if(NOT contents STREQUAL old_contents)
++    file(WRITE "${HEADER}" "${contents}")
++endif()
+-- 
+2.56.0.windows.4
+

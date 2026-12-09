@@ -20,6 +20,9 @@ Run every `cargo` command from `engine/`.
 | `cargo xtask check` | Before every hand-off: fmt, clippy `-D warnings` on all targets, CPU unit tests |
 | `cargo xtask test-gpu [filter]` | GPU tests, one at a time, with Vulkan validation on (`--no-validation` to time without it) |
 | `cargo xtask caps` | Live device caps and WDDM budget |
+| `cargo xtask oracle check <case>` | Validate a dump in `bench_results/engine/oracle/<case>` (structure, every hash, shapes vs the GGUF) |
+| `cargo xtask oracle diff <a> <b>` | Reproducibility / numeric diff of two dumps (KL + top-1 on logits) |
+| `cargo xtask oracle layer <case> <step> <layer>` | Ordered name/op/type/ne table of one layer |
 
 ## Crates
 
@@ -29,6 +32,8 @@ Run every `cargo` command from `engine/`.
 | `qx-kernels` | `shaders/*.comp` + `kernels.toml`; `build.rs` compiles, validates and generates typed modules | forbidden |
 | `qx-vk` | The gfx1100-only Vulkan runtime: device, buffers, kernels, run/timestamps, GPU guard | **allowed, audited** |
 | `qx-ref` | CPU reference implementations (f64) and `compare` | forbidden |
+| `qx-gguf` | GGUF v3 reader (metadata, tensor tables, split models); validates every tensor size against file offsets | forbidden (mmap path later: allowed, audited) |
+| `qx-oracle` | Reader, validator and metrics (KL, top-1, cosine) for `qx-oracle-v1` dumps; see `crates/qx-oracle/FORMAT.md` | forbidden |
 | `qx-lab` | Lab CLI | forbidden |
 | `xtask` | Workflow entry point | forbidden |
 
@@ -66,4 +71,16 @@ Run every `cargo` command from `engine/`.
   - `cargo xtask test-gpu`: 7/7 tests pass with validation on.
     - Coopmat GEMM 128x96x512 matches `qx-ref` in Wave32 and Wave64 (max_abs 6.5e-5).
     - `vec_add` streaming runs at **808 GB/s** (84% of the 960 GB/s peak). This is the practical bandwidth ceiling to compare kernels against.
-- **Next:** Phase 1 (oracle tensor dumps from the llama.cpp fork).
+- **Phase 1 (oracle): PASSED 2026-12-09.**
+  - Patch `0029` (`llama-dump-tensors`, fork `e1fd0b0`). Dumps were produced from `901320e` + that tool (recorded as `901320e+dirty`; the tool does not change inference).
+  - `short`: 52 tokens, `p32,d8,b4,b8`, full dump of 60,313 tensors (8.6 GB). Bit-identical across runs.
+  - `needle`: 53,333 tokens, `p53325,d4,b4`, layers 0/3/39 + indexer (2,090 tensors, 3.7 GB). Bit-identical except 47 `TOP_K` payloads: the radix shader assigns slots with `atomicAdd`, so row order varies while per-row sets are identical, and `TOP_K_CELLS` is bit-identical.
+  - Rule: `TOP_K` payloads are compared as per-row sets (`qx_oracle::is_unordered_op`). Never require ordered top-k from the engine.
+  - Per-layer tensor tables for one GDN and one QSA decode layer: `bench_results/engine/oracle/decode-layer-tensors.md`.
+- **Model facts (from GGUF):**
+  - `n_embd` 2048 with 4 hyper-connection streams; 41 blocks (40 + MTP `blk.40`); QSA every 4th layer (3, 7, ..., 39).
+  - Indexer: 4 heads x 128, top-2048. 256 experts, top-8, expert FFN 512, shared FFN 512.
+  - PLE injected only at layer 1 (trigram, 16 hashed heads).
+  - Weight types: `iq4_xs` 10.9 GiB, `q4_K` 5.8 GiB, `q5_K` 1.4 GiB, `q8_0` 0.8 GiB, `q6_K` 0.5 GiB, plus bf16/f32.
+- **GPU courtesy:** the user games on this PC. Never load the full model (any `llama-*` run or engine model load) without asking first.
+- **Next:** Phase 2 (kernel lab: port one layer of each type and match the oracle).

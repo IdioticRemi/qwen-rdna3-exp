@@ -1,13 +1,30 @@
-//! `qx-lab`: kernel lab CLI. Phase 0 exposes `caps`; microbenchmarks and layer replay follow.
+//! `qx-lab`: kernel lab CLI.
+//!
+//! - `caps`: live GPU capabilities (uses the GPU guard)
+//! - `gguf-info <model.gguf>`: metadata + tensor-type summary of a (split) model
+//! - `oracle-check <dump-dir> [--model <gguf>]`: validate an oracle dump (structure, hashes, model)
+//! - `oracle-diff <dump-a> <dump-b>`: reproducibility / numeric diff of two dumps of one case
+//! - `oracle-layer <dump-dir> <step> <layer>`: ordered name/op/type/ne table of one layer
+
+mod oracle;
 
 use anyhow::{Result, bail};
 use qx_vk::{Gpu, GpuOptions};
 
+const USAGE: &str = "usage: qx-lab caps | gguf-info <gguf> | oracle-check <dir> [--model <gguf>] | \
+                     oracle-diff <dir-a> <dir-b> | oracle-layer <dir> <step> <layer>";
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("caps") => caps(),
-        _ => bail!("usage: qx-lab caps"),
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    match a.as_slice() {
+        ["caps"] => caps(),
+        ["gguf-info", path] => oracle::gguf_info(path),
+        ["oracle-check", dir] => oracle::check(dir, None),
+        ["oracle-check", dir, "--model", model] => oracle::check(dir, Some(model)),
+        ["oracle-diff", a, b] => oracle::diff(a, b),
+        ["oracle-layer", dir, step, layer] => oracle::layer(dir, step.parse()?, layer.parse()?),
+        _ => bail!("{USAGE}"),
     }
 }
 

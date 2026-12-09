@@ -12,4 +12,6 @@ workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+qx-gguf = { version = "0.1.0", path = "../qx-gguf" }
+qx-oracle = { version = "0.1.0", path = "../qx-oracle" }
 qx-vk = { version = "0.1.0", path = "../qx-vk" }

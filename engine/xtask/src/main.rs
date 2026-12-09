@@ -5,6 +5,9 @@
 //! | `check`               | fmt --check, clippy -D warnings (all targets), unit tests (no GPU)       |
 //! | `test-gpu [filter]`   | GPU tests one at a time with Vulkan validation on (`--no-validation`)   |
 //! | `caps`                | live device capabilities + WDDM VRAM budget                             |
+//! | `oracle check <case>` | validate `bench_results/engine/oracle/<case>` (structure, hashes, model) |
+//! | `oracle diff <a> <b>` | bit-reproducibility / numeric diff of two dumps of one case             |
+//! | `oracle layer <case> <step> <layer>` | ordered tensor table of one layer                         |
 //!
 //! GPU commands never start while a `llama-*` process is alive (the user's server); `qx-vk`
 //! enforces the same rule in-process and holds a machine-wide GPU lock.
@@ -23,8 +26,12 @@ fn main() -> Result<()> {
         "check" => check(),
         "test-gpu" => test_gpu(rest),
         "caps" => caps(),
+        "oracle" => oracle(rest),
         "help" | "-h" | "--help" => {
-            println!("usage: cargo xtask <check | test-gpu [--no-validation] [filter] | caps>");
+            println!(
+                "usage: cargo xtask <check | test-gpu [--no-validation] [filter] | caps | \
+                 oracle check <case> | oracle diff <a> <b> | oracle layer <case> <step> <layer>>"
+            );
             Ok(())
         }
         other => bail!("unknown xtask command `{other}` (try `cargo xtask help`)"),
@@ -130,4 +137,32 @@ fn caps() -> Result<()> {
     c.args(["run", "--quiet", "--release", "-p", "qx-lab", "--", "caps"]);
     gpu_env(&mut c, false);
     run(c, "qx-lab caps")
+}
+
+/// Oracle dumps live in `bench_results/engine/oracle/<case>` (gitignored). CPU only.
+fn oracle(rest: &[String]) -> Result<()> {
+    let dir = |case: &str| {
+        repo_root()
+            .join("bench_results")
+            .join("engine")
+            .join("oracle")
+            .join(case)
+            .display()
+            .to_string()
+    };
+    let lab_args: Vec<String> = match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["check", case] => vec!["oracle-check".into(), dir(case)],
+        ["diff", a, b] => vec!["oracle-diff".into(), dir(a), dir(b)],
+        ["layer", case, step, layer] => {
+            vec!["oracle-layer".into(), dir(case), (*step).into(), (*layer).into()]
+        }
+        _ => bail!("usage: cargo xtask oracle check <case> | diff <a> <b> | layer <case> <step> <layer>"),
+    };
+    let mut c = cargo();
+    c.args(["run", "--quiet", "--release", "--manifest-path"])
+        .arg(workspace_root().join("Cargo.toml"))
+        .args(["-p", "qx-lab", "--"])
+        .args(&lab_args);
+    c.current_dir(repo_root()); // manifest model paths are repo-relative
+    run(c, &format!("qx-lab {}", lab_args[0]))
 }
