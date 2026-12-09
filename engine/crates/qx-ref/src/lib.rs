@@ -3,6 +3,10 @@
 //! Rules: no `unsafe`, no performance tricks, accumulate in `f64`, and mirror the kernel's
 //! *mathematical* definition (not its reduction order). Kernels are checked against these with
 //! [`compare`] using the tolerances in `engine/PLAN.md` §5.
+//! [`dequant`] follows ggml's `f32` dequantization arithmetic for bitwise comparison.
+
+pub mod dequant;
+pub mod ops;
 
 pub use half::f16;
 

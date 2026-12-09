@@ -57,6 +57,13 @@ tensors.bin
 }
 ```
 
+## Optional fields
+
+- `src` is an array of source descriptors in ggml source-slot order, omitting null slots. A tensor with no sources has an empty array.
+- `view_src` holds a descriptor for the backing tensor when ggml sets `view_src`. A view may also list the same tensor in `src`.
+- Each descriptor contains `name`, `op` (`ggml_op_desc`), `ne` (four ggml dimensions), and `dumped`. The latter is `[step, seq]` for the latest earlier dump of that exact tensor object in the current graph evaluation, or `null` when no such record exists. Views have their own identities. Common reasons for `null` include weights, graph inputs, scheduler copies, and nodes omitted by a filter.
+- Both fields are additive. Older `qx-oracle-v1` manifests may omit them.
+
 ## Rules
 
 - **Logits.** The model output tensor (`result_output`) is always dumped for every step, even when a name filter is active.

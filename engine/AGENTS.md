@@ -82,5 +82,16 @@ Run every `cargo` command from `engine/`.
   - Indexer: 4 heads x 128, top-2048. 256 experts, top-8, expert FFN 512, shared FFN 512.
   - PLE injected only at layer 1 (trigram, 16 hashed heads).
   - Weight types: `iq4_xs` 10.9 GiB, `q4_K` 5.8 GiB, `q5_K` 1.4 GiB, `q8_0` 0.8 GiB, `q6_K` 0.5 GiB, plus bf16/f32.
+- **Phase 2 CPU half (in progress, 2026-12-09):**
+  - `qx-ref::dequant` is bit-exact against ggml's CPU `to_float` for f32, f16, bf16, q4_0, q8_0, q4_K, q5_K, q6_K, iq4_nl and iq4_xs (282K values from real model rows, 0 mismatches; harness `tools/ggml-dequant-ref`, Sol).
+  - `qx-gguf::MappedModel` gives zero-copy mmap of every shard (one audited `unsafe`, write-denying share lock, verified on the real model).
+  - `qx-ref::ops` plus `crates/qx-oracle/tests/moe_vs_dump.rs` check the whole MoE FFN block (router, softmax, top-8, routed IQ4_XS/Q4_K experts, shared Q8_0 expert, gating) on real weights against the `short` dump: all 40 layers, `n = 1` and `n = 4`. Top-8 routing matches on 200/200 token-layers.
+- **Numerics rule: llama.cpp's Vulkan matvec path decides the rounding** (`ggml_vk_should_use_mmvq`):
+  - `n = 1`, `k >= 2048`, type not `q8_0` (e.g. routed IQ4_XS gate/up): **MMVQ**. Activations are rounded to **q8_1** (32-blocks, `d = amax/127` stored as f16).
+  - `n = 1` with `q8_0` or `k < 2048` (shared expert, q4_K down): **dequant matvec** with exact f32 activations.
+  - `n > 1`: **MMVQ for every type**. Batches/verify therefore round activations to q8_1 even where decode does not.
+  - Modelling the right path reproduces the oracle to ~1e-7 normalised error. Using the wrong path shows ~1e-2 (cos ~0.99996), which is *not* a bug.
+  - Known residual: K-quant MMVQ (q4_K, n > 1) is ~2e-3 off, because it applies the block-min term via q8_1's `s = f16(d * sum(q))`.
+  - Engine choice to make in Phase 3: either replicate this path selection for bit-closeness, or use exact f32 activations everywhere (more accurate, ~1e-2 per-op deviation) and judge only by end-to-end KL/PPL (`PLAN.md` §5).
 - **GPU courtesy:** the user games on this PC. Never load the full model (any `llama-*` run or engine model load) without asking first.
 - **Next:** Phase 2 (kernel lab: port one layer of each type and match the oracle).

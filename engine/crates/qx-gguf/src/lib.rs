@@ -1,14 +1,16 @@
 //! `qx-gguf`: GGUF v3 reader for metadata, tensor tables and (split) models.
 //!
-//! Phase 1 scope: safe `std::fs` reads only (metadata, tensor index, bounded tensor reads).
-//! Phase 2 adds the mmap path for weights; that is the only place this crate may use `unsafe`.
+//! Metadata, tensor tables and bounded reads use safe `std::fs`. Model-sized weights use
+//! [`MappedModel`] (zero-copy mmap); `src/mmap.rs` is the only place this crate uses `unsafe`.
 //!
 //! Every [`GgufFile`] is validated on open: tensor payloads must be aligned, non-overlapping, sized
 //! exactly by the ggml type table, and inside the file. A wrong type-table entry therefore fails
 //! loudly on the real model instead of silently misreading weights.
 
+mod mmap;
 mod types;
 
+pub use mmap::{MappedModel, MappedTensor};
 pub use types::GgmlType;
 
 use std::collections::BTreeMap;

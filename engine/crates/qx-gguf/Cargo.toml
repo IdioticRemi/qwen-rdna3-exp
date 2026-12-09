@@ -7,7 +7,18 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[lints]
-workspace = true
+# Not `workspace = true`: the workspace *forbids* unsafe, which cannot be relaxed per module.
+# Here unsafe is denied crate-wide and allowed only in `src/mmap.rs` (one audited call).
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+cast_possible_truncation = "warn"
 
 [dependencies]
+memmap2 = "0.9.12"

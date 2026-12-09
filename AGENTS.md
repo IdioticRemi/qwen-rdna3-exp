@@ -54,7 +54,7 @@ Future agents cannot guess these constraints from the scripts alone — treat th
 
 ## Current Optimization State & Verified Baseline
 
-The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 29 patches in `patches/`:
+The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (forked from upstream `ggml-org/llama.cpp` `0570c97`), mirrored as 30 patches in `patches/`:
 
 | Patch / Commit | Key Changes |
 |---|---|
@@ -87,6 +87,7 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 | `0027` (`e40e7bd`) | RDNA 3 Wave32 INT8 CM1 prefill specializations for `ne11 ∈ [512, 1024]` (`Q8_0 M=260, K=8192` `32×64` + `split_k>=2` `-19.6%` GPU time `89.9→72.3 ms`; `Q5_K M=12288, K=2048` `64×64` `-7.0%` GPU time `161.6→150.3 ms`; `0` spills, `GGML_VK_PREFILL_OPT=0\|1`): interleaved `A/B/A/B` **`+1.30–1.53%`** `pp2048` (`3,599 / 3,956`) & real 53K sparse prefill **`2,865.1` (`ub=512`, `+1.46%`) / `3,271.5 tok/s` (`ub=1024`, `+1.65%`, `1.74×` stock)**, `0.0000%` PPL, byte-exact! |
 | `0028` (`901320e`) | Split raw indexer keys to `Vulkan0_SysMem` + compact device `kpool` (`[128, n_cells/4+pad]`, `2,448 → 306 MiB` at `512K` `Loop4-HC v3.0 T=3`, `-2.09 GiB` VRAM, `-18` `CONCAT`s/step, `LLAMA_QSA_COMPACT_IDX=0\|1`) + lean MTP `ctx_dft` (`n_ubatch=64`, `q4_0` draft idx, `-550 MiB` VRAM): supercharges `start_qwen4_work.cmd` (`512K` `Q8_0/Q8_0` + `Q8_0` idx + `2× Loop v3.0 T=3` + `Fast MTP-3*`, `ncmoe=0`) to **`117.2` 1s `t=1` (`+51.7%`) / `158.7` 1s edit (`+111.1%`) / `159.1` 2s `t=1` (`+44.9%`) / `164.6` 2s mix (`+63.1%`) / `116.6` @ 53K needle (`+74.8%`)** at **`20.74 GiB` VRAM** (`0.0000%` PPL, byte-exact)! |
 | `0029` (`e1fd0b0`) | Tooling only (no inference change): `llama-dump-tensors` writes `qx-oracle-v1` reference tensor dumps (teacher-forced `--schedule pN,dN,bN`, `--filter`, FNV-1a per payload) used as the parity oracle for the Rust engine in `engine/` (format: `engine/crates/qx-oracle/FORMAT.md`). |
+| `0030` | Tooling only: `llama-dump-tensors` records optional `src` / `view_src` graph links per dumped tensor (ties unnamed nodes to their inputs). |
 
 **Current Verified Numbers (`0001–0028`, ALL `ncmoe = 0` via `--qsa-kv-host`; `*` = Dec 7 official Qwen4 `blk.40` MTP weights `e45bb95` grafted via Unsloth `MTP/graft_mtp.py`, `3.07` mean acc):**
 - **Prefill:** `53K (ub=512 / 1024, 0027)` **`2,865 / 3,272 tok/s`** (`+52.4% / +74.0%` vs stock `1,880`), `128K` **`2,544 tok/s`** (**`3.26×`** stock `781`), `200K` **`2,242 tok/s`** (**`3.61×`** stock `622`), `512K` **`2,621 tok/s`**, `1M q4_0` **`2,802 tok/s`** (**`2.44×`** pre-0005), `1M Q8_0` **`2,491 tok/s`**, `Loop4-HC v3.0 T=3 Prompt-Split (53K)` **`2,451 tok/s`** (`1.50×` v4).
@@ -123,7 +124,7 @@ The active custom fork lives in `llama.cpp/` on branch **`rdna3-qwen4-opt`** (fo
 | `llama.cpp/` | Separate git repo (`rdna3-qwen4-opt` off `0570c97`) | **NEVER push to `ggml-org/llama.cpp`** — export commits to `patches/` instead |
 | `llama.cpp/build/` | Ninja/CMake build dir (`bin/`, `vulkan-shaders.spv/`) | Rebuild via `cmd /c "scripts\env.cmd && cmake --build llama.cpp\build --parallel"` (`llvm-mingw` needs `-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000000`) |
 | `engine/` | Rust + Vulkan dedicated Qwen4 engine (Cargo workspace, see `engine/AGENTS.md` + `engine/PLAN.md`) | Run `cargo xtask check` before hand-off; GPU work only via `cargo xtask` (GPU lock + `llama-*` guard) |
-| `patches/` | Exported `git format-patch` series (`0001..0029`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
+| `patches/` | Exported `git format-patch` series (`0001..0030`) from `llama.cpp/` | Keep synced whenever `llama.cpp/` commits change; push only via outer repo (`IdioticRemi/qwen-rdna3-exp`) |
 | `bin-stock/` | Untouched stock reference binaries (`0570c97`) | **READ-ONLY — NEVER overwrite or modify** |
 | `models/` | Local GGUF weights + `Q8_0` Engram PLE + `dflash2` Q8_0 (gitignored) | Read-only |
 | `bench_data/` | Deterministic coding prompts, PPL corpus, 53K sparse needle | Read-only reference inputs |

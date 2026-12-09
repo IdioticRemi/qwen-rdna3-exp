@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 half = "2.7.1"
+
+[dev-dependencies]
+qx-gguf = { path = "../qx-gguf" }

@@ -1,1 +1,2 @@
 /target
+/tools/ggml-dequant-ref/*.exe

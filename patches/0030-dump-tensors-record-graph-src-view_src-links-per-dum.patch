@@ -1,0 +1,149 @@
+From 682e8b5bcbdfaf80df35a65d45f88adab91d1150 Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Wed, 9 Dec 2026 21:17:40 +0100
+Subject: [PATCH] dump-tensors: record graph src / view_src links per dumped
+ tensor
+
+Optional additive qx-oracle-v1 fields: ordered `src` descriptors and
+`view_src` ({name, op, ne, dumped: [step, seq] | null}), resolved per
+graph evaluation via a pointer map, so unnamed nodes can be tied to
+their inputs. Build-verified only (no model run yet).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ examples/dump-tensors/dump-tensors.cpp | 72 ++++++++++++++++++++++++--
+ 1 file changed, 67 insertions(+), 5 deletions(-)
+
+diff --git a/examples/dump-tensors/dump-tensors.cpp b/examples/dump-tensors/dump-tensors.cpp
+index d43e079..683b309 100644
+--- a/examples/dump-tensors/dump-tensors.cpp
++++ b/examples/dump-tensors/dump-tensors.cpp
+@@ -22,6 +22,7 @@
+ #include <sstream>
+ #include <stdexcept>
+ #include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ using json = nlohmann::ordered_json;
+@@ -103,6 +104,45 @@ struct tensor_dump {
+     uint64_t offset = 0;
+     std::vector<uint8_t> readback;
+     std::vector<uint8_t> gathered;
++    std::unordered_map<const ggml_tensor *, size_t> dumped;
++    std::string mtp_cache_end;
++    std::string mtp_draft_end;
++    int64_t graph_outputs = -1;
++    bool saw_mtp_cache_end = false;
++    bool saw_mtp_draft_end = false;
++
++    void reset_sources() {
++        dumped.clear();
++        graph_outputs = -1;
++        saw_mtp_cache_end = false;
++        saw_mtp_draft_end = false;
++    }
++
++    void observe_node(const ggml_tensor * t) {
++        if (std::strcmp(t->name, "result_output") == 0) {
++            ++logits_nodes;
++            graph_outputs = t->ne[1];
++        } else if (mtp_cache_end == t->name) {
++            saw_mtp_cache_end = true;
++        } else if (mtp_draft_end == t->name) {
++            saw_mtp_draft_end = true;
++        }
++
++        // Fused Qwen4Exp also evaluates a tail. A zero-output ubatch ends after its cache work.
++        if (graph_outputs >= 0 && (mtp_draft_end.empty() || (graph_outputs > 0 ? saw_mtp_draft_end : saw_mtp_cache_end))) {
++            reset_sources();
++        }
++    }
++
++    json describe_source(const ggml_tensor * src) const {
++        const auto it = dumped.find(src);
++        return {
++            {"name", src->name},
++            {"op", ggml_op_desc(src)},
++            {"ne", src->ne},
++            {"dumped", it == dumped.end() ? json(nullptr) : json::array({step, it->second})},
++        };
++    }
+ 
+     void write_tensor(const ggml_tensor * t) {
+         const size_t span = ggml_nbytes(t);
+@@ -151,9 +191,9 @@ struct tensor_dump {
+         if (size) {
+             payloads.write(reinterpret_cast<const char *>(data), size);
+         }
+-        tensors.push_back({
++        json entry = {
+             {"step", step},
+-            {"seq", seq++},
++            {"seq", seq},
+             {"name", t->name},
+             {"op", ggml_op_desc(t)},
+             {"type", ggml_type_name(t->type)},
+@@ -161,20 +201,36 @@ struct tensor_dump {
+             {"offset", offset},
+             {"nbytes", size},
+             {"fnv1a64", fnv1a64(data, size)},
+-        });
++            {"src", json::array()},
++        };
++        for (const auto * src : t->src) {
++            if (src) {
++                entry["src"].push_back(describe_source(src));
++            }
++        }
++        if (t->view_src) {
++            entry["view_src"] = describe_source(t->view_src);
++        }
++        tensors.push_back(std::move(entry));
++        dumped[t] = seq++;
+         offset += size;
+-        logits_nodes += std::strcmp(t->name, "result_output") == 0;
+     }
+ };
+ 
+ static bool dump_cb_eval(ggml_tensor * t, bool ask, void * user_data) {
+     auto & dump = *static_cast<tensor_dump *>(user_data);
+     if (ask) {
+-        return !dump.error && (std::strcmp(t->name, "result_output") == 0 || !dump.filter ||
++        const bool selected = !dump.error && (std::strcmp(t->name, "result_output") == 0 || !dump.filter ||
+                 std::regex_search(t->name, *dump.filter));
++        if (!selected) {
++            // Metadata can identify a graph boundary even when its payload is filtered out.
++            dump.observe_node(t);
++        }
++        return selected;
+     }
+     try {
+         dump.write_tensor(t);
++        dump.observe_node(t);
+     } catch (...) {
+         // Let the scheduler finish the current decode before reporting a write failure.
+         dump.error = std::current_exception();
+@@ -246,6 +302,11 @@ static void run(common_params & params, const std::vector<std::string> & args) {
+     if (!model || !ctx) {
+         throw std::runtime_error("failed to initialize model and context");
+     }
++    if (llama_mtp_fused(ctx)) {
++        const auto layer = std::to_string(llama_model_n_layer(model));
++        dump.mtp_cache_end = "attn_output-" + layer;
++        dump.mtp_draft_end = "mtp_draft-" + layer;
++    }
+     const auto * vocab = llama_model_get_vocab(model);
+     auto tokens = common_tokenize(vocab, input, llama_vocab_get_add_bos(vocab), false);
+     if (params.dump_max_tokens > 0 && tokens.size() > size_t(params.dump_max_tokens)) {
+@@ -283,6 +344,7 @@ static void run(common_params & params, const std::vector<std::string> & args) {
+             dump.step = steps.size();
+             dump.seq = 0;
+             dump.logits_nodes = 0;
++            dump.reset_sources();
+             LOG_INF("step %zu %s: %d tokens at position %d\n", dump.step, kind, n, pos);
+             const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+             if (dump.error) {
+-- 
+2.56.0.windows.4
+

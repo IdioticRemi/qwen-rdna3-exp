@@ -186,3 +186,53 @@ fn real_model_validates() {
     let engram = GgufFile::open(root.join("engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file")).unwrap();
     println!("engram: {} tensors", engram.tensors.len());
 }
+
+/// Maps the real model: mapped bytes equal `read_tensor_bytes`, rows/expert slices are in bounds
+/// (including the 10.9 GiB PLE tensor in shard 2), and the share lock blocks writers while mapped.
+#[test]
+#[ignore = "reads the real model from models/; run via `-- --ignored`"]
+fn real_model_maps() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../models/Qwen4-35B-A3B-GGUF");
+    let first = root.join("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let m = MappedModel::open(&first).unwrap();
+    let mut checked = 0;
+    for (g, t) in m.model().tensors().filter(|(_, t)| t.nbytes <= 8 << 20).take(64) {
+        let mapped = m.require(&t.name).unwrap();
+        assert_eq!(
+            mapped.bytes,
+            g.read_tensor_bytes(t, 8 << 20).unwrap().as_slice(),
+            "{}",
+            t.name
+        );
+        checked += 1;
+    }
+    let (_, ple) = m
+        .model()
+        .tensors()
+        .find(|(_, t)| t.ty.name() == "iq4_nl")
+        .unwrap();
+    let ple = m.require(&ple.name).unwrap();
+    let last = ple.row(ple.n_rows() - 1).unwrap();
+    assert_eq!(last.len(), ple.row_bytes());
+    let exps = m
+        .model()
+        .tensors()
+        .find(|(_, t)| t.name.ends_with("ffn_down_exps.weight"))
+        .unwrap()
+        .1;
+    let exps = m.require(&exps.name).unwrap();
+    let n_exp = usize::try_from(exps.info.ne[2]).unwrap();
+    assert!(exps.matrix(n_exp - 1).is_some() && exps.matrix(n_exp).is_none());
+    println!(
+        "compared {checked} tensors; PLE {} rows of {} B; {} experts",
+        ple.n_rows(),
+        ple.row_bytes(),
+        n_exp
+    );
+
+    let denied = std::fs::OpenOptions::new().write(true).open(&first);
+    assert!(
+        denied.is_err(),
+        "writer must be refused while the model is mapped"
+    );
+}
