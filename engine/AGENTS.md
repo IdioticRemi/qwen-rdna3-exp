@@ -89,9 +89,25 @@ Run every `cargo` command from `engine/`.
 - **Numerics rule: llama.cpp's Vulkan matvec path decides the rounding** (`ggml_vk_should_use_mmvq`):
   - `n = 1`, `k >= 2048`, type not `q8_0` (e.g. routed IQ4_XS gate/up): **MMVQ**. Activations are rounded to **q8_1** (32-blocks, `d = amax/127` stored as f16).
   - `n = 1` with `q8_0` or `k < 2048` (shared expert, q4_K down): **dequant matvec** with exact f32 activations.
-  - `n > 1`: **MMVQ for every type**. Batches/verify therefore round activations to q8_1 even where decode does not.
+  - `n = 2..8` (verify batches): **MMVQ** for most types, with two exceptions measured on the oracle:
+    - `q6_K` never uses MMVQ on AMD (HC `up`, `output.weight`) and stays exact f32.
+    - The RDNA 3 special case `q8_0`, `m = 260`, `n = 2`, `k = 8192` (two-column HC down) stays f32.
+  - Prefill (wide `n`, e.g. 32): **MMQ** (q8_1 tiles) for quantized weights, including q6_K. The output-head HC down/up sees only the selected output rows, so it may fall back to the f32 matvec.
+  - K-quant MMVQ/MMQ applies the block-min term with q8_1's independently rounded f16 block sum. Modelling this brings GDN `q5_K` QKVZ from 5.7e-4 to 9e-8.
+  - BF16 weights (PLE key/value, indexer): f32 activations at n = 1..8, BF16 activations in prefill.
+  - The PLE depthwise conv runs through an f16 matmul in batches: taps are rounded to f16 and accumulated in f16 for n > 1.
   - Modelling the right path reproduces the oracle to ~1e-7 normalised error. Using the wrong path shows ~1e-2 (cos ~0.99996), which is *not* a bug.
   - Known residual: K-quant MMVQ (q4_K, n > 1) is ~2e-3 off, because it applies the block-min term via q8_1's `s = f16(d * sum(q))`.
+  - Measured references: `crates/qx-oracle/tests/{moe,hc,gdn,ple}_vs_dump.rs` (Phase 2c by Sol). Every op is within ~1e-7 at n = 1/4 under the right path model; prefill chains reach 1e-4 because q8_1 re-quantization amplifies one-code differences.
   - Engine choice to make in Phase 3: either replicate this path selection for bit-closeness, or use exact f32 activations everywhere (more accurate, ~1e-2 per-op deviation) and judge only by end-to-end KL/PPL (`PLAN.md` §5).
+- **Phase 2 CPU half: COMPLETE (2026-12-09).** Every op of a forward pass has an f64 reference in `qx-ref` (`ops`, `hc`, `gdn`, `ple`, `qsa`), checked against the Vulkan oracle on real weights by `crates/qx-oracle/tests/{moe,hc,gdn,ple,qsa,head}_vs_dump.rs` (`cargo test --release -p qx-oracle -- --ignored`, CPU only, about 70 s).
+  - Single ops are within ~1e-7 under the right kernel-path model. KV and pooled-key `SET_ROWS` q8_0 payloads are byte-exact (440/440). Top-k sets match 454/454 with no cutoff ties.
+  - `TOP_K_MASK` / `TOP_K_CELLS` are exact; needle indexer scores 7e-8; output logits KL ~1e-13 with top-1 14/14.
+  - Documented residual: `FLASH_ATTN_EXT` (CM1) is ~8e-4 normalised error, cosine > 0.99999999. Scaled Q, K/V, exp and pairwise P x V products are rounded to f16 in the kernel, and the reference models P x V only approximately.
+  - Needle `attn_output-3/39` is not independently reproducible: that dump lacks the main Q/K/V and gate inputs. Fix this when dumps are regenerated with patch 0030 (needs a GPU run, ask the user).
+  - More kernel numerics (Sol, Phase 2d):
+    - The scalar indexer rounds products and sums to f16; CM1 rounds Q/K to f16 and accumulates in f32.
+    - RDNA 3 q8_0 cache quantization has its own midpoint rounding.
+    - Vulkan RoPE uses `pow` per phase, not the CPU recurrence.
 - **GPU courtesy:** the user games on this PC. Never load the full model (any `llama-*` run or engine model load) without asking first.
 - **Next:** Phase 2 (kernel lab: port one layer of each type and match the oracle).

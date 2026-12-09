@@ -6,7 +6,11 @@
 //! [`dequant`] follows ggml's `f32` dequantization arithmetic for bitwise comparison.
 
 pub mod dequant;
+pub mod gdn;
+pub mod hc;
 pub mod ops;
+pub mod ple;
+pub mod qsa;
 
 pub use half::f16;
 
