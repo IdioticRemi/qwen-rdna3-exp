@@ -1,0 +1,7 @@
+[[kernel]]
+name = "vec_add"
+src = "vec_add.comp"
+
+[[kernel]]
+name = "coopmat_gemm_f16"
+src = "coopmat_gemm_f16.comp"

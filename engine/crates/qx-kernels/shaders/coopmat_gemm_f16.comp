@@ -1,0 +1,37 @@
+#version 450
+// C[M,N] (f32) = A[M,K] (f16, row-major) * B[K,N] (f16, row-major) via VK_KHR_cooperative_matrix 16x16x16.
+// One subgroup per workgroup computes one 16x16 output tile; M, N, K must be multiples of 16.
+// Workgroup size == SUBGROUP_SIZE, pinned by requiredSubgroupSize at pipeline creation (32 or 64).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SUBGROUP_SIZE = 64;
+
+layout(push_constant) uniform Push {
+    uint m;
+    uint n;
+    uint k;
+} p;
+
+layout(binding = 0) readonly buffer A { float16_t a[]; };
+layout(binding = 1) readonly buffer B { float16_t b[]; };
+layout(binding = 2) writeonly buffer C { float c[]; };
+
+void main() {
+    const uint tm = gl_WorkGroupID.y * 16;
+    const uint tn = gl_WorkGroupID.x * 16;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint kk = 0; kk < p.k; kk += 16) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+        coopMatLoad(ma, a, tm * p.k + kk, p.k, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mb, b, kk * p.n + tn, p.n, gl_CooperativeMatrixLayoutRowMajor);
+        acc = coopMatMulAdd(ma, mb, acc);
+    }
+    coopMatStore(acc, c, tm * p.n + tn, p.n, gl_CooperativeMatrixLayoutRowMajor);
+}

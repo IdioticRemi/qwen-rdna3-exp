@@ -1,0 +1,28 @@
+[package]
+name = "qx-vk"
+description = "gfx1100-only Vulkan compute runtime (the only crate besides qx-gguf allowed to use unsafe)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[dependencies]
+ash = "0.38.0"
+bytemuck = "1.25.2"
+qx-spirv = { version = "0.1.0", path = "../qx-spirv" }
+
+[dev-dependencies]
+half = "2.7.1"
+qx-kernels = { path = "../qx-kernels" }
+qx-ref = { path = "../qx-ref" }
+rand = "0.10.5"

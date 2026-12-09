@@ -1,0 +1,15 @@
+[package]
+name = "qx-lab"
+description = "Kernel lab CLI: caps, microbench, layer replay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+qx-vk = { version = "0.1.0", path = "../qx-vk" }

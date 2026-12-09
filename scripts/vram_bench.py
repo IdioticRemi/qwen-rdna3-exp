@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -18,7 +19,27 @@ def configure_stdio():
                 pass
 
 
+def qx_engine_gpu_lock_held() -> bool:
+    """True while a Rust `engine/` (qx-vk) process holds the GPU.
+
+    qx-vk opens %TEMP%/qx-rdna3-gpu.lock with share mode 0 for its whole lifetime, so any other
+    open fails with a sharing violation (PermissionError) exactly while the engine uses the GPU.
+    """
+    lock = os.path.join(tempfile.gettempdir(), "qx-rdna3-gpu.lock")
+    if not os.path.exists(lock):
+        return False
+    try:
+        with open(lock, "rb"):
+            return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def find_running_llama_procs() -> list[str]:
+    if qx_engine_gpu_lock_held():
+        return ["qx engine (GPU lock %TEMP%\\qx-rdna3-gpu.lock held)"]
     try:
         out = subprocess.check_output(
             [
