@@ -86,7 +86,12 @@ fn gpu_env(c: &mut Command, validation: bool) {
         .env("DISABLE_VK_LAYER_VALVE_steam_fossilize_1", "1")
         .env("EOS_OVERLAY_DISABLE", "1")
         .env("VK_ADD_LAYER_PATH", sdk_bin)
-        .env("QX_VK_VALIDATION", if validation { "1" } else { "0" });
+        .env("QX_VK_VALIDATION", if validation { "1" } else { "0" })
+        // queue behind other engine GPU processes (parallel agents) instead of failing
+        .env(
+            "QX_GPU_WAIT_SECS",
+            std::env::var("QX_GPU_WAIT_SECS").unwrap_or_else(|_| "900".into()),
+        );
 }
 
 fn refuse_if_llama_running() -> Result<()> {
@@ -111,7 +116,6 @@ fn refuse_if_llama_running() -> Result<()> {
 }
 
 fn test_gpu(rest: &[String]) -> Result<()> {
-    refuse_if_llama_running()?;
     let validation = !rest.iter().any(|a| a == "--no-validation");
     let filter: Vec<&String> = rest.iter().filter(|a| !a.starts_with("--")).collect();
     let mut c = cargo();

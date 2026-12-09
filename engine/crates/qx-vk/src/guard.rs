@@ -30,6 +30,29 @@ pub fn acquire() -> Result<()> {
         return Ok(());
     }
 
+    // Optional queueing: with QX_GPU_WAIT_SECS=N, wait up to N seconds for a busy GPU (another
+    // qx process or a llama-* process) instead of failing immediately. Never kills anything.
+    let wait = std::env::var("QX_GPU_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+    let file = loop {
+        match try_lock() {
+            Ok(file) => break file,
+            Err(e) if std::time::Instant::now() < deadline => {
+                let _ = e;
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    *held = Some(file);
+    Ok(())
+}
+
+/// One attempt: no `llama-*` process alive and the lock file opened exclusively.
+fn try_lock() -> Result<File> {
     let llama = running_llama_processes()?;
     if !llama.is_empty() {
         return Err(Error::Guard(format!(
@@ -38,9 +61,8 @@ pub fn acquire() -> Result<()> {
             llama.join(", ")
         )));
     }
-
     let path = lock_path();
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -52,9 +74,7 @@ pub fn acquire() -> Result<()> {
                 "GPU lock {} is held by another qx process ({e}). Run GPU work strictly one process at a time.",
                 path.display()
             ))
-        })?;
-    *held = Some(file);
-    Ok(())
+        })
 }
 
 /// Names (`image (pid)`) of running processes whose image name starts with `llama-`.

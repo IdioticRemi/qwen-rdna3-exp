@@ -75,6 +75,8 @@ pub struct Caps {
     pub max_storage_buffer_range: u32,
     /// `maintenance4` `maxBufferSize` (2 GiB on this driver): weights must be split across buffers.
     pub max_buffer_size: u64,
+    /// Required alignment of storage-buffer binding offsets.
+    pub min_storage_buffer_offset_alignment: u64,
     pub timestamp_period_ns: f32,
     pub timestamp_valid_bits: u32,
     pub queue_family: u32,
@@ -509,6 +511,7 @@ fn build_device(
         max_push_constants_bytes: limits.max_push_constants_size,
         max_storage_buffer_range: limits.max_storage_buffer_range,
         max_buffer_size: pm4.max_buffer_size,
+        min_storage_buffer_offset_alignment: limits.min_storage_buffer_offset_alignment,
         timestamp_period_ns: limits.timestamp_period,
         timestamp_valid_bits,
         queue_family,

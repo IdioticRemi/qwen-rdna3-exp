@@ -197,6 +197,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "qx-model"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "qx-gguf",
+ "qx-kernels",
+ "qx-oracle",
+ "qx-ref",
+ "qx-vk",
+ "rand",
+]
+
+[[package]]
 name = "qx-oracle"
 version = "0.1.0"
 dependencies = [

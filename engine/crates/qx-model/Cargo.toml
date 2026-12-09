@@ -1,0 +1,23 @@
+[package]
+name = "qx-model"
+description = "Qwen4 model on qx-vk: GPU weight upload, typed GPU ops (ported kernels), layer/forward plans"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+bytemuck = "1.25.2"
+qx-gguf = { version = "0.1.0", path = "../qx-gguf" }
+qx-kernels = { version = "0.1.0", path = "../qx-kernels" }
+qx-vk = { version = "0.1.0", path = "../qx-vk" }
+
+[dev-dependencies]
+qx-oracle = { path = "../qx-oracle" }
+qx-ref = { path = "../qx-ref" }
+rand = "0.10.5"

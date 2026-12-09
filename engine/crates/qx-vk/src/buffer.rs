@@ -224,6 +224,63 @@ impl Buffer {
     }
 }
 
+/// A bindable byte range of a [`Buffer`] (e.g. one expert matrix inside a 3-D weight tensor).
+///
+/// Created by [`Buffer::slice`] (bounds- and alignment-checked) or from `&Buffer` (whole buffer).
+#[derive(Debug, Clone, Copy)]
+pub struct BufRef<'a> {
+    pub(crate) buffer: &'a Buffer,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+
+impl<'a> From<&'a Buffer> for BufRef<'a> {
+    fn from(buffer: &'a Buffer) -> Self {
+        Self {
+            buffer,
+            offset: 0,
+            size: buffer.size,
+        }
+    }
+}
+
+impl<'a> BufRef<'a> {
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+impl Buffer {
+    /// The range `offset..offset + size`. `offset` must be a multiple of the device's
+    /// `minStorageBufferOffsetAlignment` so the range can be bound as a storage buffer.
+    pub fn slice(&self, offset: u64, size: u64) -> Result<BufRef<'_>> {
+        let align = self.shared.caps.min_storage_buffer_offset_alignment.max(1);
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| Error::Invalid("slice overflow".into()))?;
+        if size == 0 || end > self.size {
+            return Err(Error::Invalid(format!(
+                "slice {offset}..{end} out of bounds for buffer of {} bytes",
+                self.size
+            )));
+        }
+        if !offset.is_multiple_of(align) {
+            return Err(Error::Invalid(format!(
+                "slice offset {offset} is not a multiple of minStorageBufferOffsetAlignment {align}"
+            )));
+        }
+        Ok(BufRef {
+            buffer: self,
+            offset,
+            size,
+        })
+    }
+}
+
 impl Drop for Buffer {
     fn drop(&mut self) {
         let dev = &self.shared.device;

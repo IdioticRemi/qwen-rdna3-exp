@@ -5,7 +5,7 @@
 //! borrowed for `'a`, which outlives the whole `run` call, so nothing can be dropped while the GPU
 //! may still use it. Record-once/replay-many comes in Phase 3.
 
-use crate::buffer::{Buffer, MemoryKind};
+use crate::buffer::{BufRef, Buffer, MemoryKind};
 use crate::device::{self, Caps, GpuOptions, Shared, VramStatus};
 use crate::error::{Error, Result, VkContext};
 use crate::kernel::{Kernel, descriptor_type};
@@ -186,6 +186,29 @@ impl Gpu {
         self.run(|r| r.copy(&staging, dst, size)).map(|_| ())
     }
 
+    /// Copy `data` into `dst` starting at byte `offset` (staging copy for device-only memory).
+    pub fn upload_at<T: bytemuck::Pod>(&mut self, dst: &mut Buffer, offset: u64, data: &[T]) -> Result<()> {
+        if dst.kind().is_mapped() {
+            return dst.write(offset, data);
+        }
+        let staging = Buffer::from_slice(self, MemoryKind::HostUpload, data)?;
+        let size = staging.size();
+        let dst: &Buffer = dst;
+        let dst_range = BufRef {
+            buffer: dst,
+            offset,
+            size,
+        };
+        if offset.checked_add(size).is_none_or(|end| end > dst.size()) {
+            return Err(Error::Invalid(format!(
+                "upload of {size} bytes at {offset} exceeds {} bytes",
+                dst.size()
+            )));
+        }
+        self.run(|r| r.copy_range((&staging).into(), dst_range))
+            .map(|_| ())
+    }
+
     /// Read any buffer back to the host (via a staging buffer for device-only memory).
     pub fn download<T: bytemuck::Pod>(&mut self, src: &Buffer) -> Result<Vec<T>> {
         if src.kind().is_mapped() {
@@ -251,6 +274,19 @@ impl<'a> Recorder<'a> {
         push: &P,
         groups: [u32; 3],
     ) -> Result<()> {
+        let refs: Vec<BufRef<'a>> = buffers.iter().map(|&b| b.into()).collect();
+        self.dispatch_raw(kernel, &refs, bytemuck::bytes_of(push), groups)
+    }
+
+    /// Like [`Self::dispatch`] but binds buffer ranges ([`Buffer::slice`]), e.g. one expert's
+    /// weights inside a larger tensor buffer.
+    pub fn dispatch_ranges<P: bytemuck::Pod>(
+        &mut self,
+        kernel: &'a Kernel,
+        buffers: &[BufRef<'a>],
+        push: &P,
+        groups: [u32; 3],
+    ) -> Result<()> {
         self.dispatch_raw(kernel, buffers, bytemuck::bytes_of(push), groups)
     }
 
@@ -261,13 +297,14 @@ impl<'a> Recorder<'a> {
         buffers: &[&'a Buffer],
         groups: [u32; 3],
     ) -> Result<()> {
-        self.dispatch_raw(kernel, buffers, &[], groups)
+        let refs: Vec<BufRef<'a>> = buffers.iter().map(|&b| b.into()).collect();
+        self.dispatch_raw(kernel, &refs, &[], groups)
     }
 
     fn dispatch_raw(
         &mut self,
         kernel: &'a Kernel,
-        buffers: &[&'a Buffer],
+        buffers: &[BufRef<'a>],
         push: &[u8],
         groups: [u32; 3],
     ) -> Result<()> {
@@ -302,15 +339,15 @@ impl<'a> Recorder<'a> {
             )));
         }
         for b in buffers {
-            self.same_device(&b.shared, "buffer")?;
+            self.same_device(&b.buffer.shared, "buffer")?;
         }
 
         let infos: Vec<vk::DescriptorBufferInfo> = buffers
             .iter()
             .map(|b| vk::DescriptorBufferInfo {
-                buffer: b.buffer,
-                offset: 0,
-                range: vk::WHOLE_SIZE,
+                buffer: b.buffer.buffer,
+                offset: b.offset,
+                range: b.size,
             })
             .collect();
         let writes: Vec<vk::WriteDescriptorSet> = meta
@@ -408,6 +445,30 @@ impl<'a> Recorder<'a> {
             self.shared
                 .device
                 .cmd_copy_buffer(self.cmd, src.buffer, dst.buffer, &region)
+        };
+        Ok(())
+    }
+
+    /// Copy `src` into `dst` (equal-sized ranges, possibly at offsets).
+    pub fn copy_range(&mut self, src: BufRef<'a>, dst: BufRef<'a>) -> Result<()> {
+        self.same_device(&src.buffer.shared, "copy source")?;
+        self.same_device(&dst.buffer.shared, "copy destination")?;
+        if src.size != dst.size {
+            return Err(Error::Invalid(format!(
+                "copy_range sizes differ: {} vs {}",
+                src.size, dst.size
+            )));
+        }
+        let region = [vk::BufferCopy {
+            src_offset: src.offset,
+            dst_offset: dst.offset,
+            size: src.size,
+        }];
+        // SAFETY: recording; both buffers are valid for 'a; BufRef ranges are in bounds by construction.
+        unsafe {
+            self.shared
+                .device
+                .cmd_copy_buffer(self.cmd, src.buffer.buffer, dst.buffer.buffer, &region)
         };
         Ok(())
     }

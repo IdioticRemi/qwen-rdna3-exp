@@ -38,13 +38,29 @@ fn build() -> Result<(), String> {
         println!("cargo:rerun-if-env-changed={var}");
     }
     println!("cargo:rerun-if-changed=kernels.toml");
+    println!("cargo:rerun-if-changed=manifests");
     println!("cargo:rerun-if-changed=shaders");
 
     let crate_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let shaders = crate_dir.join("shaders");
-    let manifest = read(&crate_dir.join("kernels.toml"))?;
-    let manifest: Manifest = toml::from_slice(&manifest).map_err(|error| format!("kernels.toml: {error}"))?;
+    // `kernels.toml` plus every `manifests/*.toml` (sorted), so parallel workstreams each own a
+    // manifest file. Kernel names must be unique across all of them.
+    let mut manifest_paths = vec![crate_dir.join("kernels.toml")];
+    if let Ok(dir) = fs::read_dir(crate_dir.join("manifests")) {
+        let mut extra: Vec<PathBuf> = dir
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "toml"))
+            .collect();
+        extra.sort();
+        manifest_paths.extend(extra);
+    }
+    let mut manifest = Manifest { kernel: Vec::new() };
+    for path in &manifest_paths {
+        let part: Manifest =
+            toml::from_slice(&read(path)?).map_err(|error| format!("{}: {error}", path.display()))?;
+        manifest.kernel.extend(part.kernel);
+    }
     let glslc = qx_spirv::tools::find("QX_GLSLC", "glslc", &crate_dir)?;
     let spirv_val = qx_spirv::tools::find("QX_SPIRV_VAL", "spirv-val", &crate_dir)?;
 

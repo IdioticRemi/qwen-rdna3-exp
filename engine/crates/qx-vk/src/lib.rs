@@ -22,7 +22,7 @@ mod gpu;
 pub mod guard;
 mod kernel;
 
-pub use buffer::{Buffer, MemoryKind};
+pub use buffer::{BufRef, Buffer, MemoryKind};
 pub use device::{
     Caps, CoopMatrixShape, DEVICE_NAVI31, GpuOptions, VENDOR_AMD, VramStatus, validation_error_count,
 };

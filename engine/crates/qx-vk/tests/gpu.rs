@@ -250,3 +250,40 @@ fn misuse_is_rejected_not_executed() {
     assert!(matches!(small.write(8, &[0u32; 4]), Err(Error::Invalid(_))));
     assert_no_validation_errors();
 }
+
+#[test]
+#[ignore = "needs the RX 7900 XTX; run via `cargo xtask test-gpu`"]
+fn vec_add_on_buffer_slices_and_offset_upload() {
+    let mut gpu = gpu();
+    let align = gpu.caps().min_storage_buffer_offset_alignment.max(4);
+    let n = 1000usize;
+    let bytes = (n * 4) as u64;
+    let (a, b) = (random_f32(n, 7), random_f32(n, 8));
+    // a and b live at aligned offsets inside one device-local buffer; c is a slice of another
+    let off_b = bytes.next_multiple_of(align);
+    let mut packed = Buffer::new(&gpu, off_b + bytes, MemoryKind::Device).unwrap();
+    gpu.upload_at(&mut packed, 0, &a).unwrap();
+    gpu.upload_at(&mut packed, off_b, &b).unwrap();
+    let out = Buffer::new(&gpu, align + bytes, MemoryKind::DeviceMapped).unwrap();
+    let kernel = Kernel::new(&gpu, &vec_add::META, &KernelOptions::default()).unwrap();
+    let push = vec_add::Push {
+        n: n as u32,
+        alpha: 0.5,
+    };
+    let refs = [
+        packed.slice(0, bytes).unwrap(),
+        packed.slice(off_b, bytes).unwrap(),
+        out.slice(align, bytes).unwrap(),
+    ];
+    gpu.run(|r| r.dispatch_ranges(&kernel, &refs, &push, [kernel.groups_x(n as u32), 1, 1]))
+        .unwrap();
+    let all: Vec<f32> = out.to_vec().unwrap();
+    let got = &all[(align / 4) as usize..];
+    let want = qx_ref::vec_add(&a, &b, 0.5);
+    qx_ref::compare(got, &want, 1e-6, 1e-6).assert_ok("vec_add on slices", got, &want);
+    // misaligned slices are rejected before reaching Vulkan
+    if align > 4 {
+        assert!(matches!(packed.slice(4, 16), Err(Error::Invalid(_))));
+    }
+    assert_no_validation_errors();
+}
