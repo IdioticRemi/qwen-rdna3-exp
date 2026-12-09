@@ -53,8 +53,8 @@ Run every `cargo` command from `engine/`.
    - `scripts/vram_bench.py` honours the same lock.
    - Never bypass it.
 6. **VRAM:** device-local allocations are checked against the `VK_EXT_memory_budget` budget minus a 512 MiB margin.
-   - **Known gap:** that budget is per-process. It does *not* subtract what DWM, browsers and other apps are using (measured: budget 23,748 MiB with "0 MiB in use").
-   - Before model-sized allocations (Phase 4), add a system-wide dedicated-usage check (PDH `GPU Adapter Memory\Dedicated Usage`, like `scripts/vram_bench.py`).
+   - That budget is per-process: it does not subtract what DWM, browsers and games hold.
+   - Above 4 GiB of own usage, `qx-vk` therefore also caps at `QX_VRAM_CEILING_MIB` (default 23,600) minus the other processes' dedicated usage. That usage is measured once via the PDH counter `GPU Adapter Memory\Dedicated Usage`, in `qx_vk::vram`.
 7. **Buffer limits (measured):**
    - `maxBufferSize` is **2 GiB** and `maxStorageBufferRange` is 4 GiB - 1 MiB.
    - Model weights (about 20 GiB) must be split across many buffers.

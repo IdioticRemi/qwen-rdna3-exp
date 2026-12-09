@@ -103,6 +103,8 @@ pub(crate) struct Shared {
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub vram_heap: u32,
     pub vram_margin: u64,
+    /// Dedicated VRAM held by *other* processes, measured once on first large allocation.
+    pub others_baseline: std::sync::OnceLock<u64>,
     pub caps: Caps,
 }
 
@@ -175,17 +177,30 @@ impl Shared {
     /// Refuse a device-local allocation that would push usage past `budget - margin`.
     pub fn check_vram(&self, requested: u64) -> Result<()> {
         let s = self.vram_status();
-        if s.usage + requested + self.vram_margin > s.budget {
+        // VK_EXT_memory_budget only sees this process, so it cannot protect the WDDM spill cliff
+        // while DWM, browsers, games etc. hold VRAM. Once our own usage gets large, also cap at
+        // `ceiling - (system usage of other processes at first measurement)`.
+        let mut budget = s.budget;
+        if s.usage + requested > SYSTEM_CHECK_ABOVE {
+            let others = *self.others_baseline.get_or_init(|| {
+                crate::vram::system_dedicated_usage().map_or(0, |sys| sys.saturating_sub(s.usage))
+            });
+            budget = budget.min(crate::vram::wddm_ceiling().saturating_sub(others));
+        }
+        if s.usage + requested + self.vram_margin > budget {
             return Err(Error::VramBudget {
                 requested,
                 usage: s.usage,
-                budget: s.budget,
+                budget,
                 margin: self.vram_margin,
             });
         }
         Ok(())
     }
 }
+
+/// Own usage above which the system-wide (other processes) VRAM check kicks in.
+const SYSTEM_CHECK_ABOVE: u64 = 4 << 30;
 
 unsafe extern "system" fn debug_callback(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
@@ -530,6 +545,7 @@ fn build_device(
         memory,
         vram_heap,
         vram_margin: opts.vram_margin_mib << 20,
+        others_baseline: std::sync::OnceLock::new(),
         caps,
     }))
 }

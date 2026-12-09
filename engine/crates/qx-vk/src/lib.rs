@@ -21,6 +21,7 @@ mod error;
 mod gpu;
 pub mod guard;
 mod kernel;
+pub mod vram;
 
 pub use buffer::{BufRef, Buffer, MemoryKind};
 pub use device::{
