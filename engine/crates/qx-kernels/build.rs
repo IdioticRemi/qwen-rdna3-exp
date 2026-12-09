@@ -291,11 +291,13 @@ fn check_optimized(named: &Reflection, shipped: &Reflection) -> Result<(), Strin
             })
             .collect::<Vec<_>>()
     };
+    // `-O` may drop unused spec constants; Vulkan ignores specialization entries for ids the module
+    // does not contain, so the shipped set must be a subset of the named one with identical entries.
     let before = spec_layout(named);
     let after = spec_layout(shipped);
-    if before != after {
+    if let Some(changed) = after.iter().find(|entry| !before.contains(entry)) {
         return Err(format!(
-            "optimizer changed specialization constants (id, type, default bits): {before:?} -> {after:?}"
+            "optimizer changed specialization constant (id, type, default bits) {changed:?}; named: {before:?}"
         ));
     }
     for member in &shipped.push_members {

@@ -519,8 +519,50 @@ impl<'a> Module<'a> {
     }
 
     fn push_type(&self, id: u32) -> Result<(PushType, u32, u32), String> {
-        if let Some(Type::Array(element, length_id)) = self.types.get(&id) {
-            let element = self.push_element(*element)?;
+        if let Some(Type::Array(element_ty, length_id)) = self.types.get(&id) {
+            // A contiguous multi-dimensional array (`uint nb[N][4]`, outer stride = inner size)
+            // has exactly the layout of a flat 1-D array of N * inner elements.
+            if let Some(Type::Array(..)) = self.types.get(element_ty) {
+                if self.spec_id(*length_id).is_some() {
+                    return Err("unsupported push-constant array with specialized length".into());
+                }
+                let outer = self.literal_u32(*length_id)?;
+                let outer_stride = self
+                    .decorations
+                    .get(&id)
+                    .and_then(|deco| deco.array_stride)
+                    .ok_or("missing ArrayStride")?;
+                let (inner, inner_size, alignment) = self.push_type(*element_ty)?;
+                let PushType::Array {
+                    element,
+                    length,
+                    stride,
+                } = inner
+                else {
+                    return Err("unexpected nested push-constant array".into());
+                };
+                if outer_stride != inner_size || stride != element.size() {
+                    return Err(format!(
+                        "non-contiguous nested push-constant array (outer stride {outer_stride}, inner size {inner_size})"
+                    ));
+                }
+                let length = outer
+                    .checked_mul(length)
+                    .ok_or("push-constant array length overflows")?;
+                let size = length
+                    .checked_mul(stride)
+                    .ok_or("push-constant array size overflows")?;
+                return Ok((
+                    PushType::Array {
+                        element,
+                        length,
+                        stride,
+                    },
+                    size,
+                    alignment,
+                ));
+            }
+            let element = self.push_element(*element_ty)?;
             if self.spec_id(*length_id).is_some() {
                 return Err("unsupported push-constant array with specialized length".into());
             }
