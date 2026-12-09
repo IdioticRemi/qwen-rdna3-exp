@@ -548,7 +548,7 @@ fn generate_push(generated: &mut String, reflection: &Reflection) -> Result<(), 
                 if padding > 0 {
                     let wrapper = format!("PushArrayElement{index}");
                     let default = if padding <= 32 { "Default, " } else { "" };
-                    writeln!(generated, "    #[repr(C)]").unwrap();
+                    writeln!(generated, "    #[repr(C)]\n    #[allow(non_snake_case)] // field names mirror the GLSL push-constant names").unwrap();
                     writeln!(generated, "    #[derive(Clone, Copy, Debug, {default}PartialEq, bytemuck::Pod, bytemuck::Zeroable)]").unwrap();
                     writeln!(generated, "    pub struct {wrapper} {{").unwrap();
                     if element.scalar == PushScalar::F16 {
@@ -595,7 +595,11 @@ fn generate_push(generated: &mut String, reflection: &Reflection) -> Result<(), 
         derive_default &= tail <= 32;
     }
     let default = if derive_default { "Default, " } else { "" };
-    writeln!(generated, "    #[repr(C)]").unwrap();
+    writeln!(
+        generated,
+        "    #[repr(C)]\n    #[allow(non_snake_case)] // field names mirror the GLSL push-constant names"
+    )
+    .unwrap();
     writeln!(
         generated,
         "    #[derive(Clone, Copy, Debug, {default}PartialEq, bytemuck::Pod, bytemuck::Zeroable)]"
