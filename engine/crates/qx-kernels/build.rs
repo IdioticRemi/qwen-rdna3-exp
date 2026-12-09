@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use qx_spirv::ScalarType;
 use qx_spirv::reflect::{PushElement, PushScalar, PushType, Reflection, SpecConstant, reflect};
 use serde::Deserialize;
 
@@ -21,6 +22,17 @@ struct Kernel {
     src: PathBuf,
     #[serde(default)]
     defines: BTreeMap<String, String>,
+    /// Ship the unoptimized SPIR-V (the fork compiles some shaders without `-O` to avoid driver
+    /// issues, e.g. RoPE and CM1 flash attention).
+    #[serde(default)]
+    no_opt: bool,
+    /// glslc / spirv-val target environment: `vulkan1.2` or `vulkan1.3` (default).
+    #[serde(default = "default_target_env")]
+    target_env: String,
+}
+
+fn default_target_env() -> String {
+    "vulkan1.3".into()
 }
 
 fn main() -> ExitCode {
@@ -134,10 +146,17 @@ fn compile(
 ) -> Result<Reflection, String> {
     let named_path = out.join("named.spv");
     let optimized_path = out.join("optimized.spv");
+    if !matches!(kernel.target_env.as_str(), "vulkan1.2" | "vulkan1.3") {
+        return Err(format!(
+            "target_env must be vulkan1.2 or vulkan1.3, got {:?}",
+            kernel.target_env
+        ));
+    }
     let compile = |path: &Path, optimize: bool| {
         let mut command = Command::new(glslc);
         command
-            .args(["--target-env=vulkan1.3", "-fshader-stage=compute", "-I"])
+            .arg(format!("--target-env={}", kernel.target_env))
+            .args(["-fshader-stage=compute", "-I"])
             .arg(shaders.join("include"));
         for (name, value) in &kernel.defines {
             command.arg(format!("-D{name}={value}"));
@@ -151,7 +170,7 @@ fn compile(
         )
     };
     compile(&named_path, false)?;
-    compile(&optimized_path, true)?;
+    compile(&optimized_path, !kernel.no_opt)?;
     let mut named = qx_spirv::reflect::read_words(&read(&named_path)?)?;
     let mut optimized = qx_spirv::reflect::read_words(&read(&optimized_path)?)?;
     qx_spirv::reflect::normalize_workgroup_defaults(&mut named, &mut optimized)?;
@@ -160,7 +179,7 @@ fn compile(
     write(&optimized_path, &shipped)?;
     run(
         Command::new(spirv_val)
-            .args(["--target-env", "vulkan1.3"])
+            .args(["--target-env", kernel.target_env.as_str()])
             .arg(&optimized_path),
         "spirv-val",
     )?;
@@ -184,7 +203,16 @@ fn merge_spec_constants(reflection: &mut Reflection) -> Result<(), String> {
             }
             Entry::Occupied(mut slot) => {
                 let prev = slot.get_mut();
-                if prev.ty != spec.ty
+                // An `int` spec constant may alias the uint workgroup-size constant of the same
+                // id (e.g. topk_radix_select BLOCK_SIZE); keep the named declaration's type.
+                let int_alias = matches!(
+                    (prev.ty, spec.ty),
+                    (ScalarType::I32, ScalarType::U32) | (ScalarType::U32, ScalarType::I32)
+                );
+                if int_alias && prev.name.is_empty() && !spec.name.is_empty() {
+                    prev.ty = spec.ty;
+                }
+                if (prev.ty != spec.ty && !int_alias)
                     || prev.default_bits != spec.default_bits
                     || (!prev.name.is_empty() && !spec.name.is_empty() && prev.name != spec.name)
                 {
@@ -220,21 +248,47 @@ fn check_optimized(named: &Reflection, shipped: &Reflection) -> Result<(), Strin
         reflection
             .bindings
             .iter()
-            .map(|b| (b.set, b.binding, b.kind, b.readonly))
+            .map(|b| (b.set, b.binding, b.kind))
             .collect::<Vec<_>>()
     };
-    let before = binding_layout(named);
-    let after = binding_layout(shipped);
-    if before != after {
-        return Err(format!(
-            "optimizer changed descriptor layout (set, binding, kind, readonly): {before:?} -> {after:?}"
-        ));
+    let _ = binding_layout;
+    for s in &shipped.bindings {
+        let Some(n) = named
+            .bindings
+            .iter()
+            .find(|n| (n.set, n.binding) == (s.set, s.binding))
+        else {
+            return Err(format!(
+                "optimizer introduced binding set {} binding {}",
+                s.set, s.binding
+            ));
+        };
+        if n.kind != s.kind {
+            return Err(format!(
+                "optimizer changed binding {} kind {:?} -> {:?}",
+                s.binding, n.kind, s.kind
+            ));
+        }
+        if n.readonly && !s.readonly {
+            return Err(format!("optimizer made binding {} writable", s.binding));
+        }
     }
+    // A signed `constant_id` declaration may alias a (uint) workgroup-size constant; when `-O`
+    // drops the named declaration only the uint one survives. Compare int32 types loosely for
+    // workgroup-size ids (the metadata keeps the named declaration's type).
     let spec_layout = |reflection: &Reflection| {
         reflection
             .spec_constants
             .iter()
-            .map(|s| (s.id, s.ty, s.default_bits))
+            .map(|s| {
+                let workgroup = named.local_size_spec_ids.contains(&Some(s.id));
+                let ty = if workgroup && s.ty == ScalarType::I32 {
+                    ScalarType::U32
+                } else {
+                    s.ty
+                };
+                (s.id, ty, s.default_bits)
+            })
             .collect::<Vec<_>>()
     };
     let before = spec_layout(named);

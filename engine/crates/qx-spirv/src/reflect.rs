@@ -440,20 +440,28 @@ impl<'a> Module<'a> {
                 instance
             }
             .to_owned();
-            if bindings
-                .insert(
-                    (set, binding),
-                    Binding {
+            // ggml shaders alias one binding with several typed views (scalar / vec4 / packed).
+            // They are one descriptor: coalesce when the kind agrees; readonly only if all are.
+            match bindings.entry((set, binding)) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(Binding {
                         set,
                         binding,
                         kind,
                         name,
                         readonly,
-                    },
-                )
-                .is_some()
-            {
-                return Err(format!("duplicate descriptor at set {set} binding {binding}"));
+                    });
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let prev = slot.get_mut();
+                    if prev.kind != kind {
+                        return Err(format!(
+                            "aliased descriptor at set {set} binding {binding} mixes {:?} and {kind:?}",
+                            prev.kind
+                        ));
+                    }
+                    prev.readonly &= readonly;
+                }
             }
         }
         Ok(bindings.into_values().collect())
@@ -545,6 +553,58 @@ impl<'a> Module<'a> {
         Ok((PushType::Value(element), element.size(), element.scalar.size()))
     }
 
+    /// Flatten a (possibly nested) push-constant struct. A member `pc` of struct type with fields
+    /// `a`, `b` becomes `pc_a`, `pc_b` at absolute offsets, so the Rust mirror stays a flat
+    /// `#[repr(C)]` struct with exactly the GPU layout.
+    #[allow(clippy::too_many_arguments)]
+    fn flatten_push_struct(
+        &self,
+        ty: u32,
+        members: &[u32],
+        base: u32,
+        prefix: &str,
+        out: &mut Vec<PushMember>,
+        block_alignment: &mut u32,
+        depth: u32,
+    ) -> Result<(), String> {
+        if depth > 4 {
+            return Err("push-constant structs nested deeper than 4 levels".into());
+        }
+        for (index, &member_ty) in members.iter().enumerate() {
+            let index = u32::try_from(index).expect("SPIR-V member count fits in u32");
+            let key = (ty, index);
+            let local = self.member_names.get(&key).cloned().unwrap_or_default();
+            let name = if prefix.is_empty() {
+                local
+            } else {
+                format!("{prefix}_{local}")
+            };
+            let offset = self
+                .member_decorations
+                .get(&key)
+                .and_then(|deco| deco.offset)
+                .ok_or_else(|| format!("push-constant member {index} ({name:?}) is missing Offset"))?;
+            let offset = base
+                .checked_add(offset)
+                .ok_or("push-constant offset overflows u32")?;
+            if let Some(Type::Struct(inner)) = self.types.get(&member_ty) {
+                self.flatten_push_struct(member_ty, inner, offset, &name, out, block_alignment, depth + 1)?;
+                continue;
+            }
+            let (ty, size, alignment) = self
+                .push_type(member_ty)
+                .map_err(|error| format!("push-constant member {index} ({name:?}): {error}"))?;
+            *block_alignment = (*block_alignment).max(alignment);
+            out.push(PushMember {
+                name,
+                offset,
+                ty,
+                size,
+            });
+        }
+        Ok(())
+    }
+
     fn push_constants(&self) -> Result<(u32, Vec<PushMember>), String> {
         let mut push = self
             .variables
@@ -560,26 +620,7 @@ impl<'a> Module<'a> {
         // Push ranges are word granular. The Rust mirror also needs its natural scalar alignment.
         let mut block_alignment = 4;
         let mut reflected = Vec::new();
-        for (index, &member_ty) in members.iter().enumerate() {
-            let index = u32::try_from(index).expect("SPIR-V member count fits in u32");
-            let key = (ty, index);
-            let name = self.member_names.get(&key).cloned().unwrap_or_default();
-            let offset = self
-                .member_decorations
-                .get(&key)
-                .and_then(|deco| deco.offset)
-                .ok_or_else(|| format!("push-constant member {index} ({name:?}) is missing Offset"))?;
-            let (ty, size, alignment) = self
-                .push_type(member_ty)
-                .map_err(|error| format!("push-constant member {index} ({name:?}): {error}"))?;
-            block_alignment = block_alignment.max(alignment);
-            reflected.push(PushMember {
-                name,
-                offset,
-                ty,
-                size,
-            });
-        }
+        self.flatten_push_struct(ty, members, 0, "", &mut reflected, &mut block_alignment, 0)?;
         reflected.sort_by_key(|member| member.offset);
         let mut end = 0;
         for member in &reflected {
@@ -668,7 +709,8 @@ pub fn normalize_workgroup_defaults(named: &mut [u32], optimized: &mut [u32]) ->
         .iter()
         .filter(|spec| !spec.name.is_empty())
     {
-        if !reflection.local_size_spec_ids.contains(&Some(spec.id)) || spec.ty != ScalarType::U32 {
+        let int32 = |ty: ScalarType| matches!(ty, ScalarType::U32 | ScalarType::I32);
+        if !reflection.local_size_spec_ids.contains(&Some(spec.id)) || !int32(spec.ty) {
             continue;
         }
         let aliases: Vec<_> = reflection
@@ -683,8 +725,9 @@ pub fn normalize_workgroup_defaults(named: &mut [u32], optimized: &mut [u32]) ->
             continue;
         }
         if spec.default_bits == 0
+            || (spec.ty == ScalarType::I32 && spec.default_bits.cast_signed() < 0)
             || aliases.iter().any(|alias| {
-                alias.ty != ScalarType::U32
+                !int32(alias.ty)
                     || (alias.default_bits != spec.default_bits
                         && (!alias.name.is_empty() || alias.default_bits != 1))
                     || (!alias.name.is_empty() && alias.name != spec.name)

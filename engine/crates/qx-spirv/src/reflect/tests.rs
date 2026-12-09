@@ -198,3 +198,58 @@ fn normalizes_the_workgroup_default_when_the_explicit_declaration_is_elided() {
         );
     }
 }
+
+const NESTED_ALIASED: &str = r#"
+#version 450
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const int BLOCK_SIZE = 128;
+struct rope_params { uint n_dims; float theta_scale; uint sections[4]; };
+layout(push_constant) uniform PC { uint ne; rope_params pc; float tail; } p;
+layout(binding = 0) readonly buffer A { float data_a[]; };
+layout(binding = 0) readonly buffer A4 { vec4 data_a4[]; };
+layout(binding = 1) buffer D { float data_d[]; };
+layout(binding = 1) buffer D4 { vec4 data_d4[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.ne) {
+        data_d[i] = data_a[i] * p.pc.theta_scale + float(p.pc.sections[2] + p.pc.n_dims) + p.tail;
+        data_d4[i] = data_a4[i] + vec4(float(BLOCK_SIZE));
+    }
+}
+"#;
+
+#[test]
+fn nested_push_structs_aliased_bindings_and_signed_workgroup_alias() {
+    let named = reflect(&compile(NESTED_ALIASED, "vulkan1.3", false)).unwrap();
+    // nested struct flattened with absolute offsets
+    let members: Vec<(&str, u32)> = named
+        .push_members
+        .iter()
+        .map(|m| (m.name.as_str(), m.offset))
+        .collect();
+    assert_eq!(
+        members,
+        vec![
+            ("ne", 0),
+            ("pc_n_dims", 4),
+            ("pc_theta_scale", 8),
+            ("pc_sections", 12),
+            ("tail", 28)
+        ]
+    );
+    assert_eq!(named.push_constant_size, 32);
+    // two typed views per binding coalesce into one descriptor each
+    assert_eq!(
+        named
+            .bindings
+            .iter()
+            .map(|b| (b.binding, b.readonly))
+            .collect::<Vec<_>>(),
+        vec![(0, true), (1, false)]
+    );
+    // int BLOCK_SIZE aliasing the uint workgroup constant normalises without error
+    let mut n = compile(NESTED_ALIASED, "vulkan1.3", false);
+    let mut o = compile(NESTED_ALIASED, "vulkan1.3", true);
+    normalize_workgroup_defaults(&mut n, &mut o).unwrap();
+    assert_eq!(reflect(&o).unwrap().local_size[0], 128);
+}
