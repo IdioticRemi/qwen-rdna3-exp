@@ -62,8 +62,8 @@ Run every `cargo` command from `engine/`.
 8. **`glslc` spec-constant aliasing:**
    - `local_size_x_id = N` plus `constant_id = N ... = V` emits two `SpecId N` constants. The workgroup one defaults to **1**.
    - `qx-kernels/build.rs` rewrites that default to `V` (and fails on conflicts), so pipelines without overrides still get the declared size.
-10. **FP16 float controls:** like the fork's `ggml_vk_create_pipeline_func`, the build inserts `RoundingModeRTE 16` + `DenormPreserve 16` (and `SPV_KHR_float_controls`) into every shipped module (`qx_spirv::patch`). `qx-vk` requires `shaderRoundingModeRTEFloat16` + `shaderDenormPreserveFloat16` (both true on gfx1100). This changes f16 conversion/arithmetic rounding: RGA numbers must come from the shipped `SPV_PATH`.
 9. **Shader compile facts:** `glslc -O` strips all `OpName`/`OpMemberName`. Reflection uses an unoptimized twin build for names and cross-checks its layout against the shipped `-O` binary.
+10. **FP16 float controls:** like the fork's `ggml_vk_create_pipeline_func`, the build inserts `RoundingModeRTE 16` + `DenormPreserve 16` (and `SPV_KHR_float_controls`) into every shipped module (`qx_spirv::patch`). `qx-vk` requires `shaderRoundingModeRTEFloat16` + `shaderDenormPreserveFloat16` (both true on gfx1100). This changes f16 conversion/arithmetic rounding: RGA numbers must come from the shipped `SPV_PATH`.
 
 ## Phase status
 
