@@ -6,7 +6,7 @@ pub mod metrics;
 
 use qx_gguf::{GgmlType, Model, Value};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -73,6 +73,29 @@ pub struct TensorEntry {
     pub offset: u64,
     pub nbytes: u64,
     pub fnv1a64: String,
+    /// Graph sources in ggml slot order, null slots omitted (optional field, patch 0030).
+    #[serde(default)]
+    pub src: Vec<SrcRef>,
+    /// Backing tensor of a view (optional field, patch 0030).
+    #[serde(default)]
+    pub view_src: Option<SrcRef>,
+}
+
+/// One graph source of a dumped tensor (`FORMAT.md`, "Optional fields").
+#[derive(Debug, Clone, Deserialize)]
+pub struct SrcRef {
+    pub name: String,
+    pub op: String,
+    pub ne: [u64; 4],
+    /// `(step, seq)` of the latest earlier dump of this exact tensor object, if any.
+    /// `None` for weights, graph inputs, scheduler copies and filtered-out nodes.
+    pub dumped: Option<[u32; 2]>,
+}
+
+impl SrcRef {
+    pub fn key(&self) -> Option<(u32, u32)> {
+        self.dumped.map(|[s, q]| (s, q))
+    }
 }
 
 impl TensorEntry {
@@ -127,6 +150,8 @@ pub struct Dump {
     pub manifest: Manifest,
     data_path: PathBuf,
     data_size: u64,
+    /// `(step, seq)` -> index into `manifest.tensors`.
+    index: HashMap<(u32, u32), usize>,
 }
 
 /// FNV-1a 64-bit hash (the dump's per-payload checksum).
@@ -160,11 +185,18 @@ impl Dump {
                 source,
             })?
             .len();
+        let index = manifest
+            .tensors
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.key(), i))
+            .collect();
         let dump = Self {
             dir,
             manifest,
             data_path,
             data_size,
+            index,
         };
         let problems = dump.structural_problems();
         if !problems.is_empty() {
@@ -240,6 +272,17 @@ impl Dump {
                 logits_steps.insert(t.step);
             }
             spans.push((t.offset, t.offset + t.nbytes, &t.name));
+            for s in t.src.iter().chain(t.view_src.as_ref()) {
+                let Some(k) = s.key() else { continue };
+                match self.entry(k.0, k.1) {
+                    None => p.push(format!("{}: src {} -> {k:?} not in dump", t.name, s.name)),
+                    Some(e) if k >= t.key() || e.name != s.name || e.ne != s.ne => p.push(format!(
+                        "{}: src {} -> {k:?} mismatched ({} {:?})",
+                        t.name, s.name, e.name, e.ne
+                    )),
+                    Some(_) => {}
+                }
+            }
         }
         spans.sort_unstable();
         for w in spans.windows(2) {
@@ -258,6 +301,24 @@ impl Dump {
 
     pub fn tensors(&self) -> &[TensorEntry] {
         &self.manifest.tensors
+    }
+
+    /// The entry recorded at `(step, seq)`.
+    pub fn entry(&self, step: u32, seq: u32) -> Option<&TensorEntry> {
+        self.index.get(&(step, seq)).map(|&i| &self.manifest.tensors[i])
+    }
+
+    /// The dumped entry a source descriptor points at (`None` if it was not dumped).
+    pub fn resolve(&self, s: &SrcRef) -> Option<&TensorEntry> {
+        s.key().and_then(|(step, seq)| self.entry(step, seq))
+    }
+
+    /// `t`'s sources resolved to dumped entries, in ggml slot order (null slots omitted).
+    pub fn srcs<'a>(
+        &'a self,
+        t: &'a TensorEntry,
+    ) -> impl Iterator<Item = (&'a SrcRef, Option<&'a TensorEntry>)> + 'a {
+        t.src.iter().map(move |s| (s, self.resolve(s)))
     }
 
     /// All entries with this exact name in `step` (in evaluation order).

@@ -63,6 +63,7 @@ tensors.bin
 - `view_src` holds a descriptor for the backing tensor when ggml sets `view_src`. A view may also list the same tensor in `src`.
 - Each descriptor contains `name`, `op` (`ggml_op_desc`), `ne` (four ggml dimensions), and `dumped`. The latter is `[step, seq]` for the latest earlier dump of that exact tensor object in the current graph evaluation, or `null` when no such record exists. Views have their own identities. Common reasons for `null` include weights, graph inputs, scheduler copies, and nodes omitted by a filter.
 - Both fields are additive. Older `qx-oracle-v1` manifests may omit them.
+- Reader: `TensorEntry::{src, view_src}` (`SrcRef`); `Dump::{entry, resolve, srcs}` follow `dumped` links. `Dump::open` rejects links that point at a missing, later, or name/`ne`-mismatched entry.
 
 ## Rules
 
