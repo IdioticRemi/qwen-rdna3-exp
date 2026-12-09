@@ -3,7 +3,7 @@
 //! | command               | does                                                                    |
 //! |-----------------------|-------------------------------------------------------------------------|
 //! | `check`               | fmt --check, clippy -D warnings (all targets), unit tests (no GPU)       |
-//! | `test-gpu [filter]`   | GPU tests one at a time with Vulkan validation on (`--no-validation`)   |
+//! | `test-gpu [-p pkg] [--test bin] [filter]` | GPU tests one at a time, validation on (`--no-validation`) |
 //! | `caps`                | live device capabilities + WDDM VRAM budget                             |
 //! | `oracle check <case>` | validate `bench_results/engine/oracle/<case>` (structure, hashes, model) |
 //! | `oracle diff <a> <b>` | bit-reproducibility / numeric diff of two dumps of one case             |
@@ -29,7 +29,7 @@ fn main() -> Result<()> {
         "oracle" => oracle(rest),
         "help" | "-h" | "--help" => {
             println!(
-                "usage: cargo xtask <check | test-gpu [--no-validation] [filter] | caps | \
+                "usage: cargo xtask <check | test-gpu [--no-validation] [-p pkg] [--test bin] [filter] | caps | \
                  oracle check <case> | oracle diff <a> <b> | oracle layer <case> <step> <layer>>"
             );
             Ok(())
@@ -117,16 +117,33 @@ fn refuse_if_llama_running() -> Result<()> {
 
 fn test_gpu(rest: &[String]) -> Result<()> {
     let validation = !rest.iter().any(|a| a == "--no-validation");
-    let filter: Vec<&String> = rest.iter().filter(|a| !a.starts_with("--")).collect();
+    // `-p <pkg>` / `--test <bin>` narrow the build to those targets (so one workstream's
+    // half-edited test file does not block another's); without them, the whole workspace.
+    let mut targets: Vec<&str> = Vec::new();
+    let mut filter: Vec<&str> = Vec::new();
+    let mut it = rest.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        match a {
+            "-p" | "--package" | "--test" => {
+                let v = it.next().with_context(|| format!("{a} needs a value"))?;
+                targets.extend([a, v]);
+            }
+            "--no-validation" => {}
+            f if f.starts_with("--") => bail!("unknown test-gpu flag {f}"),
+            f => filter.push(f),
+        }
+    }
+    if targets.contains(&"--test") && !targets.iter().any(|a| *a == "-p" || *a == "--package") {
+        targets.extend(["-p", "qx-model"]);
+    }
     let mut c = cargo();
-    c.args([
-        "test",
-        "--workspace",
-        "--",
-        "--ignored",
-        "--test-threads=1",
-        "--nocapture",
-    ]);
+    c.arg("test");
+    if targets.is_empty() {
+        c.arg("--workspace");
+    } else {
+        c.args(&targets);
+    }
+    c.args(["--", "--ignored", "--test-threads=1", "--nocapture"]);
     c.args(filter);
     gpu_env(&mut c, validation);
     run(

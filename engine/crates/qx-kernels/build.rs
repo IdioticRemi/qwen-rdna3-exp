@@ -174,6 +174,8 @@ fn compile(
     let mut named = qx_spirv::reflect::read_words(&read(&named_path)?)?;
     let mut optimized = qx_spirv::reflect::read_words(&read(&optimized_path)?)?;
     qx_spirv::reflect::normalize_workgroup_defaults(&mut named, &mut optimized)?;
+    // What the fork hands the driver: ggml_vk_create_pipeline_func adds FP16 RTE + DenormPreserve.
+    qx_spirv::patch::add_fp16_float_controls(&mut optimized)?;
 
     let shipped: Vec<_> = optimized.iter().flat_map(|word| word.to_le_bytes()).collect();
     write(&optimized_path, &shipped)?;

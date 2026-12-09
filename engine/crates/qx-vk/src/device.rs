@@ -457,11 +457,13 @@ fn build_device(
 
     // ---- properties / caps ----
     let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
+    let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
     let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
     let mut pm4 = vk::PhysicalDeviceMaintenance4Properties::default();
     let mut pdrv = vk::PhysicalDeviceDriverProperties::default();
     let mut props2 = vk::PhysicalDeviceProperties2::default()
         .push_next(&mut p11)
+        .push_next(&mut p12)
         .push_next(&mut p13)
         .push_next(&mut pdrv)
         .push_next(&mut pm4);
@@ -477,6 +479,15 @@ fn build_device(
         | vk::SubgroupFeatureFlags::BALLOT
         | vk::SubgroupFeatureFlags::SHUFFLE
         | vk::SubgroupFeatureFlags::CLUSTERED;
+    // Every shipped module carries FP16 RoundingModeRTE + DenormPreserve (qx_spirv::patch, as
+    // the fork's ggml_vk_create_pipeline_func does on devices that support them).
+    if p12.shader_rounding_mode_rte_float16 != vk::TRUE || p12.shader_denorm_preserve_float16 != vk::TRUE {
+        // SAFETY: device was just created and has no children.
+        unsafe { device.destroy_device(None) };
+        return Err(Error::Missing(
+            "shaderRoundingModeRTEFloat16 + shaderDenormPreserveFloat16 (FP16 float controls)".into(),
+        ));
+    }
     if !p11
         .subgroup_supported_stages
         .contains(vk::ShaderStageFlags::COMPUTE)

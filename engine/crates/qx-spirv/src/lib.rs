@@ -5,6 +5,7 @@
 //! `KernelMeta` per compiled kernel, and `qx-vk` builds pipelines from nothing but a `KernelMeta`.
 //! Change them only together with both consumers.
 
+pub mod patch;
 pub mod reflect;
 #[doc(hidden)]
 pub mod tools;
