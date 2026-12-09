@@ -395,6 +395,7 @@ fn build_device(
         ("computeFullSubgroups", s13.compute_full_subgroups),
         ("synchronization2", s13.synchronization2),
         ("maintenance4", s13.maintenance4),
+        ("shaderIntegerDotProduct", s13.shader_integer_dot_product),
         ("cooperativeMatrix", scm.cooperative_matrix),
     ];
     let missing: Vec<&str> = checks
@@ -418,7 +419,8 @@ fn build_device(
         .subgroup_size_control(true)
         .compute_full_subgroups(true)
         .synchronization2(true)
-        .maintenance4(true);
+        .maintenance4(true)
+        .shader_integer_dot_product(true);
     let mut ecm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
     let mut enabled = vk::PhysicalDeviceFeatures2::default()
         .features(vk::PhysicalDeviceFeatures::default().shader_int16(true))
@@ -467,6 +469,26 @@ fn build_device(
     unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
     let p = props2.properties;
     let limits = p.limits;
+
+    // Subgroup ops the ported ggml shaders use (GroupNonUniform* capabilities) in compute.
+    let need_ops = vk::SubgroupFeatureFlags::BASIC
+        | vk::SubgroupFeatureFlags::VOTE
+        | vk::SubgroupFeatureFlags::ARITHMETIC
+        | vk::SubgroupFeatureFlags::BALLOT
+        | vk::SubgroupFeatureFlags::SHUFFLE
+        | vk::SubgroupFeatureFlags::CLUSTERED;
+    if !p11
+        .subgroup_supported_stages
+        .contains(vk::ShaderStageFlags::COMPUTE)
+        || !p11.subgroup_supported_operations.contains(need_ops)
+    {
+        // SAFETY: device was just created and has no children.
+        unsafe { device.destroy_device(None) };
+        return Err(Error::Missing(format!(
+            "compute subgroup ops {:?} (have {:?})",
+            need_ops, p11.subgroup_supported_operations
+        )));
+    }
 
     let cm_loader = ash::khr::cooperative_matrix::Instance::new(entry, instance);
     // SAFETY: extension verified present; valid physical device.
