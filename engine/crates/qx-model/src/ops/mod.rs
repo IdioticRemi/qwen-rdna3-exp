@@ -2,4 +2,5 @@
 
 pub mod hc_gdn;
 pub mod matvec;
+pub mod opt;
 pub mod qsa;

@@ -56,6 +56,7 @@ impl QsaWeights {
 
 struct Position {
     inputs: Buffer,
+    live: u32,
 }
 
 impl Position {
@@ -90,6 +91,7 @@ impl Position {
         }
         Self {
             inputs: upload(gpu, &words),
+            live,
         }
     }
 
@@ -103,6 +105,8 @@ impl Position {
 pub(super) struct Attention {
     ops: Qsa,
     flash: FlashAttention,
+    opt_qkv: QsaQkvPrep,
+    opt_attention: QsaDecodeAttnFwhtGate,
     positions: Vec<Position>,
     raw_key: Dense,
     idx_query: Dense,
@@ -167,6 +171,8 @@ impl Attention {
         Self {
             ops: Qsa::new(gpu).unwrap(),
             flash,
+            opt_qkv: QsaQkvPrep::new(gpu).unwrap(),
+            opt_attention: QsaDecodeAttnFwhtGate::new(gpu).unwrap(),
             positions,
             flash_scratch,
             zero,
@@ -235,7 +241,9 @@ impl Attention {
         x: BufRef<'a>,
         rep: usize,
         direct_indexer: bool,
+        replay: Replay,
     ) -> Result<BufRef<'a>> {
+        let marks = replay.marks;
         let p = &self.positions[rep % self.positions.len()];
         let pos = p.binding(0);
         let index = (&w.index).into();
@@ -262,12 +270,14 @@ impl Attention {
 
         node!(
             r,
+            marks,
             "indexer raw key projection",
             "MUL_MAT_VEC bf16 m=128 n=1 k=2048",
             self.raw_key.record(r, w.raw_key.all(), x, (&self.raw).into())
         );
         node!(
             r,
+            marks,
             "raw index row concat",
             "CONCAT",
             self.concat.record(
@@ -279,6 +289,7 @@ impl Attention {
         );
         node!(
             r,
+            marks,
             "raw index cache write",
             "SET_ROWS",
             self.ops
@@ -286,44 +297,52 @@ impl Attention {
         );
         node!(
             r,
+            marks,
             "gather four raw keys",
             "GET_ROWS",
             self.gather_keys(r, index, p.binding(4), (&self.gathered).into(), 4, 0)
         );
         node!(
             r,
+            marks,
             "main Q and gate projection",
             "MUL_MAT_VEC q8_0 m=8192 n=1 k=2048",
             self.query.record(r, w.full_query.all(), x, full_q)
         );
         node!(
             r,
+            marks,
             "first pooled member copy",
             "CONT",
             self.cont.record(r, gathered(0), partial(0))
         );
-        node!(
-            r,
-            "main Q norm",
-            "RMS_NORM_MUL RMS_NORM(256,16,1,1)",
-            self.norm256.record(
+        if !replay.fusions.qkv {
+            node!(
                 r,
-                q_view,
-                Some(view(w.q_norm.all(), 256, 1)),
-                None,
-                view((&self.q_norm).into(), 256, 16),
-                EPS
-            )
-        );
+                marks,
+                "main Q norm",
+                "RMS_NORM_MUL RMS_NORM(256,16,1,1)",
+                self.norm256.record(
+                    r,
+                    q_view,
+                    Some(view(w.q_norm.all(), 256, 1)),
+                    None,
+                    view((&self.q_norm).into(), 256, 16),
+                    EPS
+                )
+            );
+            node!(
+                r,
+                marks,
+                "main Q rope",
+                "ROPE",
+                self.ops
+                    .rope(r, (&self.q_norm).into(), pos, (&self.q_rope).into(), 256, 16, 1)
+            );
+        }
         node!(
             r,
-            "main Q rope",
-            "ROPE",
-            self.ops
-                .rope(r, (&self.q_norm).into(), pos, (&self.q_rope).into(), 256, 16, 1)
-        );
-        node!(
-            r,
+            marks,
             "pool sum first three members",
             "MULTI_ADD ADD",
             self.pool_sum.record(
@@ -335,41 +354,51 @@ impl Attention {
         );
         node!(
             r,
+            marks,
             "main V projection",
             "MUL_MAT_VEC q8_0 m=512 n=1 k=2048",
             self.value.record(r, w.value.all(), x, (&self.v_projected).into())
         );
         node!(
             r,
+            marks,
             "pool add member 4",
             "ADD",
             self.add.record(r, partial(1), gathered(3), partial(0))
         );
         // The profiler prints the graph's MUL_MAT shape. The Hadamard hint takes
         // all four rotations through ggml_vk_fwht before it reaches GEMV/GEMM selection.
+        if !replay.fusions.qkv {
+            node!(
+                r,
+                marks,
+                "main Q FWHT",
+                "MUL_MAT f32 m=256 n=16 k=256",
+                self.ops
+                    .hadamard(r, (&self.q_rope).into(), (&self.q_rotated).into(), 256, 16)
+            );
+        }
         node!(
             r,
-            "main Q FWHT",
-            "MUL_MAT f32 m=256 n=16 k=256",
-            self.ops
-                .hadamard(r, (&self.q_rope).into(), (&self.q_rotated).into(), 256, 16)
-        );
-        node!(
-            r,
+            marks,
             "pool scale",
             "SCALE",
             self.scale
                 .record(r, partial(0), view((&self.mean).into(), 128, 1))
         );
+        if !replay.fusions.qkv {
+            node!(
+                r,
+                marks,
+                "main V FWHT",
+                "MUL_MAT_VEC f32 m=64 n=8 k=64",
+                self.ops
+                    .hadamard(r, (&self.v_projected).into(), (&self.v_rotated).into(), 64, 8)
+            );
+        }
         node!(
             r,
-            "main V FWHT",
-            "MUL_MAT_VEC f32 m=64 n=8 k=64",
-            self.ops
-                .hadamard(r, (&self.v_projected).into(), (&self.v_rotated).into(), 64, 8)
-        );
-        node!(
-            r,
+            marks,
             "pooled key norm",
             "RMS_NORM_MUL RMS_NORM(128,1,1,1)",
             self.norm128.record(
@@ -383,6 +412,7 @@ impl Attention {
         );
         node!(
             r,
+            marks,
             "pooled key rope",
             "ROPE",
             self.ops.rope(
@@ -397,12 +427,14 @@ impl Attention {
         );
         node!(
             r,
+            marks,
             "main K projection",
             "MUL_MAT_VEC q8_0 m=512 n=1 k=2048",
             self.key.record(r, w.key.all(), x, (&self.k_projected).into())
         );
         node!(
             r,
+            marks,
             "pooled key cache write",
             "SET_ROWS",
             self.ops.set_rows(
@@ -417,36 +449,48 @@ impl Attention {
                 }
             )
         );
-        node!(
-            r,
-            "main K norm",
-            "RMS_NORM_MUL RMS_NORM(256,2,1,1)",
-            self.norm256.record(
+        if !replay.fusions.qkv {
+            node!(
                 r,
-                view((&self.k_projected).into(), 256, 2),
-                Some(view(w.k_norm.all(), 256, 1)),
-                None,
-                view((&self.k_norm).into(), 256, 2),
-                EPS
-            )
+                marks,
+                "main K norm",
+                "RMS_NORM_MUL RMS_NORM(256,2,1,1)",
+                self.norm256.record(
+                    r,
+                    view((&self.k_projected).into(), 256, 2),
+                    Some(view(w.k_norm.all(), 256, 1)),
+                    None,
+                    view((&self.k_norm).into(), 256, 2),
+                    EPS
+                )
+            );
+            node!(
+                r,
+                marks,
+                "main K rope",
+                "ROPE",
+                self.ops
+                    .rope(r, (&self.k_norm).into(), pos, (&self.k_rope).into(), 256, 2, 1)
+            );
+            node!(
+                r,
+                marks,
+                "main K FWHT",
+                "MUL_MAT_VEC f32 m=256 n=2 k=256",
+                self.ops
+                    .hadamard(r, (&self.k_rope).into(), (&self.k_rotated).into(), 256, 2)
+            );
+        }
+        node!(
+            r,
+            marks,
+            "keep-mask transfer fill",
+            "~FILL",
+            r.fill(&self.keep, 0)
         );
         node!(
             r,
-            "main K rope",
-            "ROPE",
-            self.ops
-                .rope(r, (&self.k_norm).into(), pos, (&self.k_rope).into(), 256, 2, 1)
-        );
-        node!(
-            r,
-            "main K FWHT",
-            "MUL_MAT_VEC f32 m=256 n=2 k=256",
-            self.ops
-                .hadamard(r, (&self.k_rope).into(), (&self.k_rotated).into(), 256, 2)
-        );
-        node!(r, "keep-mask transfer fill", "~FILL", r.fill(&self.keep, 0));
-        node!(
-            r,
+            marks,
             "indexer query projection",
             "MUL_MAT_VEC bf16 m=512 n=1 k=2048",
             self.idx_query.record(r, w.idx_query.all(), x, (&self.iq).into())
@@ -454,29 +498,57 @@ impl Attention {
         if !direct_indexer {
             node!(
                 r,
+                marks,
                 "gather pooled Q8_0 keys to f32",
                 "GET_ROWS",
                 self.gather_keys(r, index, p.binding(5), (&self.pooled_keys).into(), POOLS, 4)
             );
         }
-        let kv_write = CacheWrite {
-            width: 512,
-            stride_blocks: 16,
-            ..raw_write
-        };
-        for (name, src, cache) in [
-            ("main K cache write", &self.k_rotated, &w.k_cache),
-            ("main V cache write", &self.v_rotated, &w.v_cache),
-        ] {
+        if replay.fusions.qkv {
             node!(
                 r,
-                name,
-                "SET_ROWS",
-                self.ops.set_rows(r, src.into(), ids, cache.into(), kv_write)
+                marks,
+                "opt QKV prep and cache writes",
+                "~OPT_QKV",
+                self.opt_qkv.record(
+                    r,
+                    KV,
+                    QsaQkvPrepBuffers {
+                        q_full: full_q,
+                        k_proj: (&self.k_projected).into(),
+                        v_proj: (&self.v_projected).into(),
+                        q_norm: w.q_norm.all(),
+                        k_norm: w.k_norm.all(),
+                        pos,
+                        row_id: p.binding(2),
+                        q_rot: (&self.q_rotated).into(),
+                        k_cache: (&w.k_cache).into(),
+                        v_cache: (&w.v_cache).into(),
+                    }
+                )
             );
+        } else {
+            let kv_write = CacheWrite {
+                width: 512,
+                stride_blocks: 16,
+                ..raw_write
+            };
+            for (name, src, cache) in [
+                ("main K cache write", &self.k_rotated, &w.k_cache),
+                ("main V cache write", &self.v_rotated, &w.v_cache),
+            ] {
+                node!(
+                    r,
+                    marks,
+                    name,
+                    "SET_ROWS",
+                    self.ops.set_rows(r, src.into(), ids, cache.into(), kv_write)
+                );
+            }
         }
         node!(
             r,
+            marks,
             "indexer query norm",
             "RMS_NORM_MUL RMS_NORM(128,4,1,1)",
             self.norm128.record(
@@ -490,6 +562,7 @@ impl Attention {
         );
         node!(
             r,
+            marks,
             "indexer query rope",
             "ROPE",
             self.ops
@@ -510,6 +583,7 @@ impl Attention {
         };
         node!(
             r,
+            marks,
             "scalar lightning indexer",
             "LIGHTNING_INDEXER",
             self.ops.indexer(
@@ -525,19 +599,24 @@ impl Attention {
         );
         node!(
             r,
+            marks,
             "tournament pool top-k",
             "TOP_K K=64 (64,1,1,1)",
             self.ops.top_k(r, scores, picks, None, POOLS, 1)
         );
+        if !replay.fusions.attention {
+            node!(
+                r,
+                marks,
+                "repack main attention gates",
+                "CONT",
+                self.strided_copy
+                    .record(r, gate_view, view((&self.gate).into(), 256, 16))
+            );
+        }
         node!(
             r,
-            "repack main attention gates",
-            "CONT",
-            self.strided_copy
-                .record(r, gate_view, view((&self.gate).into(), 256, 16))
-        );
-        node!(
-            r,
+            marks,
             "dense top-k mask",
             "TOP_K_MASK",
             self.ops.top_k_mask(
@@ -556,48 +635,74 @@ impl Attention {
                 (&self.mask).into()
             )
         );
-        node!(
-            r,
-            "attention gate sigmoid",
-            "SIGMOID",
-            self.ops
-                .gate_sigmoid(r, (&self.gate).into(), (&self.sigmoid).into(), 1)
-        );
-        node!(
-            r,
-            "dense CM1 flash attention incl. split-K",
-            FA,
-            self.flash.dispatch(
+        if replay.fusions.attention {
+            node!(
                 r,
-                (&self.q_rotated).into(),
-                (&w.k_cache).into(),
-                (&w.v_cache).into(),
-                (&self.mask).into(),
-                (&self.flash_scratch).into(),
-                (&self.attended).into()
-            )
-        );
-        node!(
-            r,
-            "inverse V FWHT",
-            "MUL_MAT f32 m=64 n=64 k=64",
-            self.ops
-                .hadamard(r, (&self.attended).into(), (&self.inverse).into(), 64, 64)
-        );
-        node!(
-            r,
-            "apply attention gate",
-            "MUL",
-            self.ops.gate_mul(
+                marks,
+                "opt attention + FWHT + gate",
+                "~OPT_ATTN",
+                self.opt_attention.record(
+                    r,
+                    KV,
+                    QsaDecodeSelection::DenseCausal { n_cells: p.live },
+                    QsaDecodeAttnBuffers {
+                        q_rot: (&self.q_rotated).into(),
+                        k_cache: (&w.k_cache).into(),
+                        v_cache: (&w.v_cache).into(),
+                        q_full: full_q,
+                        dst: (&self.gated).into(),
+                    }
+                )
+            );
+        } else {
+            node!(
                 r,
-                (&self.sigmoid).into(),
-                (&self.inverse).into(),
-                (&self.gated).into(),
-                1
-            )
-        );
+                marks,
+                "attention gate sigmoid",
+                "SIGMOID",
+                self.ops
+                    .gate_sigmoid(r, (&self.gate).into(), (&self.sigmoid).into(), 1)
+            );
+            node!(
+                r,
+                marks,
+                "dense CM1 flash attention incl. split-K",
+                FA,
+                self.flash.dispatch(
+                    r,
+                    (&self.q_rotated).into(),
+                    (&w.k_cache).into(),
+                    (&w.v_cache).into(),
+                    (&self.mask).into(),
+                    (&self.flash_scratch).into(),
+                    (&self.attended).into()
+                )
+            );
+            node!(
+                r,
+                marks,
+                "inverse V FWHT",
+                "MUL_MAT f32 m=64 n=64 k=64",
+                self.ops
+                    .hadamard(r, (&self.attended).into(), (&self.inverse).into(), 64, 64)
+            );
+            node!(
+                r,
+                marks,
+                "apply attention gate",
+                "MUL",
+                self.ops.gate_mul(
+                    r,
+                    (&self.sigmoid).into(),
+                    (&self.inverse).into(),
+                    (&self.gated).into(),
+                    1
+                )
+            );
+        }
         node!(
             r,
+            marks,
             "mixer output projection",
             MIX_OUT,
             self.out.record(r, w.out.all(), (&self.gated).into(), mixed)

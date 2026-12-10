@@ -1,0 +1,171 @@
+// Prototype 2B: Fused MoE Routed Down (8x Q4_K, K=512) + Sum-8 + Shared Down (Q8_0, K=512) + Shared Gate Mix.
+// Replaces 4 dispatches and 3 barriers per layer (40 layers -> -120 dispatches / -120 barriers):
+//   routed_down + multi_add(8) + shared_down + sigmoid_dot_mul_add.
+//
+// Wave32, 2 output rows per workgroup (1024 WGs for M=2048 -> 10.7 WGs/CU).
+// Uses exact f32 activations (matching llama.cpp's n=1 K=512 dequant matvec path) and eliminates
+// the 64 KiB/layer weighted[8, 2048] intermediate buffer completely.
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+const uint SLOTS = 8u;
+const uint K_DIM = 512u;
+const uint Q4K_BLOCKS_PER_ROW = 2u;   // 512 / 256
+const uint Q80_BLOCKS_PER_ROW = 16u;  // 512 / 32
+const uint NUM_ROWS = 2u;
+
+// 144 bytes: exact std430 match for ggml block_q4_K (4 + 12 + 128 = 144).
+struct block_q4_K_opt {
+    f16vec2  dm;
+    uint16_t scales[6];
+    uint32_t qs[32];
+};
+
+// 34 bytes: exact std430 match for ggml block_q8_0_packed16 (2 + 32 = 34).
+struct block_q8_0_opt {
+    float16_t d;
+    int16_t   qs[16];
+};
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint m_rows;
+    uint n_experts;
+} p;
+
+layout(binding = 0, std430) readonly  buffer RoutedWBuf { block_q4_K_opt w_routed[]; };
+layout(binding = 1, std430) readonly  buffer RoutedXBuf { vec4           x_routed[]; };
+layout(binding = 2, std430) readonly  buffer IdsBuf     { int            ids[]; };
+layout(binding = 3, std430) readonly  buffer RouteWBuf  { float          route_w[]; };
+layout(binding = 4, std430) readonly  buffer SharedWBuf { block_q8_0_opt w_shared[]; };
+layout(binding = 5, std430) readonly  buffer SharedXBuf { vec4           x_shared[]; };
+layout(binding = 6, std430) readonly  buffer ShGateBuf  { float          sh_gate[]; };
+layout(binding = 7, std430) writeonly buffer DstBuf     { float          dst[]; };
+
+void main() {
+    const uint first_row = gl_WorkGroupID.x * NUM_ROWS;
+    if (first_row >= p.m_rows) {
+        return;
+    }
+
+    const uint tid = gl_SubgroupInvocationID; // 0..31
+
+    // Q4_K half-wave mapping: ix in {0,1} picks superblock 0 or 1; itid in 0..15 matches mul_mat_vec_q4_k.comp.
+    const uint itid = tid & 15u;
+    const uint ix   = tid >> 4;
+    const uint il   = itid >> 2;
+    const uint ir   = itid & 3u;
+    const uint v_im = il >> 1;
+    const uint v_in = il & 1u;
+    const uint l0   = 4u * (2u * ir + v_in);
+    const uint q_off = (32u * v_im + l0) >> 2;          // uint32 index in qs[32]
+    const uint y_off = (ix * 256u + 64u * v_im + l0) >> 2; // vec4 index in 512-float row
+
+    float acc[NUM_ROWS];
+    acc[0] = 0.0f;
+    acc[1] = 0.0f;
+
+    // 1. Accumulate all 8 routed Q4_K experts in registers (no weighted[8, 2048] buffer!).
+    for (uint s = 0u; s < SLOTS; ++s) {
+        const int expert = ids[s];
+        if (uint(expert) >= p.n_experts) {
+            continue;
+        }
+        const float w_s = route_w[s];
+        const uint x_base = s * (K_DIM / 4u) + y_off;
+        const vec4 by10  = x_routed[x_base];
+        const vec4 by132 = x_routed[x_base + 8u];
+        const vec4 by20  = x_routed[x_base + 32u];
+        const vec4 by232 = x_routed[x_base + 40u];
+
+        const uint exp_base = (uint(expert) * p.m_rows + first_row) * Q4K_BLOCKS_PER_ROW + ix;
+
+        [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+            const uint ib = exp_base + n * Q4K_BLOCKS_PER_ROW;
+            const vec2 dm = vec2(w_routed[ib].dm);
+
+            const uint32_t sc0_u = uint32_t(w_routed[ib].scales[v_im]);
+            const uint32_t sc4_u = uint32_t(w_routed[ib].scales[v_im + 2u]);
+            const uint32_t sc8_u = uint32_t(w_routed[ib].scales[v_im + 4u]);
+
+            const uint32_t sc_04_l = (sc4_u << 16) | sc0_u;
+            const uint32_t sc_04_h = (sc_04_l & 0xC0C0C0C0u) >> 2;
+            const vec4 sc_l = vec4(unpack8(sc_04_l & 0x3F3F3F3Fu));
+            const vec4 sc_h = vec4(unpack8((((sc8_u << 12) | sc8_u) & 0x0F0F0F0Fu) | sc_04_h));
+
+            const uint32_t qs0  = w_routed[ib].qs[q_off];
+            const uint32_t qs64 = w_routed[ib].qs[q_off + 16u];
+
+            const vec4 q0_lo = vec4(unpack8(qs0 & 0x0F0F0F0Fu));
+            const vec4 q0_hi = vec4(unpack8((qs0 >> 4) & 0x0F0F0F0Fu));
+            const vec4 q6_lo = vec4(unpack8(qs64 & 0x0F0F0F0Fu));
+            const vec4 q6_hi = vec4(unpack8((qs64 >> 4) & 0x0F0F0F0Fu));
+
+            const float sx = dot(by10,  q0_lo);
+            const float sy = dot(by132, q0_hi);
+            const float sz = dot(by20,  q6_lo);
+            const float sw = dot(by232, q6_hi);
+
+            const float smin =
+                (by10.x + by10.y + by10.z + by10.w) * sc_l.z +
+                (by132.x + by132.y + by132.z + by132.w) * sc_l.w +
+                (by20.x + by20.y + by20.z + by20.w) * sc_h.z +
+                (by232.x + by232.y + by232.z + by232.w) * sc_h.w;
+
+            const float prod = fma(dm.x, fma(sx, sc_l.x, fma(sy, sc_l.y, fma(sz, sc_h.x, sw * sc_h.y))), -dm.y * smin);
+            acc[n] = fma(w_s, prod, acc[n]);
+        }
+    }
+
+    // 2. Shared expert Q8_0 down projection (K=512 = 16 blocks; 2 lanes per block, 16 elems/lane).
+    const float gate = sh_gate[0];
+    const uint sh_ib = tid >> 1;      // 0..15
+    const uint sh_hf = tid & 1u;      // 0 or 1 (first or second 16 elems of block)
+    const uint sh_x_base = sh_ib * 8u + sh_hf * 4u;
+    const vec4 sx0 = x_shared[sh_x_base];
+    const vec4 sx1 = x_shared[sh_x_base + 1u];
+    const vec4 sx2 = x_shared[sh_x_base + 2u];
+    const vec4 sx3 = x_shared[sh_x_base + 3u];
+
+    const uint sh_qs_base = sh_hf * 8u;
+    [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+        const uint bidx = (first_row + n) * Q80_BLOCKS_PER_ROW + sh_ib;
+        const float d = float(w_shared[bidx].d);
+
+        const i8vec2 a0 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 0u])).xy;
+        const i8vec2 a1 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 1u])).xy;
+        const i8vec2 a2 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 2u])).xy;
+        const i8vec2 a3 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 3u])).xy;
+        const i8vec2 a4 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 4u])).xy;
+        const i8vec2 a5 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 5u])).xy;
+        const i8vec2 a6 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 6u])).xy;
+        const i8vec2 a7 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 7u])).xy;
+
+        float sdot = dot(sx0, vec4(a0.x, a0.y, a1.x, a1.y));
+        sdot += dot(sx1, vec4(a2.x, a2.y, a3.x, a3.y));
+        sdot += dot(sx2, vec4(a4.x, a4.y, a5.x, a5.y));
+        sdot += dot(sx3, vec4(a6.x, a6.y, a7.x, a7.y));
+
+        acc[n] = fma(gate * d, sdot, acc[n]);
+    }
+
+    // 3. Single subgroup reduction for both output rows.
+    const float out0 = subgroupAdd(acc[0]);
+    const float out1 = subgroupAdd(acc[1]);
+    if (tid == 0u) {
+        dst[first_row] = out0;
+        if (first_row + 1u < p.m_rows) {
+            dst[first_row + 1u] = out1;
+        }
+    }
+}

@@ -129,13 +129,19 @@ impl Ple {
         }
     }
 
-    pub(super) fn record<'a>(&'a self, r: &mut Recorder<'a>, residual: BufRef<'a>) -> Result<()> {
+    pub(super) fn record<'a>(
+        &'a self,
+        r: &mut Recorder<'a>,
+        residual: BufRef<'a>,
+        marks: bool,
+    ) -> Result<()> {
         let s = |buf| view(buf, WIDTH, 4);
         let small = |buf| view(buf, 1, 4);
         let lookup = (&self.lookup).into();
         let norm_key = "RMS_NORM_MUL RMS_NORM(2048,4,1,1)";
         node!(
             r,
+            marks,
             "PLE value projection",
             "MUL_MAT_VEC bf16 m=2048 n=1 k=2048",
             self.value
@@ -143,6 +149,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE key projection",
             "MUL_MAT_VEC bf16 m=8192 n=1 k=2048",
             self.key
@@ -150,6 +157,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE repeat value",
             "REPEAT",
             self.repeat.record(
@@ -160,6 +168,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE key norm",
             norm_key,
             self.norm.record(
@@ -173,6 +182,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE query norm",
             norm_key,
             self.norm.record(
@@ -186,6 +196,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE key-query products",
             "MUL",
             self.mul.record(
@@ -197,12 +208,14 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE sum four rows",
             "SUM_ROWS",
             self.sum.record(r, (&self.product).into(), (&self.sums).into(), 1)
         );
         node!(
             r,
+            marks,
             "PLE score scale",
             "SCALE",
             self.scale
@@ -210,6 +223,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE sign",
             "SGN",
             self.sign
@@ -217,6 +231,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE absolute value",
             "ABS",
             self.abs
@@ -224,6 +239,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE clamp",
             "CLAMP",
             self.clamp
@@ -231,6 +247,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE sqrt",
             "SQRT",
             self.sqrt
@@ -238,6 +255,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE apply sign",
             "MUL",
             self.mul.record(
@@ -249,6 +267,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE sigmoid + gate",
             "SIGMOID_MUL SIGMOID",
             self.gate.record(
@@ -260,6 +279,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE convolution input norm",
             norm_key,
             self.norm.record(
@@ -279,6 +299,7 @@ impl Ple {
         };
         node!(
             r,
+            marks,
             "PLE append convolution history",
             "CONCAT",
             self.concat.record(r, history, current, padded)
@@ -290,12 +311,14 @@ impl Ple {
         };
         node!(
             r,
+            marks,
             "PLE persist convolution history",
             "CPY",
             self.copy.record(r, tail, history)
         );
         node!(
             r,
+            marks,
             "PLE IM2COL (descriptors)",
             "~IM2COL",
             self.im2col
@@ -303,6 +326,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE depthwise dot",
             "MUL_MAT_VEC f16 m=1 n=1 k=4 batch=8192",
             self.dot
@@ -310,6 +334,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE contiguous convolution output",
             "CONT",
             self.cont.record(
@@ -320,6 +345,7 @@ impl Ple {
         );
         node!(
             r,
+            marks,
             "PLE convolution SiLU",
             "SILU",
             self.silu
@@ -327,6 +353,7 @@ impl Ple {
         );
         node!(
             r,
+            true,
             "PLE residual sum",
             "MULTI_ADD ADD",
             self.residual.record(

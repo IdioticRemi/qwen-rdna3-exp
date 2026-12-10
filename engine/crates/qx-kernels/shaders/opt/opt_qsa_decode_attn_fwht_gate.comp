@@ -1,0 +1,159 @@
+// Prototype 3B: Direct n=1 QSA Decode FlashAttention + Inverse V FWHT (64) + Strided Gate.
+// Replaces 6 dispatches and 5 barriers per QSA layer (10 layers -> -50 dispatches / -50 barriers):
+//   FLASH_ATTN_EXT (CM1) + split_k_reduce + CONT(gate) + SIGMOID(gate) + inv_V_FWHT(64) + MUL(gate).
+//
+// 16 WGs (1 per query head) x 4 Wave64s (256 threads/WG = 64 waves across 96 CUs, 4.1 KiB LDS).
+// Supports both dense causal 0..n_cells-1 (short ctx <2048, exact causal bypass) and sparse
+// cell_list[0..n_cells-1] (long ctx 128K-1M, skipping negative sentinels). Pure f32 Q*K and P*V.
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+const uint HEAD_DIM = 256u;
+const uint WAVES = 4u;
+const uint WAVE_SIZE = 64u;
+const float NEG_INF = -1.0f / 0.0f;
+
+struct block_q8_0_opt {
+    float16_t d;
+    int8_t    qs[32];
+};
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint  n_cells;
+    uint  capacity;
+    uint  use_cell_list;
+    float scale;
+} p;
+
+layout(binding = 0, std430) readonly  buffer QRotBuf     { float          q_rot[]; };
+layout(binding = 1, std430) readonly  buffer KCacheBuf   { block_q8_0_opt k_cache[]; };
+layout(binding = 2, std430) readonly  buffer VCacheBuf   { block_q8_0_opt v_cache[]; };
+layout(binding = 3, std430) readonly  buffer CellListBuf { int            cell_list[]; };
+layout(binding = 4, std430) readonly  buffer QFullBuf    { float          q_full[]; };
+layout(binding = 5, std430) writeonly buffer DstBuf      { float          dst[]; };
+
+// 4 KiB + 32 B LDS for single-dispatch cross-wave online softmax merge.
+shared float sh_acc[WAVES][HEAD_DIM];
+shared float sh_m[WAVES];
+shared float sh_l[WAVES];
+
+void main() {
+    const uint head_id = gl_WorkGroupID.x;          // 0..15
+    const uint kv_head = head_id >> 3;              // 0..1 (GQA 8:1)
+    const uint wave_id = gl_SubgroupID;             // 0..3
+    const uint lane    = gl_SubgroupInvocationID;   // 0..63
+    const uint half_b  = lane >> 5;                 // 0 or 1
+    const uint qidx    = lane & 31u;                // 0..31
+
+    // Load pre-scaled query vector once into registers (4 floats/lane = 256 floats/wave).
+    const uint q_base = head_id * HEAD_DIM;
+    float q[4];
+    float acc[4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        q[i]   = q_rot[q_base + i * WAVE_SIZE + lane] * p.scale;
+        acc[i] = 0.0f;
+    }
+
+    float m = NEG_INF;
+    float l = 0.0f;
+
+    // Online FlashAttention loop across 4 interleaved waves.
+    for (uint c = wave_id; c < p.n_cells; c += WAVES) {
+        const int cell = (p.use_cell_list != 0u) ? cell_list[c] : int(c);
+        if (uint(cell) >= p.capacity) {
+            continue;
+        }
+        const uint blk_base = uint(cell) * 16u + kv_head * 8u + half_b;
+
+        float dot_partial = 0.0f;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const uint blk = blk_base + i * 2u;
+            const float k_val = float(k_cache[blk].d) * float(k_cache[blk].qs[qidx]);
+            dot_partial = fma(q[i], k_val, dot_partial);
+        }
+        const float score = subgroupAdd(dot_partial);
+
+        const float m_new = max(m, score);
+        const float alpha = (l > 0.0f) ? exp(m - m_new) : 0.0f;
+        const float prob  = exp(score - m_new);
+        l = fma(l, alpha, prob);
+        m = m_new;
+
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const uint blk = blk_base + i * 2u;
+            const float v_val = float(v_cache[blk].d) * float(v_cache[blk].qs[qidx]);
+            acc[i] = fma(prob, v_val, acc[i] * alpha);
+        }
+    }
+
+    // Publish wave partials to LDS.
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        sh_acc[wave_id][i * WAVE_SIZE + lane] = acc[i];
+    }
+    if (lane == 0u) {
+        sh_m[wave_id] = m;
+        sh_l[wave_id] = l;
+    }
+    barrier();
+
+    if (wave_id != 0u) {
+        return;
+    }
+
+    // Wave 0 merges the 4 online softmax partials.
+    float m_tot = NEG_INF;
+    [[unroll]] for (uint w = 0u; w < WAVES; ++w) {
+        if (sh_l[w] > 0.0f) {
+            m_tot = max(m_tot, sh_m[w]);
+        }
+    }
+
+    float out_v[4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        out_v[i] = 0.0f;
+    }
+    float l_tot = 0.0f;
+    [[unroll]] for (uint w = 0u; w < WAVES; ++w) {
+        if (sh_l[w] > 0.0f) {
+            const float w_scale = exp(sh_m[w] - m_tot);
+            l_tot = fma(sh_l[w], w_scale, l_tot);
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                out_v[i] = fma(sh_acc[w][i * WAVE_SIZE + lane], w_scale, out_v[i]);
+            }
+        }
+    }
+
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    // Scale by inv_l * (1 / sqrt(64)) in one multiply before 64-pt inverse V FWHT.
+    const float fwht_scale = inv_l * 0.125f;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        out_v[i] *= fwht_scale;
+    }
+
+    // In-register 64-pt inverse V FWHT across each 64-element sub-block (matches fwht.comp).
+    [[unroll]] for (uint h = 1u; h < WAVE_SIZE; h <<= 1u) {
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const float v = out_v[i];
+            const float other = subgroupShuffleXor(v, h);
+            out_v[i] = ((lane & h) == 0u) ? (v + other) : (other - v);
+        }
+    }
+
+    // Read strided attention gate directly from Qcur_full (second half of each 512-float head record).
+    const uint gate_base = head_id * 512u + 256u;
+    const uint dst_base  = head_id * HEAD_DIM;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const float g = q_full[gate_base + i * WAVE_SIZE + lane];
+        dst[dst_base + i * WAVE_SIZE + lane] = out_v[i] / (1.0f + exp(-g));
+    }
+}

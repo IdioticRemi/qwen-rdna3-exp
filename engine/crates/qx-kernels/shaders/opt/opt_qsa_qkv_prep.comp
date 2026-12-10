@@ -1,0 +1,182 @@
+// Prototype 3A: Fused QSA Q/K/V Prep for n=1 decode (20 Wave64 WGs, 0 B LDS, 0 intermediate buffers).
+// Replaces 9 dispatches and 8 barriers per QSA layer (10 layers -> -80 dispatches / -80 barriers):
+//   WG  0..15: main Q  (strided read from Qcur_full) -> RMS_NORM*gamma -> IMRoPE(64) -> FWHT(256) -> q_rot
+//   WG 16..17: main K  -> RMS_NORM*gamma -> IMRoPE(64) -> FWHT(256) -> Q8_0 quantize -> k_cache[cell]
+//   WG 18..19: main V  -> 4x FWHT(64) -> Q8_0 quantize -> v_cache[cell]
+//
+// All four stages share the exact same 4-register/lane Wave64 layout (reg[i] = elem i*64 + tid):
+// - IMRoPE pairs j and j+32 are literally reg[0] across lanes 0..31 and 32..63 (1 subgroupShuffleXor!).
+// - Q8_0 32-element blocks are literally lanes 0..31 and 32..63 of reg[i] (subgroupClusteredMax(..., 32)!).
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+struct block_q8_0_opt {
+    float16_t d;
+    int8_t    qs[32];
+};
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint  capacity;
+    float eps;
+    float theta_scale;
+} p;
+
+layout(binding = 0, std430) readonly  buffer QFullBuf  { float          q_full[]; };
+layout(binding = 1, std430) readonly  buffer KProjBuf  { float          k_proj[]; };
+layout(binding = 2, std430) readonly  buffer VProjBuf  { float          v_proj[]; };
+layout(binding = 3, std430) readonly  buffer QNormBuf  { float          q_norm[]; };
+layout(binding = 4, std430) readonly  buffer KNormBuf  { float          k_norm[]; };
+layout(binding = 5, std430) readonly  buffer PosBuf    { int            pos[]; };
+layout(binding = 6, std430) readonly  buffer RowIdBuf  { uvec2          row_id[]; };
+layout(binding = 7, std430) writeonly buffer QRotBuf   { float          q_rot[]; };
+layout(binding = 8, std430) writeonly buffer KCacheBuf { block_q8_0_opt k_cache[]; };
+layout(binding = 9, std430) writeonly buffer VCacheBuf { block_q8_0_opt v_cache[]; };
+
+void apply_imrope_64(inout float x0, const uint tid) {
+    // Sections [11, 11, 10, 0]: for j in 0..31, j%3==0 -> pos[0], j%3==1 -> pos[1], j%3==2 -> pos[2].
+    const uint j = tid & 31u;
+    const uint mod3 = j % 3u;
+    const int p_axis = (mod3 == 1u) ? pos[1] : ((mod3 == 2u) ? pos[2] : pos[0]);
+    const float theta = float(p_axis) * pow(p.theta_scale, float(j));
+    const float c = cos(theta);
+    const float s = sin(theta);
+    const float partner = subgroupShuffleXor(x0, 32u);
+    x0 = (tid < 32u) ? (x0 * c - partner * s) : (partner * s + x0 * c);
+}
+
+void fwht_256(inout float reg[4], const uint tid) {
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        reg[i] *= 0.0625f; // 1 / sqrt(256)
+    }
+    [[unroll]] for (uint h = 1u; h < 64u; h <<= 1u) {
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const float v = reg[i];
+            const float other = subgroupShuffleXor(v, h);
+            reg[i] = ((tid & h) == 0u) ? (v + other) : (other - v);
+        }
+    }
+    // Local butterfly stage h = 64
+    {
+        const float a0 = reg[0], b0 = reg[1];
+        reg[0] = a0 + b0; reg[1] = a0 - b0;
+        const float a1 = reg[2], b1 = reg[3];
+        reg[2] = a1 + b1; reg[3] = a1 - b1;
+    }
+    // Local butterfly stage h = 128
+    {
+        const float a0 = reg[0], b0 = reg[2];
+        reg[0] = a0 + b0; reg[2] = a0 - b0;
+        const float a1 = reg[1], b1 = reg[3];
+        reg[1] = a1 + b1; reg[3] = a1 - b1;
+    }
+}
+
+void fwht_64x4(inout float reg[4], const uint tid) {
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        reg[i] *= 0.125f; // 1 / sqrt(64)
+    }
+    [[unroll]] for (uint h = 1u; h < 64u; h <<= 1u) {
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const float v = reg[i];
+            const float other = subgroupShuffleXor(v, h);
+            reg[i] = ((tid & h) == 0u) ? (v + other) : (other - v);
+        }
+    }
+}
+
+void main() {
+    const uint wg  = gl_WorkGroupID.x;
+    const uint tid = gl_SubgroupInvocationID;
+
+    // A row ID is a full i64. Skip invalid cache writes while still producing Q.
+    const uvec2 cell = row_id[0];
+    if (wg >= 16u && (cell.y != 0u || cell.x >= p.capacity)) {
+        return;
+    }
+    float reg[4];
+
+    if (wg < 16u) {
+        // Main Q head wg (stride 512 in Qcur_full, first 256 are Q).
+        const uint q_base = wg * 512u;
+        float sq = 0.0f;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const float v = q_full[q_base + i * 64u + tid];
+            reg[i] = v;
+            sq += v * v;
+        }
+        const float inv = inversesqrt(subgroupAdd(sq) / 256.0f + p.eps);
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            reg[i] = (inv * reg[i]) * q_norm[i * 64u + tid];
+        }
+        apply_imrope_64(reg[0], tid);
+        fwht_256(reg, tid);
+
+        const uint dst_base = wg * 256u;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            q_rot[dst_base + i * 64u + tid] = reg[i];
+        }
+    } else if (wg < 18u) {
+        // Main K head kh in {0, 1}.
+        const uint kh = wg - 16u;
+        const uint k_base = kh * 256u;
+        float sq = 0.0f;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const float v = k_proj[k_base + i * 64u + tid];
+            reg[i] = v;
+            sq += v * v;
+        }
+        const float inv = inversesqrt(subgroupAdd(sq) / 256.0f + p.eps);
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            reg[i] = (inv * reg[i]) * k_norm[i * 64u + tid];
+        }
+        apply_imrope_64(reg[0], tid);
+        fwht_256(reg, tid);
+
+        const uint blk_base = cell.x * 16u + kh * 8u;
+        const uint half_blk = tid >> 5;
+        const uint qidx = tid & 31u;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const float amax = subgroupClusteredMax(abs(reg[i]), 32u);
+            const float d = amax / 127.0f;
+            const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+            const uint blk = blk_base + i * 2u + half_blk;
+            if (qidx == 0u) {
+                k_cache[blk].d = float16_t(d);
+            }
+            k_cache[blk].qs[qidx] = int8_t(round(reg[i] * id));
+        }
+    } else if (wg < 20u) {
+        // Main V head vh in {0, 1}.
+        const uint vh = wg - 18u;
+        const uint v_base = vh * 256u;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            reg[i] = v_proj[v_base + i * 64u + tid];
+        }
+        fwht_64x4(reg, tid);
+
+        const uint blk_base = cell.x * 16u + vh * 8u;
+        const uint half_blk = tid >> 5;
+        const uint qidx = tid & 31u;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const float amax = subgroupClusteredMax(abs(reg[i]), 32u);
+            const float d = amax / 127.0f;
+            const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+            const uint blk = blk_base + i * 2u + half_blk;
+            if (qidx == 0u) {
+                v_cache[blk].d = float16_t(d);
+            }
+            v_cache[blk].qs[qidx] = int8_t(round(reg[i] * id));
+        }
+    }
+}

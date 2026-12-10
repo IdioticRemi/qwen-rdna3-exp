@@ -1,7 +1,7 @@
 use super::{Warmup, assert_no_validation_errors, device_buffer};
 use anyhow::Result;
 use qx_gguf::{GgmlType, MappedModel};
-use qx_model::ops::{hc_gdn::*, matvec::*};
+use qx_model::ops::{hc_gdn::*, matvec::*, opt::*};
 use qx_model::weights::GpuTensor;
 use qx_vk::{BufRef, Buffer, Gpu, GpuOptions, Recorder};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -23,11 +23,28 @@ const MIX_OUT: &str = "MUL_MAT_VEC q8_0 m=2048 n=1 k=4096";
 // Each adjacent timestamp interval includes the preceding node's synchronization, as in
 // the fork logger. A node may contain extra dispatches (quantization or split-K reduction).
 macro_rules! node {
-    ($rec:expr, $name:expr, $key:expr, $record:expr) => {{
+    ($rec:expr, $marks:expr, $name:expr, $key:expr, $record:expr) => {{
         $record?;
-        $rec.timestamp(concat_label($name, $key))?;
+        if $marks {
+            $rec.timestamp(concat_label($name, $key))?;
+        }
         $rec.barrier();
     }};
+}
+
+#[derive(Clone, Copy, Default)]
+struct Fusions {
+    gdn: bool,
+    router: bool,
+    down: bool,
+    qkv: bool,
+    attention: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Replay {
+    marks: bool,
+    fusions: Fusions,
 }
 
 #[path = "qsa.rs"]
@@ -136,9 +153,11 @@ impl Hc {
         w: &'a HcWeights,
         x: BufRef<'a>,
         b: &'a HcBuffers,
+        marks: bool,
     ) -> Result<()> {
         node!(
             r,
+            marks,
             "HC down + scale",
             HC_DOWN,
             self.down
@@ -146,6 +165,7 @@ impl Hc {
         );
         node!(
             r,
+            marks,
             "HC pre (Q6_K, SiLU, mix)",
             HC_PRE,
             self.pre
@@ -208,6 +228,10 @@ impl MoeWeights {
 
 struct Moe {
     router: RouterTop8,
+    opt_router: MoeRouterQ8,
+    opt_down: MoeDownSharedFuse,
+    opt_scratch: Buffer,
+    opt_gate: Buffer,
     quantize: QuantizeQ8_1,
     glu: RoutedGlu,
     down: Indexed,
@@ -237,9 +261,18 @@ impl Moe {
             id_stride: SLOTS,
         };
         let scratch = device_buffer(gpu, RouterTop8::SCRATCH_BYTES);
-        gpu.run(|r| r.fill(&scratch, 0)).unwrap();
+        let opt_scratch = device_buffer(gpu, MoeRouterQ8::SCRATCH_BYTES);
+        gpu.run(|r| {
+            r.fill(&scratch, 0)?;
+            r.fill(&opt_scratch, 0)
+        })
+        .unwrap();
         Self {
             router: RouterTop8::new(gpu).unwrap(),
+            opt_router: MoeRouterQ8::new(gpu).unwrap(),
+            opt_down: MoeDownSharedFuse::new(gpu).unwrap(),
+            opt_scratch,
+            opt_gate: dest(gpu, 1),
             quantize: QuantizeQ8_1::new(gpu).unwrap(),
             glu: RoutedGlu::new(gpu, expert(FFN, WIDTH, 1)).unwrap(),
             down: Indexed::new(gpu, expert(WIDTH, FFN, SLOTS), q4_k()).unwrap(),
@@ -260,29 +293,60 @@ impl Moe {
         }
     }
 
-    fn record<'a>(&'a self, r: &mut Recorder<'a>, w: &'a MoeWeights, x: BufRef<'a>) -> Result<()> {
+    fn record<'a>(
+        &'a self,
+        r: &mut Recorder<'a>,
+        w: &'a MoeWeights,
+        x: BufRef<'a>,
+        replay: Replay,
+    ) -> Result<()> {
+        let marks = replay.marks;
         let ids = (&self.ids).into();
         let route = (&self.route).into();
-        node!(
-            r,
-            "router + top 8",
-            "MUL_MAT_TOPK_MOE SOFT_MAX",
-            self.router.record(
+        if replay.fusions.router {
+            node!(
                 r,
-                WIDTH,
-                w.router.all(),
-                x,
-                RouterOutputs {
-                    weights: route,
-                    ids,
-                    scratch: (&self.scratch).into()
-                }
-            )
-        );
-        self.quantize.record(r, x, (&self.q8).into(), WIDTH)?;
-        r.barrier();
+                marks,
+                "opt router incl. Q8_1 and shared gate",
+                "~OPT_ROUTER",
+                self.opt_router.record(
+                    r,
+                    MoeRouterQ8Buffers {
+                        router_w: w.router.all(),
+                        x,
+                        shared_gate_w: w.shared_dot.all(),
+                        route_weights: route,
+                        route_ids: ids,
+                        x_q8_1: (&self.q8).into(),
+                        shared_gate_out: (&self.opt_gate).into(),
+                        scratch: (&self.opt_scratch).into(),
+                    }
+                )
+            );
+        } else {
+            node!(
+                r,
+                marks,
+                "router + top 8",
+                "MUL_MAT_TOPK_MOE SOFT_MAX",
+                self.router.record(
+                    r,
+                    WIDTH,
+                    w.router.all(),
+                    x,
+                    RouterOutputs {
+                        weights: route,
+                        ids,
+                        scratch: (&self.scratch).into()
+                    }
+                )
+            );
+            self.quantize.record(r, x, (&self.q8).into(), WIDTH)?;
+            r.barrier();
+        }
         node!(
             r,
+            marks,
             "routed GLU incl. Q8_1 quantize",
             "MUL_MAT_ID_VEC_GLU GLU",
             self.glu.record(
@@ -294,68 +358,110 @@ impl Moe {
                 (&self.routed_glu).into()
             )
         );
-        node!(
-            r,
-            "routed down + scale",
-            "MUL_MAT_ID_MUL MUL_MAT_ID_VEC q4_K m=2048 n=8 k=512 n_expert=256",
-            self.down.record(
+        if replay.fusions.down {
+            node!(
                 r,
-                w.down.all(),
-                (&self.routed_glu).into(),
-                ExpertRoutes {
-                    ids,
-                    weights: Some(route)
-                },
-                (&self.weighted).into()
-            )
-        );
-        let rows: [_; SLOTS as usize] =
-            std::array::from_fn(|i| sub(&self.weighted, u32::try_from(i).unwrap() * WIDTH, WIDTH));
-        node!(
-            r,
-            "sum eight routed outputs",
-            "MULTI_ADD ADD",
-            self.sum.record(r, &rows, (&self.routed).into(), WIDTH)
-        );
-        node!(
-            r,
-            "shared GLU",
-            "MUL_MAT_VEC_F32_GLU GLU",
-            self.shared_glu.record(
+                marks,
+                "shared GLU",
+                "MUL_MAT_VEC_F32_GLU GLU",
+                self.shared_glu.record(
+                    r,
+                    w.shared_gate.all(),
+                    w.shared_up.all(),
+                    x,
+                    (&self.shared_hidden).into()
+                )
+            );
+            node!(
                 r,
-                w.shared_gate.all(),
-                w.shared_up.all(),
-                x,
-                (&self.shared_hidden).into()
-            )
-        );
-        node!(
-            r,
-            "shared down",
-            "MUL_MAT_VEC q8_0 m=2048 n=1 k=512",
-            self.shared_down.record(
+                marks,
+                "opt routed + shared down + mix",
+                "~OPT_DOWN",
+                self.opt_down.record(
+                    r,
+                    WIDTH,
+                    EXPERTS,
+                    MoeDownSharedBuffers {
+                        routed_w: w.down.all(),
+                        routed_x: (&self.routed_glu).into(),
+                        route_ids: ids,
+                        route_weights: route,
+                        shared_w: w.shared_down.all(),
+                        shared_x: (&self.shared_hidden).into(),
+                        shared_gate: (&self.opt_gate).into(),
+                        dst: (&self.result).into(),
+                    }
+                )
+            );
+        } else {
+            node!(
                 r,
-                w.shared_down.all(),
-                (&self.shared_hidden).into(),
-                (&self.shared).into()
-            )
-        );
-        node!(
-            r,
-            "shared gate + mix",
-            "SIGMOID_DOT_MUL_ADD ADD",
-            self.shared_dot.record(
+                marks,
+                "routed down + scale",
+                "MUL_MAT_ID_MUL MUL_MAT_ID_VEC q4_K m=2048 n=8 k=512 n_expert=256",
+                self.down.record(
+                    r,
+                    w.down.all(),
+                    (&self.routed_glu).into(),
+                    ExpertRoutes {
+                        ids,
+                        weights: Some(route)
+                    },
+                    (&self.weighted).into()
+                )
+            );
+            let rows: [_; SLOTS as usize] =
+                std::array::from_fn(|i| sub(&self.weighted, u32::try_from(i).unwrap() * WIDTH, WIDTH));
+            node!(
                 r,
-                [WIDTH, WIDTH],
-                SharedDotInputs {
-                    routed: (&self.routed).into(),
-                    shared: (&self.shared).into(),
-                    gate: w.shared_dot.all(),
-                    activation: x,
-                },
-                (&self.result).into()
-            )
-        );
+                marks,
+                "sum eight routed outputs",
+                "MULTI_ADD ADD",
+                self.sum.record(r, &rows, (&self.routed).into(), WIDTH)
+            );
+            node!(
+                r,
+                marks,
+                "shared GLU",
+                "MUL_MAT_VEC_F32_GLU GLU",
+                self.shared_glu.record(
+                    r,
+                    w.shared_gate.all(),
+                    w.shared_up.all(),
+                    x,
+                    (&self.shared_hidden).into()
+                )
+            );
+            node!(
+                r,
+                marks,
+                "shared down",
+                "MUL_MAT_VEC q8_0 m=2048 n=1 k=512",
+                self.shared_down.record(
+                    r,
+                    w.shared_down.all(),
+                    (&self.shared_hidden).into(),
+                    (&self.shared).into()
+                )
+            );
+            node!(
+                r,
+                marks,
+                "shared gate + mix",
+                "SIGMOID_DOT_MUL_ADD ADD",
+                self.shared_dot.record(
+                    r,
+                    [WIDTH, WIDTH],
+                    SharedDotInputs {
+                        routed: (&self.routed).into(),
+                        shared: (&self.shared).into(),
+                        gate: w.shared_dot.all(),
+                        activation: x,
+                    },
+                    (&self.result).into()
+                )
+            );
+        }
         Ok(())
     }
 }
@@ -370,6 +476,8 @@ struct GdnWeights {
     out: GpuTensor,
     history: Buffer,
     state: Buffer,
+    opt_ring: Buffer,
+    opt_state: Buffer,
 }
 
 impl GdnWeights {
@@ -377,8 +485,12 @@ impl GdnWeights {
         const QKV: u32 = 8192;
         let history = dest(w.gpu, 3 * QKV);
         let state = dest(w.gpu, 128 * 128 * 32);
+        let opt_ring = device_buffer(w.gpu, GdnMegaStep::CONV_RING_BYTES);
+        let opt_state = dest(w.gpu, 128 * 128 * 32);
         w.gpu
             .run(|r| {
+                r.fill(&opt_ring, 0)?;
+                r.fill(&opt_state, 0)?;
                 r.fill(&history, 0)?;
                 r.fill(&state, 0)
             })
@@ -393,6 +505,8 @@ impl GdnWeights {
             out: w.get("ssm_out.weight"),
             history,
             state,
+            opt_ring,
+            opt_state,
         }
     }
 }
@@ -405,6 +519,8 @@ struct Recurrent {
     copy: UnaryKernel,
     conv: SsmConv,
     scan: Gdn,
+    opt_step: GdnMegaStep,
+    opt_scratch: Buffer,
     norm: RmsNorm,
     out: Dense,
     q8: Buffer,
@@ -418,7 +534,9 @@ struct Recurrent {
 }
 
 impl Recurrent {
-    fn new(gpu: &Gpu) -> Self {
+    fn new(gpu: &mut Gpu) -> Self {
+        let opt_scratch = device_buffer(gpu, GdnMegaStep::SCRATCH_BYTES);
+        gpu.run(|r| r.fill(&opt_scratch, 0)).unwrap();
         Self {
             qkvz: dense(gpu, 12288, WIDTH, q5_k()),
             beta_alpha: dense(gpu, 64, WIDTH, GgmlType::Q8_0),
@@ -427,6 +545,8 @@ impl Recurrent {
             copy: UnaryKernel::new(gpu, Unary::CopyF32, false).unwrap(),
             conv: SsmConv::new(gpu, true).unwrap(),
             scan: Gdn::new(gpu, true).unwrap(),
+            opt_step: GdnMegaStep::new(gpu).unwrap(),
+            opt_scratch,
             norm: RmsNorm::new(gpu, 128, RmsMode::SigmoidGate).unwrap(),
             out: dense(gpu, WIDTH, 4096, GgmlType::Q8_0),
             q8: device_buffer(gpu, q8_1_bytes(WIDTH)),
@@ -440,100 +560,149 @@ impl Recurrent {
         }
     }
 
-    fn record<'a>(&'a self, r: &mut Recorder<'a>, w: &'a GdnWeights, x: BufRef<'a>) -> Result<()> {
+    fn record<'a>(
+        &'a self,
+        r: &mut Recorder<'a>,
+        w: &'a GdnWeights,
+        x: BufRef<'a>,
+        step: u32,
+        replay: Replay,
+    ) -> Result<()> {
+        let marks = replay.marks;
         self.quantize.record(r, x, (&self.q8).into(), WIDTH)?;
         r.barrier();
         node!(
             r,
+            marks,
             "QKVZ incl. Q8_1 quantize",
             "MUL_MAT_VEC q5_K m=12288 n=1 k=2048",
             self.qkvz
                 .record(r, w.qkvz.all(), (&self.q8).into(), (&self.projected).into())
         );
-        let history = view((&w.history).into(), 3, WIDE);
-        let current = View {
-            strides: [WIDE, 1, WIDE, WIDE],
-            ..view((&self.projected).into(), 1, WIDE)
-        };
-        let padded = view((&self.padded).into(), 4, WIDE);
-        node!(
-            r,
-            "append convolution history",
-            "CONCAT",
-            self.concat.record(r, history, current, padded)
-        );
-        let tail = View {
-            shape: [3, WIDE, 1, 1],
-            offset: 1,
-            ..padded
-        };
-        node!(
-            r,
-            "persist convolution history",
-            "CPY",
-            self.copy.record(r, tail, history)
-        );
-        node!(
-            r,
-            "depthwise conv + SiLU",
-            "SSM_CONV_SILU SSM_CONV",
-            self.conv.record(
+        if replay.fusions.gdn {
+            node!(
                 r,
-                (&self.padded).into(),
-                w.conv.all(),
-                (&self.convolved).into(),
-                1
-            )
-        );
-        node!(
-            r,
-            "beta/alpha projection",
-            "MUL_MAT_VEC q8_0 m=64 n=1 k=2048",
-            self.beta_alpha
-                .record(r, w.beta_alpha.all(), x, (&self.beta).into())
-        );
-        let q = view(sub(&self.convolved, 0, WIDTH), 128, 16);
-        let k = view(sub(&self.convolved, WIDTH, WIDTH), 128, 16);
-        let v = view(sub(&self.convolved, 2 * WIDTH, 4096), 128, 32);
-        let state = (&w.state).into();
-        node!(
-            r,
-            "GDN pre + in-place scan",
-            "GDN_PRE GATED_DELTA_NET",
-            self.scan.record(
+                marks,
+                "beta/alpha projection",
+                "MUL_MAT_VEC q8_0 m=64 n=1 k=2048",
+                self.beta_alpha
+                    .record(r, w.beta_alpha.all(), x, (&self.beta).into())
+            );
+            node!(
                 r,
-                GdnInputs {
-                    q,
-                    k,
-                    v,
-                    beta: view(sub(&self.beta, 0, 32), 1, 32),
-                    decay: view(sub(&self.beta, 32, 32), 1, 32),
-                    state,
-                },
-                Some(GdnPreWeights {
-                    dt: w.dt.all(),
-                    a: w.a.all()
-                }),
-                (&self.scanned).into(),
-                StateOutput::Cache(state),
-                1
-            )
-        );
-        node!(
-            r,
-            "gated GDN output norm",
-            "RMS_NORM_MUL_SIGMOID_MUL RMS_NORM(128,32,1,1)",
-            self.norm.record(
+                marks,
+                "opt full GDN step",
+                "~OPT_GDN",
+                self.opt_step.record(
+                    r,
+                    step,
+                    GdnMegaBuffers {
+                        qkvz: (&self.projected).into(),
+                        conv_w: w.conv.all(),
+                        conv_ring: (&w.opt_ring).into(),
+                        beta_alpha: (&self.beta).into(),
+                        dt_bias: w.dt.all(),
+                        ssm_a: w.a.all(),
+                        gamma: w.gamma.all(),
+                        state: (&w.opt_state).into(),
+                        scratch: (&self.opt_scratch).into(),
+                        out_norm: (&self.normalized).into(),
+                    }
+                )
+            );
+        } else {
+            let history = view((&w.history).into(), 3, WIDE);
+            let current = View {
+                strides: [WIDE, 1, WIDE, WIDE],
+                ..view((&self.projected).into(), 1, WIDE)
+            };
+            let padded = view((&self.padded).into(), 4, WIDE);
+            node!(
                 r,
-                view((&self.scanned).into(), 128, 32),
-                Some(view(w.gamma.all(), 128, 1)),
-                Some(view(sub(&self.projected, WIDE, 4096), 128, 32)),
-                view((&self.normalized).into(), 128, 32),
-                EPS
-            )
-        );
+                marks,
+                "append convolution history",
+                "CONCAT",
+                self.concat.record(r, history, current, padded)
+            );
+            let tail = View {
+                shape: [3, WIDE, 1, 1],
+                offset: 1,
+                ..padded
+            };
+            node!(
+                r,
+                marks,
+                "persist convolution history",
+                "CPY",
+                self.copy.record(r, tail, history)
+            );
+            node!(
+                r,
+                marks,
+                "depthwise conv + SiLU",
+                "SSM_CONV_SILU SSM_CONV",
+                self.conv.record(
+                    r,
+                    (&self.padded).into(),
+                    w.conv.all(),
+                    (&self.convolved).into(),
+                    1
+                )
+            );
+            node!(
+                r,
+                marks,
+                "beta/alpha projection",
+                "MUL_MAT_VEC q8_0 m=64 n=1 k=2048",
+                self.beta_alpha
+                    .record(r, w.beta_alpha.all(), x, (&self.beta).into())
+            );
+            let q = view(sub(&self.convolved, 0, WIDTH), 128, 16);
+            let k = view(sub(&self.convolved, WIDTH, WIDTH), 128, 16);
+            let v = view(sub(&self.convolved, 2 * WIDTH, 4096), 128, 32);
+            let state = (&w.state).into();
+            node!(
+                r,
+                marks,
+                "GDN pre + in-place scan",
+                "GDN_PRE GATED_DELTA_NET",
+                self.scan.record(
+                    r,
+                    GdnInputs {
+                        q,
+                        k,
+                        v,
+                        beta: view(sub(&self.beta, 0, 32), 1, 32),
+                        decay: view(sub(&self.beta, 32, 32), 1, 32),
+                        state,
+                    },
+                    Some(GdnPreWeights {
+                        dt: w.dt.all(),
+                        a: w.a.all()
+                    }),
+                    (&self.scanned).into(),
+                    StateOutput::Cache(state),
+                    1
+                )
+            );
+            node!(
+                r,
+                marks,
+                "gated GDN output norm",
+                "RMS_NORM_MUL_SIGMOID_MUL RMS_NORM(128,32,1,1)",
+                self.norm.record(
+                    r,
+                    view((&self.scanned).into(), 128, 32),
+                    Some(view(w.gamma.all(), 128, 1)),
+                    Some(view(sub(&self.projected, WIDE, 4096), 128, 32)),
+                    view((&self.normalized).into(), 128, 32),
+                    EPS
+                )
+            );
+        }
         node!(
             r,
+            marks,
             "mixer output projection",
             MIX_OUT,
             self.out
@@ -653,23 +822,26 @@ impl Decode {
         l: &'a Layer,
         rep: usize,
         direct_indexer: bool,
+        replay: Replay,
     ) -> Result<()> {
+        let marks = replay.marks;
         let (x, norm) = &l.inputs[rep % l.inputs.len()];
         let x = x.into();
         let norm = norm.into();
-        self.hc.mix(r, &l.hc_attn, norm, &self.attn)?;
+        self.hc.mix(r, &l.hc_attn, norm, &self.attn, marks)?;
         let mixed = (&self.attn.mixed).into();
         let branch = match &l.mixer {
             Mixer::Gdn(w) => {
-                self.gdn.record(r, w, mixed)?;
+                self.gdn.record(r, w, mixed, u32::try_from(rep)?, replay)?;
                 (&self.gdn.mixed).into()
             }
-            Mixer::Qsa(w) => self.qsa.record(r, w, mixed, rep, direct_indexer)?,
+            Mixer::Qsa(w) => self.qsa.record(r, w, mixed, rep, direct_indexer, replay)?,
         };
         let post = (&self.attn_post).into();
         let ffn_norm = (&self.ffn_norm).into();
         node!(
             r,
+            marks,
             "attention HC post + FFN RMS",
             HC_POST,
             self.hc.combine(
@@ -681,10 +853,11 @@ impl Decode {
                 HcPostNormOutputs { post, norm: ffn_norm }
             )
         );
-        self.hc.mix(r, &l.hc_ffn, ffn_norm, &self.ffn)?;
-        self.moe.record(r, &l.moe, (&self.ffn.mixed).into())?;
+        self.hc.mix(r, &l.hc_ffn, ffn_norm, &self.ffn, marks)?;
+        self.moe.record(r, &l.moe, (&self.ffn.mixed).into(), replay)?;
         node!(
             r,
+            true,
             "FFN HC post + next attention RMS",
             HC_POST,
             self.hc.combine(
@@ -762,12 +935,21 @@ fn decode_chains() {
                         // Representative layer IDs aren't all adjacent, so each replay starts
                         // with a separately initialized residual and norm.
                         decode
-                            .record(r, l, rep.saturating_sub(4), direct_indexer)
+                            .record(
+                                r,
+                                l,
+                                rep.saturating_sub(4),
+                                direct_indexer,
+                                Replay {
+                                    marks: true,
+                                    fusions: Fusions::default(),
+                                },
+                            )
                             .map_err(|e| qx_vk::Error::Invalid(format!("{e:#}")))?;
                     }
-                    ple.record(r, (&decode.ffn_post).into())
+                    ple.record(r, (&decode.ffn_post).into(), true)
                         .map_err(|e| qx_vk::Error::Invalid(format!("{e:#}")))?;
-                    head.record(r, (&decode.ffn_post).into())
+                    head.record(r, (&decode.ffn_post).into(), true)
                         .map_err(|e| qx_vk::Error::Invalid(format!("{e:#}")))?;
                     Ok(())
                 })
@@ -783,3 +965,6 @@ fn decode_chains() {
     drop(gpu);
     assert_no_validation_errors();
 }
+
+#[path = "matched.rs"]
+mod matched;

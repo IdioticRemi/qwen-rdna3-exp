@@ -1,0 +1,210 @@
+// Prototype 2A: 128-WG MoE Router + Top-8 + Fused Q8_1 Quantize + Fused Shared Gate Scalar.
+// Improvements over ported mul_mat_vec_topk_moe_f32.comp (64 WGs):
+// 1. 128 WGs x 2 rows/WG saturates all 96 CUs (vs 64 WGs leaving 33% of CUs idle).
+// 2. WGs 0..7 quantize x[2048] -> block_q8_1_x4 directly from cur_v4[wg] already in registers
+//    (eliminates separate quantize_q8_1 dispatch + barrier across 40 layers).
+// 3. WG 8 computes shared_gate = sigmoid(dot(ffn_gate_inp_shexp, x)) from cur_v4 already in registers
+//    so opt_moe_down_shared_fuse reads one scalar float instead of redoing the 2048-element dot.
+// 4. Designed to run concurrently (barrier-free) with shared_glu in Stage 1 of the MoE block.
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#pragma use_vulkan_memory_model
+
+const uint WARP_SIZE = 64u;
+const uint N_EXPERTS = 256u;
+const uint EXPERTS_PER_THREAD = N_EXPERTS / WARP_SIZE; // 4
+const uint ROWS_PER_WG = 2u;
+const uint N_WGS = N_EXPERTS / ROWS_PER_WG;            // 128
+const uint K_VEC4 = 512u;                              // K = 2048
+const uint N_EXPERT_USED = 8u;
+const float INFINITY = 1.0f / 0.0f;
+
+struct block_q8_1_x4_opt {
+    f16vec2 ds[4];
+    int32_t qs[32];
+};
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    float clamp_min;
+    float clamp_max;
+} p;
+
+layout(binding = 0, std430) readonly  buffer RouterBuf  { vec4 router[]; };
+layout(binding = 1, std430) readonly  buffer CurBuf     { vec4 cur[]; };
+layout(binding = 2, std430) readonly  buffer ShGateWBuf { vec4 sh_gate_w[]; };
+layout(binding = 3, std430) writeonly buffer WeightsBuf { float weights[]; };
+layout(binding = 4, std430) writeonly buffer IdsBuf     { uint ids[]; };
+layout(binding = 5, std430) writeonly buffer XQ8Buf     { block_q8_1_x4_opt x_q8[]; };
+layout(binding = 6, std430) writeonly buffer ShGateOut  { float sh_gate[]; };
+layout(binding = 7, std430) queuefamilycoherent buffer ScratchBuf {
+    float logits[N_EXPERTS];
+    uint  done_counter;
+} scratch;
+
+void softmax_warp_inplace(inout float vals[EXPERTS_PER_THREAD]) {
+    float max_val = -INFINITY;
+    [[unroll]] for (uint i = 0u; i < EXPERTS_PER_THREAD; ++i) {
+        max_val = max(max_val, vals[i]);
+    }
+    max_val = subgroupMax(max_val);
+
+    float sum = 0.0f;
+    [[unroll]] for (uint i = 0u; i < EXPERTS_PER_THREAD; ++i) {
+        const float val = exp(vals[i] - max_val);
+        vals[i] = val;
+        sum += val;
+    }
+    sum = subgroupAdd(sum);
+
+    const float inv_sum = 1.0f / sum;
+    [[unroll]] for (uint i = 0u; i < EXPERTS_PER_THREAD; ++i) {
+        vals[i] *= inv_sum;
+    }
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wg   = gl_WorkGroupID.x;
+    const uint row  = wg * ROWS_PER_WG;
+
+    // 1. Stream x[2048] one vec4 at a time across both router rows (and WG 8's shared gate).
+    //    Avoids holding all 8 vec4s (32 VGPRs) live simultaneously -> lifts Wave64 occupancy!
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    float g_acc = 0.0f;
+    const uint base0 = row * K_VEC4 + lane;
+    const uint base1 = (row + 1u) * K_VEC4 + lane;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        const uint off = i * WARP_SIZE;
+        const vec4 x = cur[lane + off];
+        sum0 += dot(router[base0 + off], x);
+        sum1 += dot(router[base1 + off], x);
+        if (wg == 8u) {
+            g_acc += dot(sh_gate_w[lane + off], x);
+        }
+    }
+    const float sums0 = subgroupAdd(sum0);
+    const float sums1 = subgroupAdd(sum1);
+
+    // 2. Piggyback quantize_q8_1(x) on WGs 0..7 from L0-hot cur[].
+    //    Matches quantize_q8_1.comp (QBLOCK_X4=1, GROUP_SIZE=64) bit-for-bit.
+    if (wg < 8u) {
+        vec4 vals = cur[wg * WARP_SIZE + lane];
+        const vec4 abs_vals = abs(vals);
+        const float thread_max = max(max(abs_vals.x, abs_vals.y), max(abs_vals.z, abs_vals.w));
+        const float amax = subgroupClusteredMax(thread_max, 8u);
+        const float d = amax / 127.0f;
+        const float d_inv = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        vals = round(vals * d_inv);
+
+        const uint ib = wg * 8u + (lane >> 3);
+        const uint iqs = lane & 7u;
+        const uint ibx4_outer = ib >> 2;
+        const uint ibx4_inner = ib & 3u;
+        x_q8[ibx4_outer].qs[ibx4_inner * 8u + iqs] = pack32(i8vec4(round(vals)));
+
+        const float thread_sum = vals.x + vals.y + vals.z + vals.w;
+        const float qsum = subgroupClusteredAdd(thread_sum, 8u);
+        if (iqs == 0u) {
+            x_q8[ibx4_outer].ds[ibx4_inner] = f16vec2(vec2(d, qsum * d));
+        }
+    }
+
+    // 3. Emit shared expert scalar gate from WG 8.
+    if (wg == 8u) {
+        const float g = subgroupAdd(g_acc);
+        if (lane == 0u) {
+            sh_gate[0] = 1.0f / (1.0f + exp(-g));
+        }
+    }
+
+    // 4. Release logits and select top-8 on the last workgroup to finish.
+    uint ticket = 0u;
+    if (lane == 0u) {
+        scratch.logits[row]      = sums0;
+        scratch.logits[row + 1u] = sums1;
+        ticket = atomicAdd(
+            scratch.done_counter, 1u,
+            gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible
+        );
+    }
+    if (subgroupBroadcastFirst(ticket) != N_WGS - 1u) {
+        return;
+    }
+
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+    if (lane == 0u) {
+        atomicStore(scratch.done_counter, 0u, gl_ScopeQueueFamily, 0, gl_SemanticsRelaxed);
+    }
+
+    float probs[EXPERTS_PER_THREAD];
+    [[unroll]] for (uint i = 0u; i < EXPERTS_PER_THREAD; ++i) {
+        probs[i] = scratch.logits[lane + i * WARP_SIZE];
+    }
+    softmax_warp_inplace(probs);
+
+    float selection_probs[EXPERTS_PER_THREAD] = probs;
+    float wt_sum = 0.0f;
+    float output_weights[EXPERTS_PER_THREAD];
+    [[unroll]] for (uint i = 0u; i < EXPERTS_PER_THREAD; ++i) {
+        output_weights[i] = 0.0f;
+    }
+
+    for (uint k = 0u; k < N_EXPERT_USED; ++k) {
+        float max_val   = probs[0];
+        float max_val_s = selection_probs[0];
+        uint  max_exp   = lane;
+
+        [[unroll]] for (uint i = WARP_SIZE; i < N_EXPERTS; i += WARP_SIZE) {
+            const uint expert = i + lane;
+            if (selection_probs[i / WARP_SIZE] > max_val_s) {
+                max_val   = probs[i / WARP_SIZE];
+                max_val_s = selection_probs[i / WARP_SIZE];
+                max_exp   = expert;
+            }
+        }
+
+        [[unroll]] for (uint mask = WARP_SIZE / 2u; mask > 0u; mask >>= 1u) {
+            const float val    = subgroupShuffleXor(max_val, mask);
+            const float val_s  = subgroupShuffleXor(max_val_s, mask);
+            const uint  expert = subgroupShuffleXor(max_exp, mask);
+            if (val_s > max_val_s || (val_s == max_val_s && expert < max_exp)) {
+                max_val   = val;
+                max_val_s = val_s;
+                max_exp   = expert;
+            }
+        }
+
+        if (k == lane) {
+            output_weights[0] = max_val;
+        }
+        if ((max_exp & (WARP_SIZE - 1u)) == lane) {
+            selection_probs[max_exp / WARP_SIZE] = -INFINITY;
+            ids[k] = max_exp;
+            wt_sum += max_val;
+        }
+    }
+
+    wt_sum = subgroupAdd(wt_sum);
+    wt_sum = clamp(wt_sum, p.clamp_min, p.clamp_max);
+    const float inv_sum = 1.0f / wt_sum;
+    if (lane < N_EXPERT_USED) {
+        weights[lane] = output_weights[0] * inv_sum;
+    }
+}

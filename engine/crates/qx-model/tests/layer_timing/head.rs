@@ -50,12 +50,18 @@ impl Head {
         }
     }
 
-    pub(super) fn record<'a>(&'a self, r: &mut Recorder<'a>, residual: BufRef<'a>) -> Result<()> {
+    pub(super) fn record<'a>(
+        &'a self,
+        r: &mut Recorder<'a>,
+        residual: BufRef<'a>,
+        marks: bool,
+    ) -> Result<()> {
         let xn = (&self.normalized).into();
         let mixed = (&self.mixed).into();
         let logits = (&self.logits).into();
         node!(
             r,
+            marks,
             "head stream norm",
             "RMS_NORM_MUL RMS_NORM(2048,4,1,1)",
             self.norm.record(
@@ -69,6 +75,7 @@ impl Head {
         );
         node!(
             r,
+            marks,
             "head down + scale",
             "MUL_MAT_SCALE MUL_MAT_VEC q8_0 m=256 n=1 k=8192",
             self.down
@@ -76,6 +83,7 @@ impl Head {
         );
         node!(
             r,
+            marks,
             "head rank SiLU",
             "SILU",
             self.silu.record(
@@ -86,6 +94,7 @@ impl Head {
         );
         node!(
             r,
+            marks,
             "head up projection",
             "MUL_MAT_VEC q8_0 m=8192 n=1 k=256",
             self.up.record(
@@ -97,18 +106,21 @@ impl Head {
         );
         node!(
             r,
+            marks,
             "head stream mix",
             "DSV4_HC_PRE",
             self.mix.record(r, xn, (&self.gate).into(), mixed, 1, 0.25)
         );
         node!(
             r,
+            marks,
             "language-model logits",
             "MUL_MAT_VEC q6_K m=248320 n=1 k=2048",
             self.project.record(r, self.output.all(), mixed, logits)
         );
         node!(
             r,
+            true,
             "argmax (two passes)",
             "-",
             self.argmax

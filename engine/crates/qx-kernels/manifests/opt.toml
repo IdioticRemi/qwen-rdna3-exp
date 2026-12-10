@@ -1,0 +1,26 @@
+# Workstream `opt`: prototype fused RDNA 3 decode kernels (Phase 3b candidates).
+
+[[kernel]]
+name = "opt_gdn_mega_step"
+src = "opt/opt_gdn_mega_step.comp"
+target_env = "vulkan1.2"
+
+[[kernel]]
+name = "opt_moe_router_q8"
+src = "opt/opt_moe_router_q8.comp"
+target_env = "vulkan1.2"
+
+[[kernel]]
+name = "opt_moe_down_shared_fuse"
+src = "opt/opt_moe_down_shared_fuse.comp"
+target_env = "vulkan1.2"
+
+[[kernel]]
+name = "opt_qsa_qkv_prep"
+src = "opt/opt_qsa_qkv_prep.comp"
+target_env = "vulkan1.2"
+
+[[kernel]]
+name = "opt_qsa_decode_attn_fwht_gate"
+src = "opt/opt_qsa_decode_attn_fwht_gate.comp"
+target_env = "vulkan1.2"

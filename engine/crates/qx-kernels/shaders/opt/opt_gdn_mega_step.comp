@@ -1,0 +1,207 @@
+// Prototype 1: Full GDN mixer step megakernel for n=1 decode on RDNA 3 (gfx1100).
+// Fuses: CONCAT(conv history) + CPY(persist history) + SSM_CONV_SILU + GDN_PRE_SCAN + RMS_NORM_MUL_SIGMOID.
+// Replaces 5 dispatches and 4 barriers per GDN layer (30 layers -> -120 dispatches / -120 barriers).
+//
+// Race-free 4-slot conv ring buffer: reads (step+1)&3, (step+2)&3, (step+3)&3 and writes step&3
+// from col_tile==0 only. Lock-free last-WG atomic ticket per value head runs gated output RMS norm
+// in registers once all 16 column tiles of that head finish (no inter-WG spin-waiting).
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#pragma use_vulkan_memory_model
+
+const uint S_V = 128u;
+const uint KEY_HEADS = 16u;
+const uint VALUE_HEADS = 32u;
+const uint QKV_WIDTH = 8192u;
+const uint SUBGROUP_SIZE = 64u;
+const uint LANES_PER_COLUMN = 8u;
+const uint COLS_PER_WG = SUBGROUP_SIZE / LANES_PER_COLUMN; // 8
+const uint ROWS_PER_LANE = S_V / LANES_PER_COLUMN;         // 16
+const uint COL_TILES = S_V / COLS_PER_WG;                  // 16
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint step;
+    float qk_eps;
+    float qk_scale;
+    float norm_eps;
+} p;
+
+layout(binding = 0, std430) readonly  buffer QkvzBuf      { float data_qkvz[]; };
+layout(binding = 1, std430) readonly  buffer ConvWBuf     { vec4  data_conv_w[]; };
+layout(binding = 2, std430)           buffer ConvRingBuf  { float data_ring[]; };
+layout(binding = 3, std430) readonly  buffer BetaAlphaBuf { float data_ba[]; };
+layout(binding = 4, std430) readonly  buffer DtBiasBuf    { float data_dt[]; };
+layout(binding = 5, std430) readonly  buffer SsmABuf      { float data_a[]; };
+layout(binding = 6, std430) readonly  buffer GammaBuf     { float data_gamma[]; };
+layout(binding = 7, std430)           buffer StateBuf     { float data_state[]; };
+layout(binding = 8, std430) queuefamilycoherent buffer ScratchBuf {
+    float attn[VALUE_HEADS * S_V];
+    uint  done[VALUE_HEADS];
+} scratch;
+layout(binding = 9, std430) writeonly buffer OutNormBuf   { float data_out[]; };
+
+// 1 KiB LDS: stages the 128 convolved + L2-normalized Q and K elements per workgroup
+// so each lane computes only 2 conv channels instead of 16.
+shared float sh_q[S_V];
+shared float sh_k[S_V];
+
+// Exact match with hc_gdn/utils.glsl log1p(x) for softplus accuracy.
+float opt_log1p(float x) {
+    float y = x / (2.0f + x);
+    float y2 = y * y;
+    float poly = 1.0f / 13.0f;
+    poly = poly * y2 + 1.0f / 11.0f;
+    poly = poly * y2 + 1.0f / 9.0f;
+    poly = poly * y2 + 1.0f / 7.0f;
+    poly = poly * y2 + 1.0f / 5.0f;
+    poly = poly * y2 + 1.0f / 3.0f;
+    poly = poly * y2 + 1.0f;
+    float s = 2.0f * y * poly;
+    float l = log(1.0f + x);
+    bool in_series = (x >= -0.5f) && (x <= 1.0f);
+    bool tiny = abs(x) < 2.5e-38f;
+    return tiny ? x : (in_series ? s : l);
+}
+
+float conv_silu_channel(const uint c, const uint s0, const uint s1, const uint s2) {
+    const vec4 x = vec4(
+        data_ring[s0 + c],
+        data_ring[s1 + c],
+        data_ring[s2 + c],
+        data_qkvz[c]
+    );
+    const float sum = dot(x, data_conv_w[c]);
+    return sum / (1.0f + exp(-sum));
+}
+
+void main() {
+    const uint head_id  = gl_WorkGroupID.x; // 0..31
+    const uint col_tile = gl_WorkGroupID.z; // 0..15
+    const uint tid      = gl_SubgroupInvocationID;
+    const uint lane     = tid & (LANES_PER_COLUMN - 1u);
+    const uint col      = col_tile * COLS_PER_WG + (tid / LANES_PER_COLUMN);
+    const uint qk_head  = head_id & (KEY_HEADS - 1u);
+
+    const uint s0 = ((p.step + 1u) & 3u) * QKV_WIDTH;
+    const uint s1 = ((p.step + 2u) & 3u) * QKV_WIDTH;
+    const uint s2 = ((p.step + 3u) & 3u) * QKV_WIDTH;
+    const uint sw = (p.step & 3u) * QKV_WIDTH;
+
+    // 1. Begin loading recurrent state shard (16 floats/lane, coalesced across 8 lanes).
+    const uint state_col_base = (head_id * S_V + col) * S_V;
+    float s_shard[ROWS_PER_LANE];
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+        s_shard[r] = data_state[state_col_base + r * LANES_PER_COLUMN + lane];
+    }
+
+    // 2. Depthwise conv + SiLU + L2 norm for Q and K (2 channels per lane -> 128 channels/WG).
+    const uint q_base = qk_head * S_V;
+    const uint k_base = 2048u + qk_head * S_V;
+    const uint v_base = 4096u + head_id * S_V;
+
+    const float q0 = conv_silu_channel(q_base + tid,       s0, s1, s2);
+    const float q1 = conv_silu_channel(q_base + tid + 64u, s0, s1, s2);
+    const float q_sum = subgroupAdd(q0 * q0) + subgroupAdd(q1 * q1);
+    const float q_inv = inversesqrt(q_sum / float(S_V) + p.qk_eps);
+    sh_q[tid]       = (q_inv * q0) * p.qk_scale;
+    sh_q[tid + 64u] = (q_inv * q1) * p.qk_scale;
+
+    const float k0 = conv_silu_channel(k_base + tid,       s0, s1, s2);
+    const float k1 = conv_silu_channel(k_base + tid + 64u, s0, s1, s2);
+    const float k_sum = subgroupAdd(k0 * k0) + subgroupAdd(k1 * k1);
+    const float k_inv = inversesqrt(k_sum / float(S_V) + p.qk_eps);
+    sh_k[tid]       = (k_inv * k0) * p.qk_scale;
+    sh_k[tid + 64u] = (k_inv * k1) * p.qk_scale;
+
+    // Convolve the 8 V channels needed by this WG (1 channel per column cluster).
+    const float v_val = conv_silu_channel(v_base + col, s0, s1, s2);
+
+    // Race-free ring write: col_tile==0 persists current raw QKV into disjoint slot sw.
+    if (col_tile == 0u) {
+        if (head_id < KEY_HEADS) {
+            data_ring[sw + q_base + tid]       = data_qkvz[q_base + tid];
+            data_ring[sw + q_base + tid + 64u] = data_qkvz[q_base + tid + 64u];
+            data_ring[sw + k_base + tid]       = data_qkvz[k_base + tid];
+            data_ring[sw + k_base + tid + 64u] = data_qkvz[k_base + tid + 64u];
+        }
+        data_ring[sw + v_base + tid]       = data_qkvz[v_base + tid];
+        data_ring[sw + v_base + tid + 64u] = data_qkvz[v_base + tid + 64u];
+    }
+
+    // Beta sigmoid and decay exp(softplus(alpha + dt) * a) (uniform across the wave).
+    const float beta_raw = data_ba[head_id];
+    const float beta_val = 1.0f / (1.0f + exp(-beta_raw));
+    const float a_b      = data_ba[VALUE_HEADS + head_id] + data_dt[head_id];
+    const float sp       = (a_b > 20.0f) ? a_b : opt_log1p(exp(a_b));
+    const float g_val    = exp(sp * data_a[head_id]);
+
+    // Ensure sh_q / sh_k writes are visible across the single Wave64.
+    subgroupMemoryBarrierShared();
+
+    // 3. Delta-net state update and readout (16 rows/lane, 8-lane clustered reduction).
+    float kv_shard = 0.0f;
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+        const uint idx = r * LANES_PER_COLUMN + lane;
+        kv_shard += g_val * s_shard[r] * sh_k[idx];
+    }
+    const float kv_col    = subgroupClusteredAdd(kv_shard, LANES_PER_COLUMN);
+    const float delta_col = (v_val - kv_col) * beta_val;
+
+    float attn_partial = 0.0f;
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+        const uint idx = r * LANES_PER_COLUMN + lane;
+        const float s_new = g_val * s_shard[r] + sh_k[idx] * delta_col;
+        data_state[state_col_base + idx] = s_new;
+        attn_partial += s_new * sh_q[idx];
+    }
+    const float attn_col = subgroupClusteredAdd(attn_partial, LANES_PER_COLUMN) * p.qk_scale;
+
+    if (lane == 0u) {
+        scratch.attn[head_id * S_V + col] = attn_col;
+    }
+
+    // Order all 8 lane==0 stores in this wave before lane 0 increments the head ticket.
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsBuffer,
+                   gl_SemanticsAcquireRelease);
+
+    uint ticket = 0u;
+    if (tid == 0u) {
+        ticket = atomicAdd(
+            scratch.done[head_id], 1u,
+            gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible
+        );
+    }
+    if (subgroupBroadcastFirst(ticket) != COL_TILES - 1u) {
+        return;
+    }
+
+    // 4. Last workgroup for this head: share acquire with all 64 lanes and run gated RMS norm.
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+    if (tid == 0u) {
+        atomicStore(scratch.done[head_id], 0u, gl_ScopeQueueFamily, 0, gl_SemanticsRelaxed);
+    }
+
+    const uint h_off = head_id * S_V;
+    const float a0 = scratch.attn[h_off + tid];
+    const float a1 = scratch.attn[h_off + tid + 64u];
+    const float r_sum = subgroupAdd(a0 * a0) + subgroupAdd(a1 * a1);
+    const float r_inv = inversesqrt(r_sum / float(S_V) + p.norm_eps);
+
+    const float z0 = data_qkvz[QKV_WIDTH + h_off + tid];
+    const float z1 = data_qkvz[QKV_WIDTH + h_off + tid + 64u];
+    const float g0 = data_gamma[tid];
+    const float g1 = data_gamma[tid + 64u];
+
+    data_out[h_off + tid]       = (r_inv * a0 * g0) / (1.0f + exp(-z0));
+    data_out[h_off + tid + 64u] = (r_inv * a1 * g1) / (1.0f + exp(-z1));
+}
