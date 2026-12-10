@@ -1,6 +1,6 @@
 # `engine/` — Dedicated Qwen4-35B-A3B × RX 7900 XTX Inference Engine (Rust)
 
-Status: **Phases 0-1 passed (2026-12-09)**; see `AGENTS.md` § Phase status for measured results.
+Status: **Phases 0-1 passed (2026-12-09), Phase 2 passed (2026-12-10)**; see `AGENTS.md` § Phase status for measured results.
 Scope: one model family (`Qwen4-35B-A3B`, `UD-IQ4_XS` + `Q8_0` Engram PLE), one GPU (`gfx1100`), one OS (Windows 11 WDDM).
 The existing `llama.cpp/` fork, `patches/`, and launchers stay untouched and remain the **production server and the reference oracle** until the engine beats them on every gate.
 

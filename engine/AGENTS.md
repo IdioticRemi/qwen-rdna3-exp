@@ -111,4 +111,10 @@ Run every `cargo` command from `engine/`.
     - RDNA 3 q8_0 cache quantization has its own midpoint rounding.
     - Vulkan RoPE uses `pow` per phase, not the CPU recurrence.
 - **GPU courtesy:** the user games on this PC. Never load the full model (any `llama-*` run or engine model load) without asking first.
-- **Next:** Phase 2 (kernel lab: port one layer of each type and match the oracle).
+- **Phase 2 GPU half: PASSED 2026-12-10** (ports `f86ffc9`, Sol; timing benchmark: Sol + Gemini).
+  - 102 fork shader files ported verbatim (`qx-kernels/shaders/{matvec,hc_gdn,qsa}`) with typed wrappers in `qx-model::ops`. Every unfused kernel reproduces the oracle bit-exactly (needs the FP16 float controls, rule 10); fused production kernels are within 3.5e-7 normalised. 0 spills on all timed n = 1 pipelines.
+  - Timing (`tests/layer_timing_gpu.rs`, write-up `bench_results/engine/phase2_timing.md`): fork-style per-node `ALL_COMMANDS` timestamps in one submit, 200 ms warm-up, weights cycled over 4 layers per kind, vs the fork perf log graphs 2-65. GDN layer **125.0 vs 137.0 µs** (-8.7%), QSA **213.3 vs 240.0** (-11.1%), PLE 111.1 vs 145.3, head 478.5 vs 500.8; extrapolated **6.47 vs 7.15 ms/token**. No layer kind is slower than the fork. Engine-faster deltas partly reflect warmer cache in the 8-layer replay; Phase 3 confirms on 40 layers.
+  - Small ops over +5% (all < 1.2 µs absolute: GDN conv+SiLU, GDN gated norm, QSA Q/K norm, Q FWHT, keep-mask fill) are attributed to bindings/barrier context; revisit only if Phase 3 shows them.
+  - Measurement rule: never time an op alone in its own submit on a cold GPU. That shows a ~4 µs floor (cold single dispatch 7.0 µs; warm fork-style interval 0.68 µs).
+  - Open: `qx-ref` `quantize_q8_1` rounds ties away from zero, the GPU's `round()` is ties-to-even; some N = 8 matvec variants have 272-656 B scratch (check against the fork's build); PLE `IM2COL` uses descriptors where the fork uses BDA.
+- **Next:** Phase 3 (full 40-layer n = 1 token with command-buffer replay; go/no-go at <= 5.0 ms/token).
