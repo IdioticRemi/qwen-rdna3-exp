@@ -104,7 +104,7 @@ pub(crate) struct Shared {
     pub vram_heap: u32,
     pub vram_margin: u64,
     /// Dedicated VRAM held by *other* processes, measured once on first large allocation.
-    pub others_baseline: std::sync::OnceLock<u64>,
+    pub others_baseline: std::sync::OnceLock<Option<u64>>,
     pub caps: Caps,
 }
 
@@ -176,23 +176,29 @@ impl Shared {
 
     /// Refuse a device-local allocation that would push usage past `budget - margin`.
     pub fn check_vram(&self, requested: u64) -> Result<()> {
+        self.check_vram_with_margin(requested, self.vram_margin)
+    }
+
+    pub fn check_vram_with_margin(&self, requested: u64, margin: u64) -> Result<()> {
+        let margin = margin.max(self.vram_margin);
         let s = self.vram_status();
         // VK_EXT_memory_budget only sees this process, so it cannot protect the WDDM spill cliff
         // while DWM, browsers, games etc. hold VRAM. Once our own usage gets large, also cap at
         // `ceiling - (system usage of other processes at first measurement)`.
         let mut budget = s.budget;
-        if s.usage + requested > SYSTEM_CHECK_ABOVE {
-            let others = *self.others_baseline.get_or_init(|| {
-                crate::vram::system_dedicated_usage().map_or(0, |sys| sys.saturating_sub(s.usage))
-            });
+        if s.usage.saturating_add(requested) > SYSTEM_CHECK_ABOVE {
+            let others = self
+                .others_baseline
+                .get_or_init(|| crate::vram::system_dedicated_usage().map(|sys| sys.saturating_sub(s.usage)))
+                .ok_or_else(|| Error::Missing("WDDM system dedicated VRAM usage counter".into()))?;
             budget = budget.min(crate::vram::wddm_ceiling().saturating_sub(others));
         }
-        if s.usage + requested + self.vram_margin > budget {
+        if s.usage.saturating_add(requested).saturating_add(margin) > budget {
             return Err(Error::VramBudget {
                 requested,
                 usage: s.usage,
                 budget,
-                margin: self.vram_margin,
+                margin,
             });
         }
         Ok(())

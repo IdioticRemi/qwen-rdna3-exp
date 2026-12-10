@@ -246,7 +246,7 @@ fn misuse_is_rejected_not_executed() {
     let err = Buffer::new(&gpu, 3 << 30, MemoryKind::Device).unwrap_err();
     assert!(matches!(err, Error::Invalid(_)), "{err}");
     // host-side out-of-bounds write
-    let mut small = Buffer::new(&gpu, 16, MemoryKind::HostUpload).unwrap();
+    let small = Buffer::new(&gpu, 16, MemoryKind::HostUpload).unwrap();
     assert!(matches!(small.write(8, &[0u32; 4]), Err(Error::Invalid(_))));
     assert_no_validation_errors();
 }

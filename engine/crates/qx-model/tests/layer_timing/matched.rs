@@ -1,5 +1,6 @@
 use super::super::median;
 use super::*;
+use anyhow::Result;
 use qx_model::ops::qsa::{AttentionSelection, FlashAttention, Qsa};
 use qx_oracle::Dump;
 use qx_vk::RunReport;
@@ -35,10 +36,10 @@ const ATTN: Fusions = Fusions {
     ..QKV
 };
 
-fn print_report(rep: usize, layers: &[Layer], label: &str, report: &RunReport, marks: bool) {
+fn print_report(rep: usize, layers: &[Sample], label: &str, report: &RunReport, marks: bool) {
     let mut targets = layers
         .iter()
-        .map(|l| (l.kind(), l.id))
+        .map(|l| (l.layer.kind(), l.layer.id))
         .chain([("PLE", 1), ("HEAD", 40)]);
     let mut next = targets.next();
     let mut begin = 0.0;
@@ -79,14 +80,16 @@ fn opt_matched_decode_chains() {
     let model = MappedModel::open(&dump.manifest.model).unwrap();
     let mut gpu = Gpu::new(GpuOptions::default()).unwrap();
     let warmup = Warmup::new(&mut gpu);
-    let decode = Decode::new(&mut gpu);
+    let decode = Decode::new(&mut gpu).unwrap();
+    let position = Position::new(&gpu).unwrap();
     let mut rng = StdRng::seed_from_u64(20261210);
     let layers: Vec<_> = [2, 3, 4, 5, 7, 8, 11, 15]
         .into_iter()
-        .map(|id| Layer::upload(&mut gpu, &model, id, &mut rng))
+        .map(|id| Sample::new(&mut gpu, &model, &decode, id, &mut rng))
         .collect();
-    let head = head::Head::new(&mut gpu, &model);
-    let ple = ple::Ple::new(&mut gpu, &model, &mut rng);
+    let head = head::Head::new(&mut gpu, &model).unwrap();
+    let ple = ple::Ple::new(&mut gpu, &model).unwrap();
+    let lookup = random_input(&mut gpu, &mut rng, WIDTH);
     let base = Fusions::default();
     let modes = [
         ("base_nodes", true, false, base),
@@ -112,6 +115,9 @@ fn opt_matched_decode_chains() {
     ];
     warmup.spin(&mut gpu);
     for rep in 0..REPS + 4 {
+        position
+            .write(u32::try_from(rep.saturating_sub(4)).unwrap(), 0)
+            .unwrap();
         // Alternate the order so steady clock/load changes affect every mode.
         for offset in 0..modes.len() {
             let (label, marks, sweep, fusions) = modes[(offset + rep) % modes.len()];
@@ -121,19 +127,17 @@ fn opt_matched_decode_chains() {
                     r.timestamp("begin")?;
                     r.barrier();
                     for l in &layers {
-                        if sweep && matches!(l.mixer, Mixer::Gdn(_)) {
+                        if sweep && l.layer.kind() == "GDN" {
                             // Read 96 MiB and write a separate 48 MiB before the layer.
                             warmup.record(r, 1)?;
                             r.timestamp("sweep_end")?;
                             r.barrier();
                         }
-                        decode
-                            .record(r, l, rep.saturating_sub(4), false, replay)
-                            .map_err(|e| qx_vk::Error::Invalid(format!("{e:#}")))?;
+                        l.record(r, &decode, &position, rep.saturating_sub(4), false, replay)?;
                     }
-                    ple.record(r, (&decode.ffn_post).into(), marks)
+                    ple.record(r, decode.output().into(), (&lookup).into(), marks, true)
                         .map_err(|e| qx_vk::Error::Invalid(format!("{e:#}")))?;
-                    head.record(r, (&decode.ffn_post).into(), marks)
+                    head.record(r, decode.output().into(), marks, true)
                         .map_err(|e| qx_vk::Error::Invalid(format!("{e:#}")))?;
                     Ok(())
                 })

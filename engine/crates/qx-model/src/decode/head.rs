@@ -1,9 +1,9 @@
 use super::*;
-use qx_model::ops::qsa::Qsa;
+use crate::ops::qsa::Qsa;
 
-const VOCAB: u32 = 248_320;
+pub const VOCAB: u32 = 248_320;
 
-pub(super) struct Head {
+pub struct Head {
     norm: RmsNorm,
     down: Dense,
     up: Dense,
@@ -20,41 +20,42 @@ pub(super) struct Head {
     activated: Buffer,
     gate: Buffer,
     mixed: Buffer,
-    logits: Buffer,
+    pub(crate) logits: Buffer,
     work: Buffer,
-    ids: Buffer,
+    pub(crate) ids: Buffer,
 }
 
 impl Head {
-    pub(super) fn new(gpu: &mut Gpu, model: &MappedModel) -> Self {
-        Self {
-            norm: RmsNorm::new(gpu, WIDTH, RmsMode::Weighted).unwrap(),
-            down: dense(gpu, 256, WIDE, GgmlType::Q8_0),
-            up: dense(gpu, WIDE, 256, GgmlType::Q8_0),
-            silu: UnaryKernel::new(gpu, Unary::Silu, false).unwrap(),
-            mix: HcPre::new(gpu, true).unwrap(),
-            project: dense(gpu, VOCAB, WIDTH, GgmlType::Q6_K),
-            argmax: Qsa::new(gpu).unwrap(),
-            gamma: GpuTensor::upload(gpu, model, "output_hc_norm.weight").unwrap(),
-            down_weight: GpuTensor::upload(gpu, model, "output_hc_down.weight").unwrap(),
-            up_weight: GpuTensor::upload(gpu, model, "output_hc_up.weight").unwrap(),
-            output: GpuTensor::upload(gpu, model, "output.weight").unwrap(),
-            normalized: dest(gpu, WIDE),
-            rank: dest(gpu, 256),
-            activated: dest(gpu, 256),
-            gate: dest(gpu, WIDE),
-            mixed: dest(gpu, WIDTH),
-            logits: dest(gpu, VOCAB),
-            work: device_buffer(gpu, Qsa::argmax_scratch_bytes(1)),
-            ids: dest(gpu, 1),
-        }
+    pub fn new(gpu: &mut Gpu, model: &MappedModel) -> Result<Self> {
+        Ok(Self {
+            norm: RmsNorm::new(gpu, WIDTH, RmsMode::Weighted)?,
+            down: dense(gpu, 256, WIDE, GgmlType::Q8_0)?,
+            up: dense(gpu, WIDE, 256, GgmlType::Q8_0)?,
+            silu: UnaryKernel::new(gpu, Unary::Silu, false)?,
+            mix: HcPre::new(gpu, true)?,
+            project: dense(gpu, VOCAB, WIDTH, GgmlType::Q6_K)?,
+            argmax: Qsa::new(gpu)?,
+            gamma: GpuTensor::upload(gpu, model, "output_hc_norm.weight")?,
+            down_weight: GpuTensor::upload(gpu, model, "output_hc_down.weight")?,
+            up_weight: GpuTensor::upload(gpu, model, "output_hc_up.weight")?,
+            output: GpuTensor::upload(gpu, model, "output.weight")?,
+            normalized: dest(gpu, WIDE)?,
+            rank: dest(gpu, 256)?,
+            activated: dest(gpu, 256)?,
+            gate: dest(gpu, WIDE)?,
+            mixed: dest(gpu, WIDTH)?,
+            logits: dest(gpu, VOCAB)?,
+            work: device_buffer(gpu, Qsa::argmax_scratch_bytes(1))?,
+            ids: Buffer::new(gpu, 4, MemoryKind::HostReadback)?,
+        })
     }
 
-    pub(super) fn record<'a>(
+    pub fn record<'a>(
         &'a self,
         r: &mut Recorder<'a>,
         residual: BufRef<'a>,
         marks: bool,
+        end_mark: bool,
     ) -> Result<()> {
         let xn = (&self.normalized).into();
         let mixed = (&self.mixed).into();
@@ -120,12 +121,20 @@ impl Head {
         );
         node!(
             r,
-            true,
+            end_mark,
             "argmax (two passes)",
             "-",
             self.argmax
                 .argmax(r, logits, (&self.work).into(), (&self.ids).into(), 1)
         );
         Ok(())
+    }
+}
+
+impl std::fmt::Debug for Head {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Head")
+            .field("geometry", &VOCAB)
+            .finish_non_exhaustive()
     }
 }

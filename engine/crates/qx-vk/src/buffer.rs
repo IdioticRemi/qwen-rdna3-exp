@@ -38,9 +38,9 @@ impl MemoryKind {
 
 /// A GPU buffer usable as a storage/uniform buffer and transfer source/destination.
 ///
-/// Safety model: GPU access only happens inside [`Gpu::run`], which borrows the buffer for the
-/// whole submission and waits for completion before returning. Host writes need `&mut self`, so
-/// they cannot overlap a submission. `Buffer` is deliberately not `Send`/`Sync` (mapped pointer).
+/// Safety model: submissions are synchronous and mapped memory is only accessed through
+/// raw copies on the owning thread. No Rust references to the mapped bytes are exposed.
+/// `Buffer` is deliberately not `Send`/`Sync` (mapped pointer).
 pub struct Buffer {
     pub(crate) shared: Arc<Shared>,
     pub(crate) buffer: vk::Buffer,
@@ -158,7 +158,7 @@ impl Buffer {
     /// Allocate a mapped buffer initialised from `data`.
     pub fn from_slice<T: bytemuck::Pod>(gpu: &Gpu, kind: MemoryKind, data: &[T]) -> Result<Self> {
         let bytes: &[u8] = bytemuck::cast_slice(data);
-        let mut b = Self::new(gpu, bytes.len() as u64, kind)?;
+        let b = Self::new(gpu, bytes.len() as u64, kind)?;
         b.write(0, data)?;
         Ok(b)
     }
@@ -188,12 +188,12 @@ impl Buffer {
         Ok(NonNull::new(base.as_ptr().wrapping_add(offset as usize)).expect("non-null mapping"))
     }
 
-    /// Copy `data` into the mapped buffer at byte `offset`.
-    pub fn write<T: bytemuck::Pod>(&mut self, offset: u64, data: &[T]) -> Result<()> {
+    /// Copy `data` into the mapped buffer at byte `offset`, including between replays.
+    pub fn write<T: bytemuck::Pod>(&self, offset: u64, data: &[T]) -> Result<()> {
         let src: &[u8] = bytemuck::cast_slice(data);
         let dst = self.mapped_range(offset, src.len())?;
-        // SAFETY: dst..dst+len is inside the live mapping (checked above); `&mut self` excludes
-        // any concurrent GPU submission using this buffer; src is a distinct host allocation.
+        // SAFETY: the range is inside the live mapping, src is distinct, and the same owning
+        // thread performs all writes and synchronous submissions, so device access cannot overlap.
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_ptr(), src.len()) };
         Ok(())
     }
@@ -202,8 +202,8 @@ impl Buffer {
     pub fn read<T: bytemuck::Pod>(&self, offset: u64, out: &mut [T]) -> Result<()> {
         let dst: &mut [u8] = bytemuck::cast_slice_mut(out);
         let src = self.mapped_range(offset, dst.len())?;
-        // SAFETY: src range is inside the live mapping; no submission is in flight outside
-        // `Gpu::run` (which waits); dst is a distinct host allocation.
+        // SAFETY: src is inside the live mapping, dst is distinct, and all device access
+        // completes synchronously on the owning thread.
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), dst.len()) };
         Ok(())
     }

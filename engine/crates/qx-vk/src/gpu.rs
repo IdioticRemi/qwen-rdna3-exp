@@ -1,9 +1,7 @@
 //! The `Gpu` handle: synchronous record → submit → wait runs with GPU timestamps.
 //!
-//! Phase 0 runs are synchronous: [`Gpu::run`] records a command buffer through a [`Recorder`],
-//! submits it, waits, and returns per-label GPU timestamps. Every resource the recorder touches is
-//! borrowed for `'a`, which outlives the whole `run` call, so nothing can be dropped while the GPU
-//! may still use it. Record-once/replay-many comes in Phase 3.
+//! A recorded command buffer borrows its resources until it is destroyed. Submission is
+//! synchronous for both one-shot runs and reusable recordings.
 
 use crate::buffer::{BufRef, Buffer, MemoryKind};
 use crate::device::{self, Caps, GpuOptions, Shared, VramStatus};
@@ -104,56 +102,120 @@ impl Gpu {
         self.shared.vram_status()
     }
 
+    /// Check a planned batch of local allocations against the same budget as individual buffers.
+    pub fn check_vram(&self, bytes: u64, margin: u64) -> Result<()> {
+        self.shared.check_vram_with_margin(bytes, margin)
+    }
+
     /// Record with `f`, submit, wait, and return timestamps.
-    pub fn run<'a, F>(&mut self, f: F) -> Result<RunReport>
-    where
-        F: FnOnce(&mut Recorder<'a>) -> Result<()>,
-    {
+    pub fn run<'a>(&mut self, f: impl FnOnce(&mut Recorder<'a>) -> Result<()>) -> Result<RunReport> {
         let dev = &self.shared.device;
-        // SAFETY: the previous run waited on the fence, so no command buffer from this pool is pending.
+        // SAFETY: the previous run completed before returning, so this pool has no pending work.
         unsafe { dev.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty()) }
             .vk("vkResetCommandPool")?;
-        let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: command buffer is in the initial state after the pool reset.
-        unsafe { dev.begin_command_buffer(self.cmd, &begin) }.vk("vkBeginCommandBuffer")?;
-        // SAFETY: recording; query pool is valid and not in use by pending work.
-        unsafe { dev.cmd_reset_query_pool(self.cmd, self.queries, 0, MAX_TIMESTAMPS) };
+        let labels = self.record_commands(
+            self.cmd,
+            self.queries,
+            vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
+            f,
+        )?;
+        self.submit(self.cmd, self.queries, &labels)
+    }
 
-        let mut rec = Recorder {
+    /// Record commands once with a dedicated pool and retain all referenced resources.
+    pub fn record<'a>(&self, f: impl FnOnce(&mut Recorder<'a>) -> Result<()>) -> Result<Recorded<'a>> {
+        let dev = &self.shared.device;
+        let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.shared.caps.queue_family);
+        // SAFETY: valid device and queue family.
+        let pool = unsafe { dev.create_command_pool(&info, None) }.vk("vkCreateCommandPool")?;
+        let mut recording = Recorded {
             shared: self.shared.clone(),
-            cmd: self.cmd,
-            queries: self.queries,
+            pool,
+            cmd: vk::CommandBuffer::null(),
+            queries: vk::QueryPool::null(),
             labels: Vec::new(),
             _borrows: std::marker::PhantomData,
         };
-        let recorded = f(&mut rec);
-        // SAFETY: the command buffer is recording; end it even if the closure failed.
-        let ended = unsafe { dev.end_command_buffer(self.cmd) }.vk("vkEndCommandBuffer");
-        recorded?;
-        ended?;
-        let labels = rec.labels;
+        let alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: valid pool; exactly one primary command buffer is allocated.
+        recording.cmd = unsafe { dev.allocate_command_buffers(&alloc) }.vk("vkAllocateCommandBuffers")?[0];
+        let query_info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(MAX_TIMESTAMPS);
+        // SAFETY: valid device and create info.
+        recording.queries = unsafe { dev.create_query_pool(&query_info, None) }.vk("vkCreateQueryPool")?;
+        recording.labels = self.record_commands(
+            recording.cmd,
+            recording.queries,
+            vk::CommandBufferUsageFlags::empty(),
+            f,
+        )?;
+        Ok(recording)
+    }
 
-        let cmds = [self.cmd];
+    /// Submit an existing recording. On return it can be submitted again or destroyed.
+    pub fn replay(&mut self, recording: &Recorded<'_>) -> Result<RunReport> {
+        if !Arc::ptr_eq(&self.shared, &recording.shared) {
+            return Err(Error::Invalid("recording belongs to a different Gpu".into()));
+        }
+        self.submit(recording.cmd, recording.queries, &recording.labels)
+    }
+
+    fn record_commands<'a>(
+        &self,
+        cmd: vk::CommandBuffer,
+        queries: vk::QueryPool,
+        flags: vk::CommandBufferUsageFlags,
+        f: impl FnOnce(&mut Recorder<'a>) -> Result<()>,
+    ) -> Result<Vec<String>> {
+        let dev = &self.shared.device;
+        let begin = vk::CommandBufferBeginInfo::default().flags(flags);
+        // SAFETY: the caller passes a freshly allocated command buffer or one from a reset pool.
+        unsafe { dev.begin_command_buffer(cmd, &begin) }.vk("vkBeginCommandBuffer")?;
+        let mut rec = Recorder {
+            shared: self.shared.clone(),
+            cmd,
+            queries,
+            labels: Vec::new(),
+            _borrows: std::marker::PhantomData,
+        };
+        f(&mut rec)?;
+        // SAFETY: the command buffer is recording.
+        unsafe { dev.end_command_buffer(cmd) }.vk("vkEndCommandBuffer")?;
+        Ok(rec.labels)
+    }
+
+    fn submit(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        queries: vk::QueryPool,
+        labels: &[String],
+    ) -> Result<RunReport> {
+        let dev = &self.shared.device;
+        let cmds = [cmd];
         let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-        // SAFETY: valid queue; fence is unsignaled; command buffer is executable.
+        // SAFETY: no submission is pending, so the shared fence may be reset.
         unsafe { dev.reset_fences(&[self.fence]) }.vk("vkResetFences")?;
         let start = Instant::now();
-        // SAFETY: as above; queue access is serialized by `&mut self`.
+        // SAFETY: executable command buffer, unsignaled fence, and exclusive queue access.
         unsafe { dev.queue_submit(self.queue, &submit, self.fence) }.vk("vkQueueSubmit")?;
         // SAFETY: fence was just submitted.
-        match unsafe { dev.wait_for_fences(&[self.fence], true, self.timeout_ns) } {
-            Ok(()) => {}
-            Err(vk::Result::TIMEOUT) => {
-                return Err(Error::Timeout {
+        if let Err(result) = unsafe { dev.wait_for_fences(&[self.fence], true, self.timeout_ns) } {
+            // SAFETY: exclusive queue access. Drain pending work before resource borrows can end.
+            let _ = unsafe { dev.queue_wait_idle(self.queue) };
+            return Err(if result == vk::Result::TIMEOUT {
+                Error::Timeout {
                     millis: self.timeout_ns / 1_000_000,
-                });
-            }
-            Err(result) => {
-                return Err(Error::Vk {
+                }
+            } else {
+                Error::Vk {
                     call: "vkWaitForFences",
                     result,
-                });
-            }
+                }
+            });
         }
         let wall = start.elapsed();
 
@@ -161,13 +223,13 @@ impl Gpu {
         if !labels.is_empty() {
             let mut raw = vec![0u64; labels.len()];
             // SAFETY: queries 0..len were written by the completed submission.
-            unsafe { dev.get_query_pool_results(self.queries, 0, &mut raw, vk::QueryResultFlags::TYPE_64) }
+            unsafe { dev.get_query_pool_results(queries, 0, &mut raw, vk::QueryResultFlags::TYPE_64) }
                 .vk("vkGetQueryPoolResults")?;
             let bits = self.shared.caps.timestamp_valid_bits;
             let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
             let period = f64::from(self.shared.caps.timestamp_period_ns);
             let t0 = raw[0] & mask;
-            for (label, t) in labels.into_iter().zip(raw) {
+            for (label, t) in labels.iter().cloned().zip(raw) {
                 let dt = (t & mask).wrapping_sub(t0) & mask;
                 timestamps.push((label, dt as f64 * period));
             }
@@ -215,7 +277,12 @@ impl Gpu {
             return src.to_vec();
         }
         let staging = Buffer::new(self, src.size(), MemoryKind::HostReadback)?;
-        self.run(|r| r.copy(src, &staging, src.size()))?;
+        self.run(|r| {
+            r.barrier();
+            r.copy(src, &staging, src.size())?;
+            r.host_read_barrier();
+            Ok(())
+        })?;
         staging.to_vec()
     }
 }
@@ -238,14 +305,36 @@ impl Drop for Gpu {
     }
 }
 
-/// Records commands for one [`Gpu::run`]. Every resource passed in is borrowed for `'a`, which
-/// outlives the run, so the GPU never sees a dropped object.
+/// A reusable Vulkan recording, with a private command pool and timestamp queries.
+#[derive(Debug)]
+pub struct Recorded<'a> {
+    shared: Arc<Shared>,
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    queries: vk::QueryPool,
+    labels: Vec<String>,
+    _borrows: std::marker::PhantomData<&'a Buffer>,
+}
+
+impl Drop for Recorded<'_> {
+    fn drop(&mut self) {
+        let dev = &self.shared.device;
+        // SAFETY: replay drains submissions before returning. Destroying the pool frees its commands.
+        unsafe { dev.destroy_command_pool(self.pool, None) };
+        if self.queries != vk::QueryPool::null() {
+            // SAFETY: no pending commands reference the queries, and this owns the pool.
+            unsafe { dev.destroy_query_pool(self.queries, None) };
+        }
+    }
+}
+
+/// Records commands while borrowing all referenced resources for the life of the recording.
 pub struct Recorder<'a> {
     shared: Arc<Shared>,
     cmd: vk::CommandBuffer,
     queries: vk::QueryPool,
     labels: Vec<String>,
-    _borrows: std::marker::PhantomData<&'a ()>,
+    _borrows: std::marker::PhantomData<&'a Buffer>,
 }
 
 impl std::fmt::Debug for Recorder<'_> {
@@ -403,6 +492,18 @@ impl<'a> Recorder<'a> {
         unsafe { self.shared.device.cmd_pipeline_barrier2(self.cmd, &dep) };
     }
 
+    /// Make shader and transfer writes visible to mapped host reads after submission completes.
+    pub fn host_read_barrier(&mut self) {
+        let barriers = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER)
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        let dependency = vk::DependencyInfo::default().memory_barriers(&barriers);
+        // SAFETY: the command buffer is recording and synchronization2 is enabled.
+        unsafe { self.shared.device.cmd_pipeline_barrier2(self.cmd, &dependency) };
+    }
+
     /// Write a GPU timestamp after all previously recorded work completes.
     pub fn timestamp(&mut self, label: impl Into<String>) -> Result<()> {
         let idx = u32::try_from(self.labels.len()).unwrap_or(u32::MAX);
@@ -411,7 +512,15 @@ impl<'a> Recorder<'a> {
                 "more than {MAX_TIMESTAMPS} timestamps in one run"
             )));
         }
-        // SAFETY: recording; query idx was reset at the start of this run and is written once.
+        if idx == 0 {
+            // SAFETY: recording; this pool belongs to this command buffer and is idle at submission.
+            unsafe {
+                self.shared
+                    .device
+                    .cmd_reset_query_pool(self.cmd, self.queries, 0, MAX_TIMESTAMPS)
+            };
+        }
+        // SAFETY: recording; query idx is reset by the preceding command and written once.
         unsafe {
             self.shared.device.cmd_write_timestamp2(
                 self.cmd,

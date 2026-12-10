@@ -28,7 +28,6 @@ const uint COL_TILES = S_V / COLS_PER_WG;                  // 16
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Parameters {
-    uint step;
     float qk_eps;
     float qk_scale;
     float norm_eps;
@@ -47,6 +46,8 @@ layout(binding = 8, std430) queuefamilycoherent buffer ScratchBuf {
     uint  done[VALUE_HEADS];
 } scratch;
 layout(binding = 9, std430) writeonly buffer OutNormBuf   { float data_out[]; };
+
+layout(binding = 10, std430) readonly buffer PositionBuf { uint step; };
 
 // 1 KiB LDS: stages the 128 convolved + L2-normalized Q and K elements per workgroup
 // so each lane computes only 2 conv channels instead of 16.
@@ -90,10 +91,10 @@ void main() {
     const uint col      = col_tile * COLS_PER_WG + (tid / LANES_PER_COLUMN);
     const uint qk_head  = head_id & (KEY_HEADS - 1u);
 
-    const uint s0 = ((p.step + 1u) & 3u) * QKV_WIDTH;
-    const uint s1 = ((p.step + 2u) & 3u) * QKV_WIDTH;
-    const uint s2 = ((p.step + 3u) & 3u) * QKV_WIDTH;
-    const uint sw = (p.step & 3u) * QKV_WIDTH;
+    const uint s0 = ((step + 1u) & 3u) * QKV_WIDTH;
+    const uint s1 = ((step + 2u) & 3u) * QKV_WIDTH;
+    const uint s2 = ((step + 3u) & 3u) * QKV_WIDTH;
+    const uint sw = (step & 3u) * QKV_WIDTH;
 
     // 1. Begin loading recurrent state shard (16 floats/lane, coalesced across 8 lanes).
     const uint state_col_base = (head_id * S_V + col) * S_V;

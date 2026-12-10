@@ -15,9 +15,9 @@ anyhow = "1.0.105"
 bytemuck = "1.25.2"
 qx-gguf = { version = "0.1.0", path = "../qx-gguf" }
 qx-kernels = { version = "0.1.0", path = "../qx-kernels" }
+qx-ref = { path = "../qx-ref" }
 qx-vk = { version = "0.1.0", path = "../qx-vk" }
 
 [dev-dependencies]
 qx-oracle = { path = "../qx-oracle" }
-qx-ref = { path = "../qx-ref" }
 rand = "0.10.5"

@@ -8,8 +8,9 @@
 //!
 //! Safety model:
 //! - Every Vulkan object holds an `Arc` to the device, so the device is destroyed last.
-//! - GPU work happens only inside [`Gpu::run`], which borrows every buffer and kernel for the
-//!   whole submission and waits before returning.
+//! - [`Gpu::run`] and [`Gpu::replay`] wait for submitted work before returning. Reusable
+//!   recordings borrow buffers and kernels until dropped. Mapped buffers can be updated by
+//!   the owning thread between submissions, and never expose references to mapped memory.
 //! - Opening a [`Gpu`] first takes the process-wide GPU guard ([`guard`]): it refuses to run while
 //!   any `llama-*` process is alive or another `qx` process holds the GPU lock.
 //! - Device-local allocations are checked against the live WDDM budget and refused rather than
@@ -28,5 +29,5 @@ pub use device::{
     Caps, CoopMatrixShape, DEVICE_NAVI31, GpuOptions, VENDOR_AMD, VramStatus, validation_error_count,
 };
 pub use error::{Error, Result};
-pub use gpu::{Gpu, MAX_TIMESTAMPS, Recorder, RunReport};
+pub use gpu::{Gpu, MAX_TIMESTAMPS, Recorded, Recorder, RunReport};
 pub use kernel::{Kernel, KernelOptions, SpecValue};

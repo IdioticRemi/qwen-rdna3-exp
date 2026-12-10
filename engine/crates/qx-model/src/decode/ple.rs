@@ -2,7 +2,7 @@ use super::*;
 
 /// GPU portion of the layer-1 Engram branch. Input stands in for 16 host-gathered
 /// rows and has the same f32 shape presented to the two BF16 projections.
-pub(super) struct Ple {
+pub struct Ple {
     key: Dense,
     value: Dense,
     key_weight: GpuTensor,
@@ -28,7 +28,6 @@ pub(super) struct Ple {
     cont: UnaryKernel,
     silu: UnaryKernel,
     residual: PleResidual,
-    lookup: Buffer,
     key_out: Buffer,
     value_out: Buffer,
     broadcast: Buffer,
@@ -44,100 +43,94 @@ pub(super) struct Ple {
     signed: Buffer,
     gated: Buffer,
     conv_norm: Buffer,
-    history: Buffer,
+    pub(crate) history: Buffer,
     padded: Buffer,
     taps: Buffer,
     dot_out: Buffer,
     contiguous: Buffer,
     conv: Buffer,
-    result: Buffer,
+    pub(crate) result: Buffer,
 }
 
 impl Ple {
-    pub(super) fn new(gpu: &mut Gpu, model: &MappedModel, rng: &mut StdRng) -> Self {
-        let lookup = upload(
-            gpu,
-            &(0..WIDTH)
-                .map(|_| rng.random_range(-1.0f32..1.0))
-                .collect::<Vec<_>>(),
-        );
-        let history = dest(gpu, 9 * WIDE);
-        gpu.run(|r| r.fill(&history, 0)).unwrap();
+    pub fn new(gpu: &mut Gpu, model: &MappedModel) -> Result<Self> {
+        let history = dest(gpu, 9 * WIDE)?;
+        gpu.run(|r| r.fill(&history, 0))?;
         let mut w = Weights { gpu, model, layer: 1 };
-        let key_weight = w.get("ple_key.weight");
-        let value_weight = w.get("ple_value.weight");
-        let gamma_key = w.get("ple_norm_key.weight");
-        let gamma_query = w.get("ple_norm_query.weight");
-        let gamma_conv = w.get("ple_norm_conv.weight");
-        let filter = w.get("ple_conv1d.weight");
-        let unary = |op| UnaryKernel::new(gpu, op, false).unwrap();
-        Self {
-            key: dense(gpu, WIDE, WIDTH, GgmlType::BF16),
-            value: dense(gpu, WIDTH, WIDTH, GgmlType::BF16),
+        let key_weight = w.get("ple_key.weight")?;
+        let value_weight = w.get("ple_value.weight")?;
+        let gamma_key = w.get("ple_norm_key.weight")?;
+        let gamma_query = w.get("ple_norm_query.weight")?;
+        let gamma_conv = w.get("ple_norm_conv.weight")?;
+        let filter = w.get("ple_conv1d.weight")?;
+        let unary = |op| UnaryKernel::new(gpu, op, false);
+        Ok(Self {
+            key: dense(gpu, WIDE, WIDTH, GgmlType::BF16)?,
+            value: dense(gpu, WIDTH, WIDTH, GgmlType::BF16)?,
             key_weight,
             value_weight,
             gamma_key,
             gamma_query,
             gamma_conv,
             filter,
-            lookup,
             history,
-            repeat: unary(Unary::Repeat),
-            norm: RmsNorm::new(gpu, WIDTH, RmsMode::Weighted).unwrap(),
-            mul: BinaryKernel::new(gpu, Binary::Mul, true).unwrap(),
-            sum: SumRows::new(gpu).unwrap(),
+            repeat: unary(Unary::Repeat)?,
+            norm: RmsNorm::new(gpu, WIDTH, RmsMode::Weighted)?,
+            mul: BinaryKernel::new(gpu, Binary::Mul, true)?,
+            sum: SumRows::new(gpu)?,
             scale: unary(Unary::Scale {
                 multiplier: 1.0 / 2048.0f32.sqrt(),
                 bias: 0.0,
-            }),
-            sign: unary(Unary::Sign),
-            abs: unary(Unary::Abs),
+            })?,
+            sign: unary(Unary::Sign)?,
+            abs: unary(Unary::Abs)?,
             clamp: unary(Unary::Clamp {
                 min: 1e-6,
                 max: f32::INFINITY,
-            }),
-            sqrt: unary(Unary::Sqrt),
-            gate: BinaryKernel::new(gpu, Binary::SigmoidMul, false).unwrap(),
-            concat: Concat::new(gpu).unwrap(),
-            copy: unary(Unary::CopyF32),
-            im2col: PleIm2Col::new(gpu).unwrap(),
-            dot: PleDecodeDot::new(gpu).unwrap(),
-            cont: UnaryKernel::new(gpu, Unary::CopyF32, true).unwrap(),
-            silu: unary(Unary::Silu),
-            residual: PleResidual::new(gpu).unwrap(),
-            key_out: dest(gpu, WIDE),
-            value_out: dest(gpu, WIDTH),
-            broadcast: dest(gpu, WIDE),
-            nk: dest(gpu, WIDE),
-            nq: dest(gpu, WIDE),
-            product: dest(gpu, WIDE),
-            sums: dest(gpu, 4),
-            score: dest(gpu, 4),
-            signs: dest(gpu, 4),
-            magnitude: dest(gpu, 4),
-            clamped: dest(gpu, 4),
-            root: dest(gpu, 4),
-            signed: dest(gpu, 4),
-            gated: dest(gpu, WIDE),
-            conv_norm: dest(gpu, WIDE),
-            padded: dest(gpu, 10 * WIDE),
-            taps: dest(gpu, 4 * WIDE),
-            dot_out: dest(gpu, WIDE),
-            contiguous: dest(gpu, WIDE),
-            conv: dest(gpu, WIDE),
-            result: dest(gpu, WIDE),
-        }
+            })?,
+            sqrt: unary(Unary::Sqrt)?,
+            gate: BinaryKernel::new(gpu, Binary::SigmoidMul, false)?,
+            concat: Concat::new(gpu)?,
+            copy: unary(Unary::CopyF32)?,
+            im2col: PleIm2Col::new(gpu)?,
+            dot: PleDecodeDot::new(gpu)?,
+            cont: UnaryKernel::new(gpu, Unary::CopyF32, true)?,
+            silu: unary(Unary::Silu)?,
+            residual: PleResidual::new(gpu)?,
+            key_out: dest(gpu, WIDE)?,
+            value_out: dest(gpu, WIDTH)?,
+            broadcast: dest(gpu, WIDE)?,
+            nk: dest(gpu, WIDE)?,
+            nq: dest(gpu, WIDE)?,
+            product: dest(gpu, WIDE)?,
+            sums: dest(gpu, 4)?,
+            score: dest(gpu, 4)?,
+            signs: dest(gpu, 4)?,
+            magnitude: dest(gpu, 4)?,
+            clamped: dest(gpu, 4)?,
+            root: dest(gpu, 4)?,
+            signed: dest(gpu, 4)?,
+            gated: dest(gpu, WIDE)?,
+            conv_norm: dest(gpu, WIDE)?,
+            padded: dest(gpu, 10 * WIDE)?,
+            taps: dest(gpu, 4 * WIDE)?,
+            dot_out: dest(gpu, WIDE)?,
+            contiguous: dest(gpu, WIDE)?,
+            conv: dest(gpu, WIDE)?,
+            result: dest(gpu, WIDE)?,
+        })
     }
 
-    pub(super) fn record<'a>(
+    pub fn record<'a>(
         &'a self,
         r: &mut Recorder<'a>,
         residual: BufRef<'a>,
+        lookup: BufRef<'a>,
         marks: bool,
+        end_mark: bool,
     ) -> Result<()> {
         let s = |buf| view(buf, WIDTH, 4);
         let small = |buf| view(buf, 1, 4);
-        let lookup = (&self.lookup).into();
         let norm_key = "RMS_NORM_MUL RMS_NORM(2048,4,1,1)";
         node!(
             r,
@@ -353,7 +346,7 @@ impl Ple {
         );
         node!(
             r,
-            true,
+            end_mark,
             "PLE residual sum",
             "MULTI_ADD ADD",
             self.residual.record(
@@ -365,5 +358,13 @@ impl Ple {
             )
         );
         Ok(())
+    }
+}
+
+impl std::fmt::Debug for Ple {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ple")
+            .field("geometry", &WIDE)
+            .finish_non_exhaustive()
     }
 }

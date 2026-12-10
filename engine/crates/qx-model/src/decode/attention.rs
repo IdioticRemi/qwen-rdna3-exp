@@ -1,9 +1,9 @@
 use super::*;
+use crate::ops::qsa::*;
 use qx_kernels::qsa_get_rows as gather;
-use qx_model::ops::qsa::*;
 use qx_vk::{Kernel, KernelOptions};
 
-const KV: u32 = 256;
+pub const KV: u32 = 256;
 const POOLS: u32 = 64;
 const FA: &str =
     "FLASH_ATTN_EXT dst(256,16,1,1),  q(256,1,16,1),  k(256,256,2,1),  v(256,256,2,1),  m(256,1,1,1)";
@@ -19,64 +19,67 @@ pub(super) struct QsaWeights {
     q_norm: GpuTensor,
     k_norm: GpuTensor,
     out: GpuTensor,
-    index: Buffer,
-    k_cache: Buffer,
-    v_cache: Buffer,
+    pub(super) index: Buffer,
+    pub(super) k_cache: Buffer,
+    pub(super) v_cache: Buffer,
 }
 
 impl QsaWeights {
-    pub(super) fn upload(w: &mut Weights<'_>) -> Self {
-        let index = device_buffer(w.gpu, u64::from(KV * 8 * 34));
-        let k_cache = device_buffer(w.gpu, u64::from(KV * 16 * 34));
-        let v_cache = device_buffer(w.gpu, u64::from(KV * 16 * 34));
-        w.gpu
-            .run(|r| {
-                r.fill(&index, 0)?;
-                r.fill(&k_cache, 0)?;
-                r.fill(&v_cache, 0)
-            })
-            .unwrap();
-        Self {
-            raw_key: w.get("indexer.k_proj.weight"),
-            idx_query: w.get("indexer.q_proj.weight"),
-            idx_k_norm: w.get("indexer.k_norm.weight"),
-            idx_q_norm: w.get("indexer.q_norm.weight"),
-            full_query: w.get("attn_q.weight"),
-            key: w.get("attn_k.weight"),
-            value: w.get("attn_v.weight"),
-            q_norm: w.get("attn_q_norm.weight"),
-            k_norm: w.get("attn_k_norm.weight"),
-            out: w.get("attn_output.weight"),
+    pub(super) fn upload(w: &mut Weights<'_>) -> Result<Self> {
+        let index = device_buffer(w.gpu, u64::from(KV * 8 * 34))?;
+        let k_cache = device_buffer(w.gpu, u64::from(KV * 16 * 34))?;
+        let v_cache = device_buffer(w.gpu, u64::from(KV * 16 * 34))?;
+        w.gpu.run(|r| {
+            r.fill(&index, 0)?;
+            r.fill(&k_cache, 0)?;
+            r.fill(&v_cache, 0)
+        })?;
+        Ok(Self {
+            raw_key: w.get("indexer.k_proj.weight")?,
+            idx_query: w.get("indexer.q_proj.weight")?,
+            idx_k_norm: w.get("indexer.k_norm.weight")?,
+            idx_q_norm: w.get("indexer.q_norm.weight")?,
+            full_query: w.get("attn_q.weight")?,
+            key: w.get("attn_k.weight")?,
+            value: w.get("attn_v.weight")?,
+            q_norm: w.get("attn_q_norm.weight")?,
+            k_norm: w.get("attn_k_norm.weight")?,
+            out: w.get("attn_output.weight")?,
             index,
             k_cache,
             v_cache,
-        }
+        })
     }
 }
 
-struct Position {
+/// Coherent ReBAR inputs that vary per token and are shared by all QSA layers.
+#[derive(Debug)]
+pub struct Position {
     inputs: Buffer,
-    live: u32,
 }
 
 impl Position {
-    // Each binding starts at a 256-byte boundary. The last region contains the 256 cell IDs.
-    fn new(gpu: &mut Gpu, pos: u32) -> Self {
+    pub fn new(gpu: &Gpu) -> qx_vk::Result<Self> {
+        let inputs = Buffer::new(gpu, (10 * 256 + KV * 4).into(), MemoryKind::DeviceMapped)?;
+        Ok(Self { inputs })
+    }
+
+    pub fn write(&self, pos: u32, token: u32) -> Result<()> {
+        anyhow::ensure!(pos < KV, "short decode position {pos} exceeds capacity {KV}");
         let live = pos + 1;
         let complete = live.is_multiple_of(4);
         let pool_start = if complete { live - 4 } else { KV - 1 };
-        let mut words = [0u32; 10 * 64 + 256];
+        let mut words = [0u32; 10 * 64 + KV as usize];
         words[0..4].copy_from_slice(&[pos, pos, pos, 0]);
         words[64..68].copy_from_slice(&[pool_start, pool_start, pool_start, 0]);
         words[128] = pos; // low word of the i64 cache row ID
         words[192] = if complete { pos } else { KV - 1 };
-        words[256..260].copy_from_slice(&std::array::from_fn::<_, 4, _>(|i| {
-            if complete {
-                pool_start + u32::try_from(i).unwrap()
-            } else {
-                KV - 1
-            }
-        }));
+        let pool_members = if complete {
+            [pool_start, pool_start + 1, pool_start + 2, pool_start + 3]
+        } else {
+            [KV - 1; 4]
+        };
+        words[256..260].copy_from_slice(&pool_members);
         for i in 0..POOLS {
             words[320 + i as usize] = if i < live / 4 { i * 4 + 3 } else { 0 };
         }
@@ -86,20 +89,21 @@ impl Position {
         for i in 0..3 {
             words[448 + i as usize] = if i < live % 4 { pos - i } else { KV };
         }
+        words[512] = live;
+        words[576] = token;
         for i in 0..KV {
             words[640 + i as usize] = i;
         }
-        Self {
-            inputs: upload(gpu, &words),
-            live,
-        }
+        self.inputs.write(0, &words)?;
+        Ok(())
     }
 
-    fn binding(&self, index: u32) -> BufRef<'_> {
-        sub(&self.inputs, 64 * index, if index == 10 { 256 } else { 64 })
+    pub(super) fn binding(&self, index: u32) -> BufRef<'_> {
+        sub(&self.inputs, 64 * index, if index == 10 { KV } else { 64 })
     }
 }
 
+/// The dedicated-local history is laid out as paired raw/pooled Q8_0 blocks.
 /// Replay the oracle's interleaving of QSA and indexer nodes. Each binding remains live for
 /// the same graph consumers. The transfer fill substitute is identified in the log.
 pub(super) struct Attention {
@@ -107,7 +111,6 @@ pub(super) struct Attention {
     flash: FlashAttention,
     opt_qkv: QsaQkvPrep,
     opt_attention: QsaDecodeAttnFwhtGate,
-    positions: Vec<Position>,
     raw_key: Dense,
     idx_query: Dense,
     query: Dense,
@@ -160,35 +163,31 @@ pub(super) struct Attention {
 }
 
 impl Attention {
-    pub(super) fn new(gpu: &mut Gpu) -> Self {
-        let flash = FlashAttention::new(gpu, 1, KV, AttentionSelection::DenseMask).unwrap();
-        let flash_scratch = device_buffer(gpu, flash.scratch_bytes().max(4));
-        let positions = (0..KV.min(u32::try_from(REPS).unwrap()))
-            .map(|pos| Position::new(gpu, pos))
-            .collect();
-        let zero = upload(gpu, &[0.0f32; 128]);
-        let idx_weights = upload(gpu, &[1.0 / 128.0f32.sqrt(); 4]);
-        Self {
-            ops: Qsa::new(gpu).unwrap(),
+    pub(super) fn new(gpu: &mut Gpu) -> Result<Self> {
+        let flash = FlashAttention::new(gpu, 1, KV, AttentionSelection::DenseMask)?;
+        let flash_scratch = device_buffer(gpu, flash.scratch_bytes().max(4))?;
+        let zero = upload(gpu, &[0.0f32; 128])?;
+        let idx_weights = upload(gpu, &[1.0 / 128.0f32.sqrt(); 4])?;
+        Ok(Self {
+            ops: Qsa::new(gpu)?,
             flash,
-            opt_qkv: QsaQkvPrep::new(gpu).unwrap(),
-            opt_attention: QsaDecodeAttnFwhtGate::new(gpu).unwrap(),
-            positions,
+            opt_qkv: QsaQkvPrep::new(gpu)?,
+            opt_attention: QsaDecodeAttnFwhtGate::new(gpu)?,
             flash_scratch,
             zero,
-            raw_key: dense(gpu, 128, WIDTH, GgmlType::BF16),
-            idx_query: dense(gpu, 512, WIDTH, GgmlType::BF16),
-            query: dense(gpu, 8192, WIDTH, GgmlType::Q8_0),
-            key: dense(gpu, 512, WIDTH, GgmlType::Q8_0),
-            value: dense(gpu, 512, WIDTH, GgmlType::Q8_0),
-            out: dense(gpu, WIDTH, 4096, GgmlType::Q8_0),
-            norm128: RmsNorm::new(gpu, 128, RmsMode::Weighted).unwrap(),
-            norm256: RmsNorm::new(gpu, 256, RmsMode::Weighted).unwrap(),
-            concat: Concat::new(gpu).unwrap(),
-            cont: UnaryKernel::new(gpu, Unary::CopyF32, true).unwrap(),
-            strided_copy: UnaryKernel::new(gpu, Unary::CopyF32, false).unwrap(),
-            add: BinaryKernel::new(gpu, Binary::Add, false).unwrap(),
-            pool_sum: MultiAdd::new(gpu, 3).unwrap(),
+            raw_key: dense(gpu, 128, WIDTH, GgmlType::BF16)?,
+            idx_query: dense(gpu, 512, WIDTH, GgmlType::BF16)?,
+            query: dense(gpu, 8192, WIDTH, GgmlType::Q8_0)?,
+            key: dense(gpu, 512, WIDTH, GgmlType::Q8_0)?,
+            value: dense(gpu, 512, WIDTH, GgmlType::Q8_0)?,
+            out: dense(gpu, WIDTH, 4096, GgmlType::Q8_0)?,
+            norm128: RmsNorm::new(gpu, 128, RmsMode::Weighted)?,
+            norm256: RmsNorm::new(gpu, 256, RmsMode::Weighted)?,
+            concat: Concat::new(gpu)?,
+            cont: UnaryKernel::new(gpu, Unary::CopyF32, true)?,
+            strided_copy: UnaryKernel::new(gpu, Unary::CopyF32, false)?,
+            add: BinaryKernel::new(gpu, Binary::Add, false)?,
+            pool_sum: MultiAdd::new(gpu, 3)?,
             scale: UnaryKernel::new(
                 gpu,
                 Unary::Scale {
@@ -196,42 +195,41 @@ impl Attention {
                     bias: 0.0,
                 },
                 false,
-            )
-            .unwrap(),
-            gather: Kernel::new(gpu, &gather::META, &KernelOptions::default()).unwrap(),
-            raw: dest(gpu, 128),
-            raw_pair: dest(gpu, 256),
-            gathered: dest(gpu, 512),
-            pooled_keys: dest(gpu, POOLS * 128),
-            partial: [dest(gpu, 128), dest(gpu, 128)],
-            mean: dest(gpu, 128),
-            pool_norm: dest(gpu, 128),
-            pool_roped: dest(gpu, 128),
-            iq: dest(gpu, 512),
-            iq_norm: dest(gpu, 512),
-            iq_roped: dest(gpu, 512),
-            q_full: dest(gpu, 8192),
-            q_norm: dest(gpu, 4096),
-            q_rope: dest(gpu, 4096),
-            q_rotated: dest(gpu, 4096),
-            k_projected: dest(gpu, 512),
-            k_norm: dest(gpu, 512),
-            k_rope: dest(gpu, 512),
-            k_rotated: dest(gpu, 512),
-            v_projected: dest(gpu, 512),
-            v_rotated: dest(gpu, 512),
+            )?,
+            gather: Kernel::new(gpu, &gather::META, &KernelOptions::default())?,
+            raw: dest(gpu, 128)?,
+            raw_pair: dest(gpu, 256)?,
+            gathered: dest(gpu, 512)?,
+            pooled_keys: dest(gpu, POOLS * 128)?,
+            partial: [dest(gpu, 128)?, dest(gpu, 128)?],
+            mean: dest(gpu, 128)?,
+            pool_norm: dest(gpu, 128)?,
+            pool_roped: dest(gpu, 128)?,
+            iq: dest(gpu, 512)?,
+            iq_norm: dest(gpu, 512)?,
+            iq_roped: dest(gpu, 512)?,
+            q_full: dest(gpu, 8192)?,
+            q_norm: dest(gpu, 4096)?,
+            q_rope: dest(gpu, 4096)?,
+            q_rotated: dest(gpu, 4096)?,
+            k_projected: dest(gpu, 512)?,
+            k_norm: dest(gpu, 512)?,
+            k_rope: dest(gpu, 512)?,
+            k_rotated: dest(gpu, 512)?,
+            v_projected: dest(gpu, 512)?,
+            v_rotated: dest(gpu, 512)?,
             idx_weights,
-            scores: dest(gpu, POOLS),
-            picks: dest(gpu, POOLS),
-            keep: dest(gpu, KV / 2),
-            mask: dest(gpu, KV / 2),
-            gate: dest(gpu, 4096),
-            sigmoid: dest(gpu, 4096),
-            attended: dest(gpu, 4096),
-            inverse: dest(gpu, 4096),
-            gated: dest(gpu, 4096),
-            mixed: dest(gpu, WIDTH),
-        }
+            scores: dest(gpu, POOLS)?,
+            picks: dest(gpu, POOLS)?,
+            keep: dest(gpu, KV / 2)?,
+            mask: dest(gpu, KV / 2)?,
+            gate: dest(gpu, 4096)?,
+            sigmoid: dest(gpu, 4096)?,
+            attended: dest(gpu, 4096)?,
+            inverse: dest(gpu, 4096)?,
+            gated: dest(gpu, 4096)?,
+            mixed: dest(gpu, WIDTH)?,
+        })
     }
 
     pub(super) fn record<'a>(
@@ -239,12 +237,11 @@ impl Attention {
         r: &mut Recorder<'a>,
         w: &'a QsaWeights,
         x: BufRef<'a>,
-        rep: usize,
+        p: &'a Position,
         direct_indexer: bool,
         replay: Replay,
     ) -> Result<BufRef<'a>> {
         let marks = replay.marks;
-        let p = &self.positions[rep % self.positions.len()];
         let pos = p.binding(0);
         let index = (&w.index).into();
         let ids = CacheIndices::I64(p.binding(2));
@@ -644,7 +641,7 @@ impl Attention {
                 self.opt_attention.record(
                     r,
                     KV,
-                    QsaDecodeSelection::DenseCausal { n_cells: p.live },
+                    QsaDecodeSelection::DenseDynamic { live: p.binding(8) },
                     QsaDecodeAttnBuffers {
                         q_rot: (&self.q_rotated).into(),
                         k_cache: (&w.k_cache).into(),

@@ -31,7 +31,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform Parameters {
     uint  n_cells;
     uint  capacity;
-    uint  use_cell_list;
+    uint  selection;   // 0: static dense, 1: cell list, 2: dense length in binding 3
     float scale;
 } p;
 
@@ -68,8 +68,9 @@ void main() {
     float l = 0.0f;
 
     // Online FlashAttention loop across 4 interleaved waves.
-    for (uint c = wave_id; c < p.n_cells; c += WAVES) {
-        const int cell = (p.use_cell_list != 0u) ? cell_list[c] : int(c);
+    const uint n_cells = p.selection == 2u ? min(uint(cell_list[0]), p.capacity) : p.n_cells;
+    for (uint c = wave_id; c < n_cells; c += WAVES) {
+        const int cell = (p.selection == 1u) ? cell_list[c] : int(c);
         if (uint(cell) >= p.capacity) {
             continue;
         }

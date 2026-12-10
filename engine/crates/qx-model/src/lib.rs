@@ -5,5 +5,6 @@
 //!   workstream. Every op has a GPU test against `qx-ref` (random inputs) and an oracle test on
 //!   real layer data (`tests/`).
 
+pub mod decode;
 pub mod ops;
 pub mod weights;

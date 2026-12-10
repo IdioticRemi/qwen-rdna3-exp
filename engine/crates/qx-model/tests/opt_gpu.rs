@@ -264,11 +264,12 @@ fn opt_gdn_mega_step_matches_ref_and_baseline() {
             .map(|(y, &z)| y * ref_ops::sigmoid(f64::from(z)))
             .collect();
 
+        let position = Buffer::from_slice(&gpu, MemoryKind::DeviceMapped, &[step]).unwrap();
         // Run prototype 1-dispatch megakernel
         gpu.run(|r| {
             mega.record(
                 r,
-                step,
+                (&position).into(),
                 GdnMegaBuffers {
                     qkvz: (&qkvz).into(),
                     conv_w: (&conv_w).into(),
@@ -921,9 +922,11 @@ fn opt_warm_replay_timing() {
     })
     .unwrap();
 
+    let position = Buffer::new(&gpu, 4, MemoryKind::DeviceMapped).unwrap();
     let mut gdn_base_us = Vec::new();
     let mut gdn_opt_us = Vec::new();
     for rep in 0..REPS + 4 {
+        position.write(0, &[u32::try_from(rep).unwrap()]).unwrap();
         let report = gpu
             .run(|r| {
                 r.timestamp("b0")?;
@@ -978,7 +981,7 @@ fn opt_warm_replay_timing() {
                 r.timestamp("b1")?;
                 mega.record(
                     r,
-                    u32::try_from(rep).unwrap(),
+                    (&position).into(),
                     GdnMegaBuffers {
                         qkvz: (&qkvz).into(),
                         conv_w: (&conv_w).into(),

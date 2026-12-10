@@ -95,7 +95,12 @@ impl GdnMegaStep {
         Ok(Self(Kernel::new(gpu, &gdn_mega::META, &pinned_wave(WAVE64))?))
     }
 
-    pub fn record<'a>(&'a self, rec: &mut Recorder<'a>, step: u32, b: GdnMegaBuffers<'a>) -> Result<()> {
+    pub fn record<'a>(
+        &'a self,
+        rec: &mut Recorder<'a>,
+        position: BufRef<'a>,
+        b: GdnMegaBuffers<'a>,
+    ) -> Result<()> {
         require_bytes(b.qkvz, u64::from(QKVZ_WIDTH) * 4, "gdn_mega qkvz")?;
         require_bytes(b.conv_w, 4 * u64::from(QKV_WIDTH) * 4, "gdn_mega conv_w")?;
         require_bytes(b.conv_ring, Self::CONV_RING_BYTES, "gdn_mega conv_ring")?;
@@ -114,9 +119,9 @@ impl GdnMegaStep {
             u64::from(GDN_VALUE_HEADS * GDN_HEAD_DIM) * 4,
             "gdn_mega out_norm",
         )?;
+        require_bytes(position, 4, "gdn_mega position")?;
         let scale = 1.0 / (GDN_HEAD_DIM as f32).sqrt();
         let push = gdn_mega::Push {
-            step,
             qk_eps: GDN_EPS / GDN_HEAD_DIM as f32,
             qk_scale: scale,
             norm_eps: GDN_EPS,
@@ -134,6 +139,7 @@ impl GdnMegaStep {
                 b.state,
                 b.scratch,
                 b.out_norm,
+                position,
             ],
             &push,
             [GDN_VALUE_HEADS, 1, GDN_HEAD_DIM / 8],
@@ -417,6 +423,8 @@ impl QsaQkvPrep {
 pub enum QsaDecodeSelection<'a> {
     /// Exact short-context causal bypass (`pos < 2048`): attends over contiguous cells `0..n_cells`.
     DenseCausal { n_cells: u32 },
+    /// Contiguous live cells, with the length loaded from the first u32 of this binding.
+    DenseDynamic { live: BufRef<'a> },
     /// Long-context sparse cell list: attends over `cells[0..n_slots]`, skipping out-of-range indices and negative sentinels.
     CellList { cells: BufRef<'a>, n_slots: u32 },
 }
@@ -480,13 +488,17 @@ impl QsaDecodeAttnFwhtGate {
             "qsa_decode_attn dst",
         )?;
 
-        let (n_cells, use_cell_list, cell_buf) = match selection {
+        let (n_cells, selection, cell_buf) = match selection {
             QsaDecodeSelection::DenseCausal { n_cells } => {
                 ensure!(
                     n_cells <= capacity,
                     "dense causal n_cells ({n_cells}) exceeds capacity ({capacity})"
                 );
                 (n_cells, 0, b.q_rot)
+            }
+            QsaDecodeSelection::DenseDynamic { live } => {
+                require_bytes(live, 4, "qsa_decode_attn live length")?;
+                (0, 2, live)
             }
             QsaDecodeSelection::CellList { cells, n_slots } => {
                 ensure!(n_slots > 0, "sparse cell list must be non-empty");
@@ -497,7 +509,7 @@ impl QsaDecodeAttnFwhtGate {
         let push = qsa_decode_attn::Push {
             n_cells,
             capacity,
-            use_cell_list,
+            selection,
             scale: 1.0 / (QSA_HEAD_DIM as f32).sqrt(),
         };
         rec.dispatch_ranges(

@@ -111,3 +111,10 @@ name = "qsa_mul"
 target_env = "vulkan1.2"
 src = "qsa/mul.comp"
 defines = { A_TYPE = "float", B_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float", ADD_RMS = "0" }
+
+# Same ported GET_ROWS source, specialized for the trunk's Q5_K token embeddings.
+[[kernel]]
+name = "qsa_get_rows_q5_k"
+target_env = "vulkan1.2"
+src = "qsa/get_rows_quant.comp"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", FLOAT_TYPEV4 = "vec4", TEMP_TYPE = "FLOAT_TYPE", DATA_A_Q5_K = "1", B_TYPE = "int", D_TYPE = "float" }

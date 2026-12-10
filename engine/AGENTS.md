@@ -117,4 +117,7 @@ Run every `cargo` command from `engine/`.
   - Small ops over +5% (all < 1.2 µs absolute: GDN conv+SiLU, GDN gated norm, QSA Q/K norm, Q FWHT, keep-mask fill) are attributed to bindings/barrier context; revisit only if Phase 3 shows them.
   - Measurement rule: never time an op alone in its own submit on a cold GPU. That shows a ~4 µs floor (cold single dispatch 7.0 µs; warm fork-style interval 0.68 µs).
   - Open: `qx-ref` `quantize_q8_1` rounds ties away from zero, the GPU's `round()` is ties-to-even; some N = 8 matvec variants have 272-656 B scratch (check against the fork's build); PLE `IM2COL` uses descriptors where the fork uses BDA.
-- **Next:** Phase 3 (full 40-layer n = 1 token with command-buffer replay; go/no-go at <= 5.0 ms/token).
+- **Phase 3a (2026-12-10): REVIEW.** Full 40-layer n = 1 token recorded once and replayed (`qx-vk` `Gpu::record`/`replay`, `qx-model::decode`, `tests/token_replay_gpu.rs`; write-up `docs/phase3a.md`). 200 replays, peak 18.75 GiB VRAM.
+  - Faithful kernels: **6.498 ms/token GPU, 151.1 tok/s wall** (fork 154.7): replay alone buys nothing at n = 1. With the opt fusions (CM1 attention): **5.780 ms, 169.5 tok/s**; with scalar opt attention 5.684 ms (short context only).
+  - Parity vs the unfused short oracle (state seeded from the prefill checkpoint, steps 1-8): top-1 8/8 in all modes, but mean logits KL ~8e-4 to 1.5e-3 vs the 1e-5 target; step 4 flips router top-8 sets (worst layer cosine 0.984 faithful). The faithful path uses the fork's *fused production* kernels while the oracle is unfused, so the gate needs calibrating against the fork's own fused-vs-unfused KL before it can be judged.
+- **Next:** decide Phase 3b (find ~0.8 ms more) vs the plan's STOP branch (port the winning fusions back into the fork).

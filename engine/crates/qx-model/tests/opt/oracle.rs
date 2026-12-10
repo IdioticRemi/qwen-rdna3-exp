@@ -246,7 +246,8 @@ fn opt_oracle_gdn() {
                     scratch: (&scratch).into(),
                     out_norm: (&out).into(),
                 };
-                gpu.run(|r| vk(mega.record(r, step - 1, b))).unwrap();
+                let position = Buffer::from_slice(&gpu, MemoryKind::DeviceMapped, &[step - 1]).unwrap();
+                gpu.run(|r| vk(mega.record(r, (&position).into(), b))).unwrap();
                 if run == 0 {
                     gpu.run(|r| base.record(r, b, &qkvz, &ba)).unwrap();
                     for (label, buf, expected) in [
