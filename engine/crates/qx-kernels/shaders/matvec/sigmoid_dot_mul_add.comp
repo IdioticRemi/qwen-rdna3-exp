@@ -1,0 +1,49 @@
+// Ported verbatim from llama.cpp (MIT) rdna3-qwen4-opt: ggml/src/ggml-vulkan/vulkan-shaders/sigmoid_dot_mul_add.comp
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// dst = a + b*sigmoid(dot(w, x)), with one scalar gate for the whole row.
+// Each subgroup computes the dot product itself, so there is no barrier. The
+// per-lane order (lane l sums vec4 l, l + SG, ...) and the subgroupAdd match the
+// one-subgroup mul_mat_vec_f32_f32_f32 reduction for an aligned [K]x[K] product.
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly  buffer A { vec4 data_a[]; };
+layout(binding = 1) readonly  buffer B { vec4 data_b[]; };
+layout(binding = 2) readonly  buffer W { vec4 data_w[]; };
+layout(binding = 3) readonly  buffer X { vec4 data_x[]; };
+layout(binding = 4) writeonly buffer D { vec4 data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint ne4;
+    uint k4;
+} p;
+
+// A separate function, so the precise below does not reach the dot product:
+// mul_mat_vec contracts it into an fma chain, and so must this.
+float gate_dot() {
+    float acc = 0.0f;
+    for (uint i = gl_SubgroupInvocationID; i < p.k4; i += gl_SubgroupSize) {
+        acc += dot(data_w[i], data_x[i]);
+    }
+    return subgroupAdd(acc);
+}
+
+void main() {
+    // every invocation reaches the subgroup reduction
+    const float g = gate_dot();
+
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.ne4) {
+        return;
+    }
+
+    const float gate = 1.0f / (1.0f + exp(-g));
+    // Keep the multiplication rounded before the add, as in sigmoid_mul_add.
+    precise vec4 result = data_a[idx] + data_b[idx] * gate;
+    data_d[idx] = result;
+}

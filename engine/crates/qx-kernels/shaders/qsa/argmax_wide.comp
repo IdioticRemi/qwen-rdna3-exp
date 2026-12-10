@@ -1,0 +1,118 @@
+// Ported verbatim from llama.cpp (MIT) rdna3-qwen4-opt: ggml/src/ggml-vulkan/vulkan-shaders/argmax_wide.comp
+#version 450
+
+// Two-pass wide row argmax for long rows (vocab logits, 248320 or a 64K shortlist).
+// PASS 0: grid (n_chunks, n_rows): each workgroup reduces CHUNK contiguous elements of one row
+//         to a (max, lowest index) pair in the scratch buffer P[row*n_chunks + chunk].
+// PASS 1: grid (1, n_rows): one workgroup folds the n_chunks pairs of its row into D[row].
+// Ties resolve to the lowest index (CPU ggml_argmax / greedy sampler order).
+// -inf entries never win unless the whole row is -inf; then index 0 is returned.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 256;   // 4 x Wave64
+layout (constant_id = 1) const uint PASS       = 0;
+layout (constant_id = 2) const uint CHUNK      = 4096;  // elements per pass-0 workgroup, multiple of 4*BLOCK_SIZE
+
+layout (push_constant) uniform parameter {
+    uint ncols;     // row length (KX)
+    uint nrows;     // KY
+    uint n_chunks;  // ceil(ncols / CHUNK)
+    uint stride;    // elements between rows of A
+} p;
+
+layout (binding = 0) readonly  buffer A   { float data_a[]; };
+layout (binding = 0) readonly  buffer AV4 { vec4  data_a_v4[]; };
+layout (binding = 1) writeonly buffer D   { int   data_d[]; };
+layout (binding = 2)           buffer P   { uvec2 data_p[]; };   // (floatBits(max), index)
+
+const uint NO_IDX = 0xffffffffu;
+const float NEG_INF = uintBitsToFloat(0xff800000u);
+
+shared float sh_v[BLOCK_SIZE / 32];
+shared uint  sh_i[BLOCK_SIZE / 32];
+
+// fold (v, i) over the workgroup: max value, then the lowest index holding it
+void wg_reduce(inout float v, inout uint i) {
+    const float sv = subgroupMax(v);
+    const uint  si = subgroupMin(v == sv ? i : NO_IDX);
+    if (subgroupElect()) {
+        sh_v[gl_SubgroupID] = sv;
+        sh_i[gl_SubgroupID] = si;
+    }
+    barrier();
+    v = sh_v[0];
+    i = sh_i[0];
+    for (uint s = 1; s < gl_NumSubgroups; ++s) {
+        const float ov = sh_v[s];
+        const uint  oi = sh_i[s];
+        if (ov > v || (ov == v && oi < i)) {
+            v = ov;
+            i = oi;
+        }
+    }
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= p.nrows) {
+        return;
+    }
+
+    float best_v = NEG_INF;
+    uint  best_i = NO_IDX;
+
+    if (PASS == 0) {
+        const uint c0   = gl_WorkGroupID.x * CHUNK;
+        const uint base = row * p.stride;
+        const bool vec_ok = (base % 4) == 0 && c0 + CHUNK <= p.ncols;
+        if (vec_ok) {
+            // CHUNK/(4*BLOCK_SIZE) independent 16 B loads per thread, all issued before the compares
+            const uint NV = CHUNK / (4 * BLOCK_SIZE);
+            vec4 x[NV];
+            [[unroll]] for (uint k = 0; k < NV; ++k) {
+                x[k] = data_a_v4[(base + c0) / 4 + k * BLOCK_SIZE + tid];
+            }
+            [[unroll]] for (uint k = 0; k < NV; ++k) {
+                const uint e = c0 + 4 * (k * BLOCK_SIZE + tid);
+                [[unroll]] for (uint l = 0; l < 4; ++l) {
+                    // strictly greater: within a thread the indices only grow, so this keeps the lowest
+                    if (x[k][l] > best_v) {
+                        best_v = x[k][l];
+                        best_i = e + l;
+                    }
+                }
+            }
+        } else {
+            for (uint e = c0 + tid; e < min(c0 + CHUNK, p.ncols); e += BLOCK_SIZE) {
+                const float v = data_a[base + e];
+                if (v > best_v) {
+                    best_v = v;
+                    best_i = e;
+                }
+            }
+        }
+        wg_reduce(best_v, best_i);
+        if (tid == 0) {
+            data_p[row * p.n_chunks + gl_WorkGroupID.x] = uvec2(floatBitsToUint(best_v), best_i);
+        }
+    } else {
+        for (uint c = tid; c < p.n_chunks; c += BLOCK_SIZE) {
+            const uvec2 e = data_p[row * p.n_chunks + c];
+            const float v = uintBitsToFloat(e.x);
+            if (v > best_v || (v == best_v && e.y < best_i)) {
+                best_v = v;
+                best_i = e.y;
+            }
+        }
+        wg_reduce(best_v, best_i);
+        if (tid == 0) {
+            data_d[row] = best_i == NO_IDX ? 0 : int(best_i);
+        }
+    }
+}

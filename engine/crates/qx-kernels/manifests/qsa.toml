@@ -1,0 +1,113 @@
+[[kernel]]
+name = "qsa_rope"
+target_env = "vulkan1.2"
+no_opt = true
+src = "qsa/rope_multi.comp"
+defines = { A_TYPE = "float", ROPE_D_TYPE = "float" }
+
+[[kernel]]
+name = "qsa_hadamard"
+target_env = "vulkan1.2"
+src = "qsa/fwht.comp"
+defines = { A_TYPE = "float" }
+
+[[kernel]]
+name = "qsa_set_rows_i32"
+target_env = "vulkan1.2"
+src = "qsa/copy_to_quant.comp"
+defines = { SET_ROWS = "1", DATA_A_Q8_0 = "1", B_TYPE = "uint", B_SIZE = "32", S_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float" }
+
+[[kernel]]
+name = "qsa_set_rows_i64"
+target_env = "vulkan1.2"
+src = "qsa/copy_to_quant.comp"
+defines = { SET_ROWS = "1", DATA_A_Q8_0 = "1", B_TYPE = "uvec2", B_SIZE = "64", S_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float" }
+
+[[kernel]]
+name = "qsa_get_rows"
+target_env = "vulkan1.2"
+src = "qsa/get_rows_quant.comp"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", FLOAT_TYPEV4 = "vec4", TEMP_TYPE = "FLOAT_TYPE", DATA_A_Q8_0 = "1", B_TYPE = "int", D_TYPE = "float" }
+
+[[kernel]]
+name = "qsa_indexer"
+target_env = "vulkan1.2"
+src = "qsa/lightning_indexer.comp"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV4 = "vec4", DATA_A_IQ4_NL = "1" }
+
+[[kernel]]
+name = "qsa_indexer_cm1"
+target_env = "vulkan1.2"
+no_opt = true
+src = "qsa/lightning_indexer_cm1.comp"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV4 = "vec4", DATA_A_IQ4_NL = "1" }
+
+[[kernel]]
+name = "qsa_top_k_short"
+target_env = "vulkan1.2"
+src = "qsa/topk_nary_search.comp"
+defines = { A_TYPE = "float" }
+
+[[kernel]]
+name = "qsa_top_k_radix"
+target_env = "vulkan1.2"
+src = "qsa/topk_radix_select.comp"
+defines = { A_TYPE = "float", USE_SUBGROUPS = "1" }
+
+[[kernel]]
+name = "qsa_top_k_mask"
+target_env = "vulkan1.2"
+src = "qsa/top_k_mask.comp"
+defines = { MASK_TYPE = "uint16_t" }
+
+[[kernel]]
+name = "qsa_top_k_cells"
+target_env = "vulkan1.2"
+src = "qsa/top_k_cells.comp"
+
+[[kernel]]
+name = "qsa_attention"
+target_env = "vulkan1.2"
+no_opt = true
+src = "qsa/flash_attn_cm1.comp"
+defines = { FLOAT_TYPE = "float16_t", FLOAT_TYPEV2 = "f16vec2", FLOAT_TYPEV4 = "f16vec4", FLOAT16 = "1", FLOAT_TYPE_MAX = "float16_t(65504.0)", ACC_TYPE = "float", ACC_TYPEV2 = "vec2", ACC_TYPEV4 = "vec4", DATA_A_IQ4_NL = "1", Q_TYPE = "float", D_TYPE = "float", D_TYPEV4 = "vec4", COOPMAT = "1" }
+
+[[kernel]]
+name = "qsa_attention_reduce"
+target_env = "vulkan1.2"
+src = "qsa/flash_attn_split_k_reduce.comp"
+
+[[kernel]]
+name = "qsa_argmax"
+target_env = "vulkan1.2"
+src = "qsa/argmax_wide.comp"
+
+[[kernel]]
+name = "qsa_sigmoid"
+target_env = "vulkan1.2"
+src = "qsa/unary.comp"
+defines = { A_TYPE = "float", D_TYPE = "float", OP = "op_sigmoid" }
+
+[[kernel]]
+name = "qsa_sigmoid_mul"
+target_env = "vulkan1.2"
+src = "qsa/unary.comp"
+defines = { A_TYPE = "float", B_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float", UNARY_MUL_FUSION = "1", OP = "op_sigmoid" }
+
+[[kernel]]
+name = "qsa_scale"
+target_env = "vulkan1.2"
+src = "qsa/scale.comp"
+defines = { A_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float" }
+
+[[kernel]]
+name = "qsa_add"
+target_env = "vulkan1.2"
+src = "qsa/add.comp"
+defines = { A_TYPE = "float", B_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float", ADD_RMS = "0" }
+
+[[kernel]]
+name = "qsa_mul"
+target_env = "vulkan1.2"
+src = "qsa/mul.comp"
+defines = { A_TYPE = "float", B_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float", ADD_RMS = "0" }

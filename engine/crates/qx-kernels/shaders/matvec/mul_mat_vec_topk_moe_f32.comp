@@ -1,0 +1,196 @@
+// Ported verbatim from llama.cpp (MIT) rdna3-qwen4-opt: ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_topk_moe_f32.comp
+#version 450
+
+// One-token F32 MoE router mat-vec + early softmax + top-k + weight normalization in one dispatch.
+// Replaces MUL_MAT_VEC f32 (m = 256) followed by topk_moe.comp (TOPK_MOE_EARLY_SOFTMAX_NORM, no bias).
+//
+// Each workgroup (one Wave64) computes 4 router rows and stores them in a scratch buffer. The last
+// workgroup to finish (atomic ticket) runs the softmax / top-k on all 256 logits. No workgroup waits
+// for another one, so no forward-progress guarantee is needed. The ticket counter is reset by the last
+// workgroup, the host zeroes it once when the scratch buffer is created.
+//
+// Bit-exact with the unfused path: the per-lane vec4 dot order matches the aligned F32 mat-vec
+// (mul_mat_vec.comp, iter_aligned_nonquant, 64 lanes, one row per workgroup, subgroupAdd), and the
+// selection matches topk_moe.comp (GATING_FUNC_SOFTMAX, has_bias = 0, with_norm = 1).
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#pragma use_vulkan_memory_model
+
+const uint WARP_SIZE = 64;
+const uint n_experts = 256;
+const uint experts_per_thread = n_experts / WARP_SIZE;
+const uint rows_per_wg = 4;
+const uint n_wgs = n_experts / rows_per_wg;
+const float INFINITY = 1.0 / 0.0;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint ncols;
+    uint n_expert_used;
+    float clamp_min;
+    float clamp_max;
+    float norm_bias;
+    float output_scale;
+    float output_bias;
+};
+
+layout(binding = 0, std430) readonly buffer Router { vec4 router[]; };
+layout(binding = 1, std430) readonly buffer Cur { vec4 cur[]; };
+layout(binding = 2, std430) writeonly buffer Weights { float weights[]; };
+layout(binding = 3, std430) writeonly buffer Ids { uint ids[]; };
+layout(binding = 4, std430) queuefamilycoherent buffer ScratchLogits {
+    float logits[n_experts];
+    uint done_counter;
+};
+
+void router_dot(const uint lane, const uint row, out float sums[rows_per_wg]) {
+    const uint stride = ncols / 4;
+    [[unroll]] for (uint r = 0; r < rows_per_wg; ++r) {
+        sums[r] = 0.0f;
+    }
+    if (stride == 8 * WARP_SIZE) {
+        // K = 2048: x stays in registers for all 4 rows
+        vec4 cur_v4[8];
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            cur_v4[i] = cur[lane + i * WARP_SIZE];
+        }
+        [[unroll]] for (uint r = 0; r < rows_per_wg; ++r) {
+            [[unroll]] for (uint i = 0; i < 8; ++i) {
+                sums[r] += dot(router[(row + r) * stride + lane + i * WARP_SIZE], cur_v4[i]);
+            }
+        }
+    } else {
+        for (uint i = lane; i < stride; i += WARP_SIZE) {
+            const vec4 x = cur[i];
+            [[unroll]] for (uint r = 0; r < rows_per_wg; ++r) {
+                sums[r] += dot(router[(row + r) * stride + i], x);
+            }
+        }
+    }
+    // one scalar subgroupAdd per row, as reduce_result() does in the mat-vec
+    [[unroll]] for (uint r = 0; r < rows_per_wg; ++r) {
+        sums[r] = subgroupAdd(sums[r]);
+    }
+}
+
+// topk_moe.comp softmax_warp_inplace with all 256 experts active
+void softmax_warp_inplace(inout float vals[experts_per_thread]) {
+    float max_val = -INFINITY;
+    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
+        max_val = max(max_val, vals[i]);
+    }
+    max_val = subgroupMax(max_val);
+
+    float sum = 0.0f;
+    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
+        const float val = exp(vals[i] - max_val);
+        vals[i] = val;
+        sum += val;
+    }
+    sum = subgroupAdd(sum);
+
+    const float inv_sum = 1.0f / sum;
+    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
+        vals[i] *= inv_sum;
+    }
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = gl_WorkGroupID.x * rows_per_wg;
+
+    float sums[rows_per_wg];
+    router_dot(lane, row, sums);
+
+    uint ticket = 0;
+    if (lane == 0) {
+        [[unroll]] for (uint r = 0; r < rows_per_wg; ++r) {
+            logits[row + r] = sums[r];
+        }
+        // the RMW chain releases this workgroup's logits and acquires the earlier workgroups' logits
+        ticket = atomicAdd(done_counter, 1u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                           gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+    }
+    if (subgroupBroadcastFirst(ticket) != n_wgs - 1) {
+        return;
+    }
+
+    // last workgroup: share lane 0's acquire with the other lanes before they read the logits
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+    if (lane == 0) {
+        // ready for the next dispatch, which is ordered after this one by a pipeline barrier
+        atomicStore(done_counter, 0u, gl_ScopeQueueFamily, 0, gl_SemanticsRelaxed);
+    }
+
+    float probs[experts_per_thread];
+    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
+        probs[i] = logits[lane + i * WARP_SIZE];
+    }
+    softmax_warp_inplace(probs);
+
+    // no-bias, normalized early-softmax path of topk_moe.comp
+    float selection_probs[experts_per_thread] = probs;
+    float wt_sum = 0.0f;
+    float output_weights[experts_per_thread];
+    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
+        output_weights[i] = 0.0f;
+    }
+
+    for (uint k = 0; k < n_expert_used; ++k) {
+        float max_val = probs[0];
+        float max_val_s = selection_probs[0];
+        uint max_expert = lane;
+
+        [[unroll]] for (uint i = WARP_SIZE; i < n_experts; i += WARP_SIZE) {
+            const uint expert = i + lane;
+            if (selection_probs[i / WARP_SIZE] > max_val_s) {
+                max_val    = probs[i / WARP_SIZE];
+                max_val_s  = selection_probs[i / WARP_SIZE];
+                max_expert = expert;
+            }
+        }
+
+        [[unroll]] for (uint mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
+            const float val    = subgroupShuffleXor(max_val, mask);
+            const float val_s  = subgroupShuffleXor(max_val_s, mask);
+            const uint  expert = subgroupShuffleXor(max_expert, mask);
+            if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
+                max_val    = val;
+                max_val_s  = val_s;
+                max_expert = expert;
+            }
+        }
+
+        if ((k & (WARP_SIZE - 1)) == lane) {
+            output_weights[k / WARP_SIZE] = max_val;
+        }
+
+        if ((max_expert & (WARP_SIZE - 1)) == lane) {
+            selection_probs[max_expert / WARP_SIZE] = -INFINITY;
+            ids[k] = max_expert;
+            wt_sum += max_val;
+        }
+    }
+
+    wt_sum = subgroupAdd(wt_sum);
+    wt_sum = clamp(wt_sum, clamp_min, clamp_max) + norm_bias;
+    const float inv_sum = 1.0f / wt_sum;
+
+    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
+        output_weights[i] *= inv_sum;
+    }
+
+    [[unroll]] for (uint i = 0; i < experts_per_thread; ++i) {
+        const uint idx = i * WARP_SIZE + lane;
+        if (idx < n_expert_used) {
+            weights[idx] = output_scale * output_weights[i] + output_bias;
+        }
+    }
+}

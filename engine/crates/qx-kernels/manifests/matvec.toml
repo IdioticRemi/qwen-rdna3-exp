@@ -1,0 +1,203 @@
+# The fork generates these non-cooperative-matrix variants for Vulkan 1.2.
+[[kernel]]
+name = "matvec_f32_f32"
+src = "matvec/mul_mat_vec.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", B_TYPE = "float", B_TYPEV2 = "vec2", B_TYPEV4 = "vec4", DATA_A_F32 = "1" }
+
+[[kernel]]
+name = "matvec_bf16_f32"
+src = "matvec/mul_mat_vec.comp"
+target_env = "vulkan1.2"
+no_opt = true
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", B_TYPE = "float", B_TYPEV2 = "vec2", B_TYPEV4 = "vec4", DATA_A_BF16 = "1" }
+
+[[kernel]]
+name = "matvec_q8_0_f32"
+src = "matvec/mul_mat_vec.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", B_TYPE = "float", B_TYPEV2 = "vec2", B_TYPEV4 = "vec4", DATA_A_Q8_0 = "1" }
+
+[[kernel]]
+name = "matvec_q6_k_f32"
+src = "matvec/mul_mat_vec_q6_k.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", B_TYPE = "float", B_TYPEV2 = "vec2", B_TYPEV4 = "vec4", DATA_A_Q6_K = "1" }
+
+[[kernel]]
+name = "matvec_q4_k_f32"
+src = "matvec/mul_mat_vec_q4_k.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", B_TYPE = "float", B_TYPEV2 = "vec2", B_TYPEV4 = "vec4", DATA_A_Q4_K = "1" }
+
+[[kernel]]
+name = "matvec_q5_k_f32"
+src = "matvec/mul_mat_vec_q5_k.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", B_TYPE = "float", B_TYPEV2 = "vec2", B_TYPEV4 = "vec4", DATA_A_Q5_K = "1" }
+
+[[kernel]]
+name = "matvec_iq4_xs_f32"
+src = "matvec/mul_mat_vec_iq4_xs.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", B_TYPE = "float", B_TYPEV2 = "vec2", B_TYPEV4 = "vec4", DATA_A_IQ4_XS = "1" }
+
+[[kernel]]
+name = "matvec_id_q4_k_f32"
+src = "matvec/mul_mat_vec_q4_k.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", B_TYPE = "float", B_TYPEV2 = "vec2", B_TYPEV4 = "vec4", DATA_A_Q4_K = "1", MUL_MAT_ID = "1" }
+
+[[kernel]]
+name = "matvec_id_iq4_xs_f32"
+src = "matvec/mul_mat_vec_iq4_xs.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", B_TYPE = "float", B_TYPEV2 = "vec2", B_TYPEV4 = "vec4", DATA_A_IQ4_XS = "1", MUL_MAT_ID = "1" }
+
+[[kernel]]
+name = "matvec_shared_glu"
+src = "matvec/mul_mat_vec.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", B_TYPE = "float", B_TYPEV2 = "vec2", B_TYPEV4 = "vec4", DATA_A_Q8_0 = "1", FUSED_GLU = "1" }
+
+[[kernel]]
+name = "matvec_q8_0_q8_1"
+src = "matvec/mul_mat_vecq.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", ACC_TYPE = "float", DATA_A_Q8_0 = "1" }
+
+[[kernel]]
+name = "matvec_q4_k_q8_1"
+src = "matvec/mul_mat_vecq.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", ACC_TYPE = "float", DATA_A_Q4_K = "1" }
+
+[[kernel]]
+name = "matvec_q5_k_q8_1"
+src = "matvec/mul_mat_vecq.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", ACC_TYPE = "float", DATA_A_Q5_K = "1" }
+
+[[kernel]]
+name = "matvec_iq4_xs_q8_1"
+src = "matvec/mul_mat_vecq.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", ACC_TYPE = "float", DATA_A_IQ4_XS = "1" }
+
+[[kernel]]
+name = "matvec_q5_k_q8_1_k2048"
+src = "matvec/mul_mat_vecq.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", ACC_TYPE = "float", DATA_A_Q5_K = "1", MMVQ_FIXED_K = "2048" }
+
+[[kernel]]
+name = "matvec_id_q4_k_q8_1"
+src = "matvec/mul_mat_vecq.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", ACC_TYPE = "float", DATA_A_Q4_K = "1", MUL_MAT_ID = "1" }
+
+[[kernel]]
+name = "matvec_id_iq4_xs_q8_1"
+src = "matvec/mul_mat_vecq.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", ACC_TYPE = "float", DATA_A_IQ4_XS = "1", MUL_MAT_ID = "1" }
+
+[[kernel]]
+name = "matvec_id_q4_k_q8_1_k512"
+src = "matvec/mul_mat_vecq.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", ACC_TYPE = "float", DATA_A_Q4_K = "1", MUL_MAT_ID = "1", MMVQ_FIXED_K = "512" }
+
+[[kernel]]
+name = "matvec_routed_glu"
+src = "matvec/mul_mat_vecq.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", ACC_TYPE = "float", DATA_A_IQ4_XS = "1", MUL_MAT_ID = "1", FUSED_GLU = "1" }
+
+[[kernel]]
+name = "matvec_routed_glu_k2048"
+src = "matvec/mul_mat_vecq.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1", ACC_TYPE = "float", DATA_A_IQ4_XS = "1", MUL_MAT_ID = "1", FUSED_GLU = "1", MMVQ_FIXED_K = "2048" }
+
+[[kernel]]
+name = "matvec_quantize_q8_1"
+src = "matvec/quantize_q8_1.comp"
+target_env = "vulkan1.2"
+defines = { QBLOCK_X4 = "1", USE_SUBGROUPS = "1" }
+
+[[kernel]]
+name = "matvec_router_top8"
+src = "matvec/mul_mat_vec_topk_moe_f32.comp"
+target_env = "vulkan1.2"
+
+[[kernel]]
+name = "matvec_shared_dot_add"
+src = "matvec/sigmoid_dot_mul_add.comp"
+target_env = "vulkan1.2"
+
+[[kernel]]
+name = "matvec_multi_add"
+src = "matvec/multi_add.comp"
+target_env = "vulkan1.2"
+defines = { A_TYPE = "float", B_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float", ADD_RMS = "0" }
+
+[[kernel]]
+name = "matvec_add"
+src = "matvec/add.comp"
+target_env = "vulkan1.2"
+defines = { A_TYPE = "float", B_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float", ADD_RMS = "0" }
+
+[[kernel]]
+name = "matvec_mul"
+src = "matvec/mul.comp"
+target_env = "vulkan1.2"
+defines = { A_TYPE = "float", B_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float", ADD_RMS = "0" }
+
+[[kernel]]
+name = "matvec_div"
+src = "matvec/div.comp"
+target_env = "vulkan1.2"
+defines = { A_TYPE = "float", B_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float", ADD_RMS = "0" }
+
+[[kernel]]
+name = "matvec_clamp"
+src = "matvec/unary.comp"
+target_env = "vulkan1.2"
+defines = { A_TYPE = "float", D_TYPE = "float", OP = "op_clamp" }
+
+[[kernel]]
+name = "matvec_sigmoid"
+src = "matvec/unary.comp"
+target_env = "vulkan1.2"
+defines = { A_TYPE = "float", D_TYPE = "float", OP = "op_sigmoid" }
+
+[[kernel]]
+name = "matvec_swiglu"
+src = "matvec/swiglu.comp"
+target_env = "vulkan1.2"
+defines = { A_TYPE = "float", D_TYPE = "float" }
+
+[[kernel]]
+name = "matvec_softmax"
+src = "matvec/soft_max.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", A_TYPE = "float", B_TYPE = "float" }
+
+[[kernel]]
+name = "matvec_argsort"
+src = "matvec/argsort.comp"
+target_env = "vulkan1.2"
+defines = { A_TYPE = "float" }
+
+[[kernel]]
+name = "matvec_gather"
+src = "matvec/get_rows.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", TEMP_TYPE = "FLOAT_TYPE", DATA_A_F32 = "1", B_TYPE = "int" }
+
+[[kernel]]
+name = "matvec_sum_rows_short"
+src = "matvec/sum_rows_short.comp"
+target_env = "vulkan1.2"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", D_TYPE = "float", A_TYPE = "float" }

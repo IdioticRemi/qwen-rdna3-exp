@@ -1,0 +1,199 @@
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_sigmoid"
+src = "hc_gdn/unary.comp"
+defines = { A_TYPE = "float", D_TYPE = "float", OP = "op_sigmoid" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_sigmoid_mul"
+src = "hc_gdn/unary.comp"
+defines = { A_TYPE = "float", B_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float", OP = "op_sigmoid", UNARY_MUL_FUSION = "1" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_silu"
+src = "hc_gdn/unary.comp"
+defines = { A_TYPE = "float", D_TYPE = "float", OP = "op_silu" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_softplus"
+src = "hc_gdn/unary.comp"
+defines = { A_TYPE = "float", D_TYPE = "float", OP = "op_softplus" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_sgn"
+src = "hc_gdn/unary.comp"
+defines = { A_TYPE = "float", D_TYPE = "float", OP = "op_sgn" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_abs"
+src = "hc_gdn/unary.comp"
+defines = { A_TYPE = "float", D_TYPE = "float", OP = "op_abs" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_clamp"
+src = "hc_gdn/unary.comp"
+defines = { A_TYPE = "float", D_TYPE = "float", OP = "op_clamp" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_sqrt"
+src = "hc_gdn/unary.comp"
+defines = { A_TYPE = "float", D_TYPE = "float", OP = "op_sqrt" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_scale"
+src = "hc_gdn/scale.comp"
+defines = { A_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_add"
+src = "hc_gdn/add.comp"
+defines = { A_TYPE = "float", D_TYPE = "float", B_TYPE = "float", FLOAT_TYPE = "float", ADD_RMS = "0" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_mul"
+src = "hc_gdn/mul.comp"
+defines = { A_TYPE = "float", D_TYPE = "float", B_TYPE = "float", FLOAT_TYPE = "float", ADD_RMS = "0" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_repeat"
+src = "hc_gdn/repeat.comp"
+defines = { A_TYPE = "int32_t", D_TYPE = "int32_t" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_multi_add"
+src = "hc_gdn/multi_add.comp"
+defines = { A_TYPE = "float", D_TYPE = "float", B_TYPE = "float", FLOAT_TYPE = "float", ADD_RMS = "0" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_sum_rows"
+src = "hc_gdn/sum_rows.comp"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", A_TYPE = "float", D_TYPE = "float" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_rms_norm"
+src = "hc_gdn/rms_norm.comp"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", A_TYPE = "float", D_TYPE = "float", B_TYPE = "float", C_TYPE = "float", USE_SUBGROUP_ADD = "1" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_rms_norm_gated"
+src = "hc_gdn/rms_norm.comp"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", A_TYPE = "float", D_TYPE = "float", B_TYPE = "float", C_TYPE = "float", USE_SUBGROUP_ADD = "1", RMS_NORM_ADD_FUSION = "1" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_dsv4_hc_pre"
+src = "hc_gdn/dsv4_hc_pre.comp"
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_dsv4_hc_post"
+src = "hc_gdn/dsv4_hc_post.comp"
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_dsv4_hc_post_rms_norm"
+src = "hc_gdn/dsv4_hc_post_rms_norm.comp"
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_dsv4_hc_post_rms_norm_n28"
+src = "hc_gdn/dsv4_hc_post_rms_norm_n28.comp"
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_mul_mat_vec_q6_k_hc_pre_n28"
+src = "hc_gdn/mul_mat_vec_q6_k_hc_pre_n28.comp"
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_mul_mat_vec_q6_k_hc_pre"
+src = "hc_gdn/mul_mat_vec_q6_k_hc_pre.comp"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", DATA_A_Q6_K = "1" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_gated_delta_net"
+src = "hc_gdn/gated_delta_net.comp"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", USE_SUBGROUP_ADD = "1", USE_SUBGROUP_CLUSTERED = "1" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_gated_delta_net_pre"
+src = "hc_gdn/gated_delta_net.comp"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", USE_SUBGROUP_ADD = "1", USE_SUBGROUP_CLUSTERED = "1", GDN_FUSE_PRE = "1" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_ssm_conv"
+src = "hc_gdn/ssm_conv.comp"
+defines = { A_TYPE = "float" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_concat"
+src = "hc_gdn/concat.comp"
+defines = { A_TYPE = "uint", D_TYPE = "uint", B_TYPE = "uint" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_concat_transpose"
+src = "hc_gdn/concat_transpose.comp"
+defines = { A_TYPE = "uint", D_TYPE = "uint", B_TYPE = "uint" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_cpy"
+src = "hc_gdn/copy.comp"
+defines = { A_TYPE = "uint", D_TYPE = "uint" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_contig_cpy"
+src = "hc_gdn/contig_copy.comp"
+defines = { A_TYPE = "uint", D_TYPE = "uint" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_cpy_transpose"
+src = "hc_gdn/copy_transpose.comp"
+defines = { A_TYPE = "uint", D_TYPE = "uint", SH_TYPE = "uint" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_set_rows"
+src = "hc_gdn/copy_to_quant.comp"
+defines = { SET_ROWS = "1", DATA_A_F32 = "1", B_TYPE = "uint", B_SIZE = "32", S_TYPE = "float", D_TYPE = "float", FLOAT_TYPE = "float" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_im2col"
+src = "hc_gdn/im2col.comp"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", A_TYPE = "float", D_TYPE = "float", D_SIZE = "4", BDA = "0" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_ple_dot"
+src = "hc_gdn/mul_mat_vec.comp"
+defines = { FLOAT_TYPE = "float", FLOAT_TYPEV2 = "vec2", DATA_A_F16 = "1", B_TYPE = "float", B_TYPEV2 = "vec2", B_TYPEV4 = "vec4", D_TYPE = "float", USE_SUBGROUP_ADD_NO_SHMEM = "1" }
+
+[[kernel]]
+target_env = "vulkan1.2"
+name = "hc_gdn_ple_dot_batched"
+no_opt = true
+src = "hc_gdn/mul_mm.comp"
+defines = { FLOAT16 = "1", ACC_TYPE = "float16_t", ACC_TYPEV2 = "f16vec2", ACC_TYPE_VEC4 = "f16vec4", ACC_TYPE_MAX = "float16_t(65504.0)", ACC_F16 = "1", COOPMAT = "1", FLOAT_TYPE = "float16_t", FLOAT_TYPEV2 = "f16vec2", FLOAT_TYPEV4 = "f16vec4", FLOAT_TYPEV8 = "f16mat2x4", DATA_A_F16 = "1", LOAD_VEC_A = "8", LOAD_VEC_B = "8", B_TYPE = "mat2x4", B_TYPE_SCALAR = "float", B_TYPEV4 = "vec4", D_TYPE = "float" }

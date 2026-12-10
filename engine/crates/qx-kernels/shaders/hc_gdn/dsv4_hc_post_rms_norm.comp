@@ -1,0 +1,96 @@
+// Ported verbatim from llama.cpp (MIT) rdna3-qwen4-opt: ggml/src/ggml-vulkan/vulkan-shaders/dsv4_hc_post_rms_norm.comp
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Gated identity hc_post for one token, then the grouped RMS_NORM+MUL of the
+// next hc_mix on the result. One workgroup per stream c:
+//
+//   y[i, c]  = x[i]*post[c] + residual[i, c]       post = gate_scale_out*sigmoid(gate_scale_in*p[c])
+//   xn[i, c] = rsqrt(mean_i(y[., c]^2) + eps)*y[i, c]*w[i, c]
+//
+// Both y and xn are written. The arithmetic and the reduction order match
+// dsv4_hc_post.comp (HAS_COMB == 0) and rms_norm.comp (BLOCK_SIZE 512, subgroup path),
+// so the result is the same as the two dispatches.
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 512;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_embd;
+    uint x_offset;
+    uint r_offset;
+    uint p_offset;
+    uint w_offset;
+    uint d_post_offset;
+    uint d_norm_offset;
+    float gate_scale_in;
+    float gate_scale_out;
+    float eps;
+};
+
+layout(binding = 0, std430) readonly  buffer X  { float data_x[]; };
+layout(binding = 1, std430) readonly  buffer R  { float data_r[]; };
+layout(binding = 2, std430) readonly  buffer P  { float data_p[]; };
+layout(binding = 3, std430) readonly  buffer W  { float data_w[]; };
+layout(binding = 4, std430) writeonly buffer DP { float data_d_post[]; };
+layout(binding = 5, std430) writeonly buffer DN { float data_d_norm[]; };
+
+// the host requires n_embd <= MAX_ITERS*BLOCK_SIZE
+const uint MAX_ITERS = 4;
+
+shared float sumsh[BLOCK_SIZE];
+
+void main() {
+    const uint c   = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row = c * n_embd;
+
+    const float pv   = data_p[p_offset + c];
+    const float post = (1.0f / (1.0f + exp(-(pv * gate_scale_in)))) * gate_scale_out;
+
+    float yv[MAX_ITERS];
+    float sum = 0.0f;
+    [[unroll]] for (uint k = 0, col = tid; k < MAX_ITERS; ++k, col += BLOCK_SIZE) {
+        float y = 0.0f;
+        if (col < n_embd) {
+            const float xv = data_x[x_offset + col];
+            const float rv = data_r[r_offset + row + col];
+            y = xv * post;
+            y += rv;
+            data_d_post[d_post_offset + row + col] = y;
+        }
+        yv[k] = y;
+        sum += y * y;
+    }
+
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) {
+        sumsh[gl_SubgroupID] = sum;
+    }
+    barrier();
+    sum = 0.0f;
+    if (gl_NumSubgroups <= 4) {
+        [[unroll]] for (uint i = 0; i < gl_NumSubgroups; ++i) {
+            sum += sumsh[i];
+        }
+    } else {
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            sum += sumsh[i];
+        }
+        sum = subgroupAdd(sum);
+    }
+
+    const float mean  = sum / float(n_embd);
+    const float scale = inversesqrt(mean + eps);
+
+    [[unroll]] for (uint k = 0, col = tid; k < MAX_ITERS; ++k, col += BLOCK_SIZE) {
+        if (col < n_embd) {
+            data_d_norm[d_norm_offset + row + col] = scale * yv[k] * data_w[w_offset + row + col];
+        }
+    }
+}

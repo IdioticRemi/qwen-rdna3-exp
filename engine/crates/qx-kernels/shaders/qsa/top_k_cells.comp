@@ -1,0 +1,196 @@
+// Ported verbatim from llama.cpp (MIT) rdna3-qwen4-opt: ggml/src/ggml-vulkan/vulkan-shaders/top_k_cells.comp
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+// One workgroup per row: gather the cells of the live picks and the extra cells, then sort them ascending
+// without duplicates, as the sparse index list flash attention reads directly (see ggml_top_k_cells).
+// The picks are bitonic-sorted in shared memory; the few extra cells are merged in by rank.
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+#define SORT_MAX  4096
+#define EXTRA_MAX 32
+#define NONE      0xFFFFFFFFu
+
+layout(push_constant) uniform parameter
+{
+    uint n_kv;
+    uint n_top;
+    uint n_pick;
+    uint n_blk;   // 0: a pick is a cell
+    uint n_extra;
+    uint has_score;
+    uint n_out;
+    uint sort_n;  // power of two >= n_top*max(n_blk, 1), <= SORT_MAX
+
+    uint ne1; uint ne2;
+
+    uint k_offset;
+    uint s_offset;
+    uint b_offset;
+    uint e_offset;
+    uint d_offset;
+};
+
+layout(binding = 0, std430) readonly buffer K { int data_k[]; };
+layout(binding = 1, std430) readonly buffer S { uint data_s[]; };
+layout(binding = 2, std430) readonly buffer B { int data_b[]; };
+layout(binding = 3, std430) readonly buffer E { int data_e[]; };
+layout(binding = 4, std430) writeonly buffer D { int data_d[]; };
+
+shared uint keys[SORT_MAX];
+shared uint ext[EXTRA_MAX];
+shared uint ext_keep[EXTRA_MAX];
+shared uint scan[BLOCK_SIZE];
+
+// score > -inf
+bool is_live(const uint s) {
+    return s != 0xFF800000u && (s & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+
+// first index of the sorted keys holding a value >= v
+uint lower_bound(const uint v) {
+    uint lo = 0;
+    uint hi = sort_n;
+    while (lo < hi) {
+        const uint mid = (lo + hi) >> 1;
+        if (keys[mid] < v) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+bool is_first(const uint i, const uint v) {
+    return v != NONE && (i == 0 || keys[i - 1] != v);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+
+    const uint i1 = gl_WorkGroupID.x;
+    const uint i2 = gl_WorkGroupID.y;
+    const uint i3 = gl_WorkGroupID.z;
+
+    const uint row   = i1 + ne1*(i2 + ne2*i3);
+    const uint blk   = max(n_blk, 1u);
+    const uint n_in  = n_top*blk;
+    const uint d_row = d_offset + row*n_out;
+
+    for (uint i = tid; i < sort_n; i += BLOCK_SIZE) {
+        uint c = NONE;
+        if (i < n_in) {
+            const uint j = i / blk;
+            const int  p = data_k[k_offset + row*n_top + j];
+            if (p >= 0 && uint(p) < n_pick && (has_score == 0 || is_live(data_s[s_offset + row*n_pick + uint(p)]))) {
+                const int cc = n_blk == 0 ? p : data_b[b_offset + uint(p)*n_blk + (i - j*blk)];
+                c = cc >= 0 && uint(cc) < n_kv ? uint(cc) : NONE;
+            }
+        }
+        keys[i] = c;
+    }
+    if (tid < n_extra) {
+        const int e = data_e[e_offset + row*n_extra + tid];
+        ext[tid] = e >= 0 && uint(e) < n_kv ? uint(e) : NONE;
+    }
+    barrier();
+
+    // bitonic sort, ascending; NONE sorts last
+    for (uint size = 2; size <= sort_n; size <<= 1) {
+        for (uint stride = size >> 1; stride > 0; stride >>= 1) {
+            for (uint t = tid; t < sort_n / 2; t += BLOCK_SIZE) {
+                const uint lo = 2*t - (t & (stride - 1));
+                const uint hi = lo + stride;
+                const uint a  = keys[lo];
+                const uint b  = keys[hi];
+                if ((a > b) == ((lo & size) == 0)) {
+                    keys[lo] = b;
+                    keys[hi] = a;
+                }
+            }
+            barrier();
+        }
+    }
+
+    // each invocation owns a contiguous chunk of the sorted keys
+    const uint chunk = max(sort_n / BLOCK_SIZE, 1u);
+    const uint c0    = min(tid*chunk, sort_n);
+    const uint c1    = min(c0 + chunk, sort_n);
+
+    uint cnt = 0;
+    for (uint i = c0; i < c1; ++i) {
+        cnt += is_first(i, keys[i]) ? 1u : 0u;
+    }
+
+    // an extra cell is kept unless a pick or an earlier extra already holds it
+    if (tid < n_extra) {
+        const uint e  = ext[tid];
+        const uint lb = e != NONE ? lower_bound(e) : sort_n;
+        bool keep = e != NONE && (lb == sort_n || keys[lb] != e);
+        for (uint j = 0; j < tid; ++j) {
+            keep = keep && ext[j] != e;
+        }
+        ext_keep[tid] = keep ? 1u : 0u;
+    }
+
+    // inclusive scan of the unique pick counts
+    scan[tid] = cnt;
+    barrier();
+    for (uint off = 1; off < BLOCK_SIZE; off <<= 1) {
+        const uint add = tid >= off ? scan[tid - off] : 0u;
+        barrier();
+        scan[tid] += add;
+        barrier();
+    }
+
+    const uint n_uniq = scan[BLOCK_SIZE - 1];
+
+    uint n_ext = 0;
+    for (uint j = 0; j < n_extra; ++j) {
+        n_ext += ext_keep[j];
+    }
+
+    // a pick goes after the unique picks and the kept extras below it
+    uint pos = scan[tid] - cnt;
+    for (uint i = c0; i < c1; ++i) {
+        const uint v = keys[i];
+        if (is_first(i, v)) {
+            uint dst = pos++;
+            for (uint j = 0; j < n_extra; ++j) {
+                dst += ext_keep[j] != 0 && ext[j] < v ? 1u : 0u;
+            }
+            if (dst < n_out) {
+                data_d[d_row + dst] = int(v);
+            }
+        }
+    }
+
+    if (tid < n_extra && ext_keep[tid] != 0) {
+        const uint e  = ext[tid];
+        const uint lb = lower_bound(e);
+        // unique picks below e: the scan up to the chunk of lb, then that chunk up to lb
+        uint dst = n_uniq;
+        if (lb < sort_n) {
+            const uint owner = lb / chunk;
+            dst = owner == 0 ? 0u : scan[owner - 1];
+            for (uint i = owner*chunk; i < lb; ++i) {
+                dst += is_first(i, keys[i]) ? 1u : 0u;
+            }
+        }
+        for (uint j = 0; j < n_extra; ++j) {
+            dst += ext_keep[j] != 0 && ext[j] < e ? 1u : 0u;
+        }
+        if (dst < n_out) {
+            data_d[d_row + dst] = int(e);
+        }
+    }
+
+    for (uint i = n_uniq + n_ext + tid; i < n_out; i += BLOCK_SIZE) {
+        data_d[d_row + i] = -1;
+    }
+}

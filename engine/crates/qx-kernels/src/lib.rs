@@ -31,7 +31,18 @@ mod tests {
 
     #[test]
     fn generated_interfaces_match_the_shipped_spirv() {
-        assert_eq!(ALL.len(), 2);
+        // `ALL` grows with every workstream manifest: check it is consistent, not its size.
+        let mut names: Vec<&str> = ALL.iter().map(|m| m.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), ALL.len(), "duplicate kernel names in ALL");
+        for name in ["vec_add", "coopmat_gemm_f16"] {
+            assert!(names.contains(&name), "{name} missing from ALL");
+        }
+        for meta in ALL {
+            assert_eq!(meta.spirv[0], 0x0723_0203, "{}", meta.name);
+            assert_eq!(meta.entry_point, "main", "{}", meta.name);
+        }
         assert_eq!(vec_add::spec::BLOCK_SIZE, 0);
         assert_eq!(coopmat_gemm_f16::spec::SUBGROUP_SIZE, 0);
         assert_eq!(
