@@ -102,6 +102,11 @@ Both launchers (`scripts/start_qwen4_tailnet.cmd` and `scripts/start_qwen4_serve
 .\scripts\start_qwen4_tailnet.cmd -Dmtp
 .\scripts\start_qwen4_tailnet.cmd -Dmtp -DmtpDraftMax 7
 
+# Toggle ON UkisAI Swift-Qwen4-35B-A3B (IQ4_XS + Swift Q8_0 PLE; -50.5% think tokens, 1.83x faster wall-clock @ high)
+.\scripts\start_qwen4_tailnet.cmd -Swift -Profile balanced -MtpDraftMax 3 -GpuTokenEmbd
+.\scripts\start_qwen4_swift_work.cmd                                 # 512K Q8_0/Q8_0, -np 2, Fast MTP-3 (20.3 GiB, 217 t/s agg)
+.\scripts\start_qwen4_swift_work.cmd -ReasoningEffort xhigh          # Optional xhigh eval effort
+
 # Toggle ON Loop4-HC v3.0 (Depth-AttnRes + Prompt-Split: 2,451 pp / 81.0 tg, 19.5 GiB)
 .\scripts\start_qwen4_tailnet.cmd -LoopV3 -LoopDecodeOnly
 
@@ -168,7 +173,8 @@ On Windows with the local portable `llvm-mingw` + Ninja + Vulkan SDK toolchain (
 | Script | Purpose |
 |---|---|
 | `scripts/start_qwen4_work.{cmd,ps1}` | One-click unattended work launcher: `512K` shared `--kv-unified`, full `Q8_0/Q8_0` KV + compact `Q8_0` indexer (`0028`), GPU `token_embd`, `-np 2`, `-b 512`, `Loop4-HC v3.0 T=3` + Fast `MTP-3*`, `ncmoe=0` (`~20.7 GiB` VRAM, **`159.1` 2s / `117.2` 1s `t=1`**) |
-| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Primary Tailnet/Headscale `llama-server` launcher (`auto/safe/balanced/256k/256k-q8/512k/1m/agents/agents-512k`, `-Parallel`, `-Dmtp`, `-GpuTokenEmbd`, `-LoopV3 -LoopDecodeOnly`, `-Loop`, live WDDM check, `.api-key.txt`, auto `Q8_0` PLE) |
+| `scripts/start_qwen4_swift_work.{cmd,ps1}` | One-click Tailnet work launcher for **`ukisai/Swift-Qwen4-35B-A3B`** (`IQ4_XS` + Swift `Q8_0` PLE, `effort=high` default): `512K` shared `Q8_0/Q8_0` KV + compact `Q8_0` indexer, GPU `token_embd`, `-np 2`, Fast `MTP-3`, `ncmoe=0` (`20.31 GiB` VRAM, **`217.1 t/s` agg 2-stream**, **`-50.5%` think tokens / `1.83×` wall-clock speedup** vs Base) |
+| `scripts/start_qwen4_tailnet.{cmd,ps1}` | Primary Tailnet/Headscale `llama-server` launcher (`auto/safe/balanced/256k/256k-q8/512k/1m/agents/agents-512k`, `-Swift`, `-ReasoningEffort`, `-Parallel`, `-Dmtp`, `-GpuTokenEmbd`, `-LoopV3 -LoopDecodeOnly`, `-Loop`, live WDDM check, `.api-key.txt`, auto `Q8_0` PLE) |
 | `scripts/start_qwen4_tailnet_loop.cmd` | One-click Tailnet launcher with Looped-Qwen4 `T=3` enabled (`-Loop`; accepts `-LoopDepth 2`, `-LoopCd 0.15`, `-Parallel ...`, `-Profile ...`) |
 | `scripts/start_qwen4_server.{cmd,ps1}` | Localhost (`127.0.0.1`) equivalent (`start_qwen4_server_loop.cmd` toggles `-Loop` on) |
 | `scripts/bench_multi_agent.py` | Live multi-stream (`-np 2`/`-np 4`) SSE throughput, ITL stall-spike, RAM-cache restore, and unified KV-overflow stress benchmark |

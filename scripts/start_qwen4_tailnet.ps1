@@ -73,6 +73,8 @@ param(
     [int]$DmtpDraftMax = 5,
     [switch]$DFlash2,
     [int]$DFlashDraftMax = 3,
+    [switch]$Swift,
+    [string]$ReasoningEffort = "",
     [switch]$NoQ8Ple,
     [switch]$NoThinking,
     [switch]$DryRun,
@@ -83,14 +85,24 @@ $ErrorActionPreference = "Stop"
 
 $ProjRoot  = Split-Path -Parent $PSScriptRoot
 $ServerExe = Join-Path $ProjRoot "llama.cpp\build\bin\llama-server.exe"
-$ModelPath = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
-$DefaultQ8Ple   = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\engram\Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+if ($Swift) {
+    $ModelPath    = Join-Path $ProjRoot "models\Swift-Qwen4-35B-A3B-GGUF\IQ4_XS\Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf"
+    $DefaultQ8Ple = Join-Path $ProjRoot "models\Swift-Qwen4-35B-A3B-GGUF\engram\Swift-Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+    $ModelLabel   = "Swift-Qwen4-35B-A3B (UkisAI IQ4_XS, custom RDNA 3 Vulkan)"
+} else {
+    $ModelPath    = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+    $DefaultQ8Ple = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\engram\Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+    $ModelLabel   = "Qwen4-35B-A3B (UD-IQ4_XS, custom RDNA 3 Vulkan)"
+}
 $DefaultDmtp    = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\dmtp\dmtp-Qwen4-35B-A3B-BF16.gguf"
 $DefaultDFlash2 = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\dflash2\dflash2-Qwen4-35B-A3B-Q8_0.gguf"
 $DefaultLoopDir = Join-Path $ProjRoot "models\Qwen4-35B-A3B-GGUF\loop"
 
 if (-not (Test-Path $ServerExe)) { throw "llama-server.exe not found at $ServerExe" }
 if (-not (Test-Path $ModelPath)) { throw "Model not found at $ModelPath" }
+if ($Swift -and ($Loop -or $LoopV3 -or $LoopFile)) {
+    Write-Host "  WARNING: -Swift combined with Loop4-HC sidecar (trained on base Qwen4 weights); verify quality." -ForegroundColor Yellow
+}
 
 # 1. Resolve Tailscale CLI, IPv4, and MagicDNS hostname
 $TsCmd = Get-Command tailscale -ErrorAction SilentlyContinue
@@ -472,6 +484,10 @@ if ($NoThinking) {
     $ArgsList += @("--temp", "0.7", "--top-p", "0.80", "--top-k", "20", "--min-p", "0.0", "--presence-penalty", "1.5", "--repeat-penalty", "1.0")
 } else {
     $ArgsList += @("--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--presence-penalty", "0.0", "--repeat-penalty", "1.0")
+    $FinalEffort = if ($ReasoningEffort) { $ReasoningEffort } elseif ($Swift) { "high" } else { "" }
+    if ($FinalEffort) {
+        $ArgsList += @("--reasoning-effort", $FinalEffort)
+    }
 }
 
 if ($ExtraArgs) {
@@ -489,7 +505,7 @@ $LoopLabel = if ($ActiveLoop) {
 } else { "Off (T=1)" }
 
 Write-Host ""
-Write-Host "Qwen4-35B-A3B (UD-IQ4_XS, custom RDNA 3 Vulkan) — Tailnet Server" -ForegroundColor Cyan
+Write-Host "$ModelLabel — Tailnet Server" -ForegroundColor Cyan
 Write-Host "  Bind Address : ${TailnetIp}:${Port} (tailnet-only)"
 if ($MagicDns) {
     Write-Host "  OpenAI Base  : http://${MagicDns}:${Port}/v1" -ForegroundColor Green
