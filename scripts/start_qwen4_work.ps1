@@ -3,10 +3,10 @@
 One-click Tailnet launcher for unattended remote work sessions:
 512K shared unified KV (full Q8_0/Q8_0 K/V in DDR5 via --qsa-kv-host + full Q8_0 compact indexer via Patch 0028),
 GPU token_embd.weight (-GpuTokenEmbd), 2 concurrent streams (-Parallel 2, -BatchSize 512),
-Loop4-HC v3.0 T=3 (-LoopV3), lossless Built-in Fast MTP-3 (-MtpDraftMax 3, Patch 0026),
+Loop4-HC v3.0 T=3 (-LoopV3), lossless Built-in One-Sync MTP-3 (-MtpDraftMax 3, Patches 0026 + 0031 + 0032),
 100% GPU (ncmoe=0, ~20.7 GiB VRAM — spill-free even on a non-rebooted desktop!), Q8_0 Engram PLE in DDR5.
-Measured: 117.2 t/s (1-stream t=1.0, +52%), 158.7 t/s (1-stream edit, +111%),
-          159.1 t/s agg (2-stream t=1.0, +45%), 164.6 t/s agg (2-stream mix, +63%), 116.6 t/s @ 53K (+75%).
+Measured (Patches 0031+0032): 126.1 t/s (1-stream t=1.0), 167.1 t/s (1-stream edit),
+          159.6 t/s agg (2-stream t=1.0), 160.7 t/s agg (2-stream mix), 129.2 t/s @ 53K needle.
 
 .EXAMPLE
 .\scripts\start_qwen4_work.cmd

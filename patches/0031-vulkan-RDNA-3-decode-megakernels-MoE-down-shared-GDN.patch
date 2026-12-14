@@ -1,0 +1,1982 @@
+From 9bb02e5686b96add506127e0abc490da9ebf439b Mon Sep 17 00:00:00 2001
+From: zefoks <github.sandpit974@passmail.com>
+Date: Mon, 14 Dec 2026 00:24:46 +0100
+Subject: [PATCH] vulkan: RDNA 3 decode megakernels (MoE down+shared, GDN
+ mega-step, QSA Q/K/V prep)
+
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   22 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   61 +-
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 1014 ++++++++++++++++-
+ .../vulkan-shaders/gdn_mega_step.comp         |  233 ++++
+ .../vulkan-shaders/moe_down_shared_fuse.comp  |  176 +++
+ .../vulkan-shaders/qsa_qkv_prep.comp          |  224 ++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |    7 +
+ 7 files changed, 1723 insertions(+), 14 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/gdn_mega_step.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/moe_down_shared_fuse.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/qsa_qkv_prep.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 3f83671..b2a9e7f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -1348,6 +1348,28 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context *
+     GGML_UNUSED(src3);
+ }
+ 
++struct vk_op_moe_down_shared_fuse_push_constants {
++    uint32_t m_rows;
++    uint32_t n_experts;
++    uint32_t cur_k_vec4;
++};
++
++struct vk_op_gdn_mega_step_push_constants {
++    float q_eps;
++    float q_scale;
++    float k_eps;
++    float k_scale;
++    float norm_eps;
++};
++
++struct vk_op_qsa_qkv_prep_push_constants {
++    uint32_t capacity;
++    float eps;
++    float theta_scale;
++    float freq_scale;
++    uint32_t flags;
++};
++
+ static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
+         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
+         float eps, uint32_t num_partials) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 481db3a..1140a0f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1157,6 +1157,12 @@ struct vk_device_struct {
+     vk_pipeline pipeline_mul_mat_vec_topk_moe_f32;
+     vk_pipeline pipeline_mul_mat_vec_topk_moe_f32_n28;
+ 
++    // RDNA 3 N=1 decode fusions (Patch 0031)
++    vk_pipeline pipeline_moe_down_shared_fuse;
++    vk_pipeline pipeline_gdn_mega_step;
++    // [is_q4_0][is_mirror]
++    vk_pipeline pipeline_qsa_qkv_prep[2][2];
++
+     std::vector<vk_pipeline_ref> all_pipelines;
+ 
+     vk::Fence fence;
+@@ -1467,6 +1473,51 @@ struct vk_gdn_pre_fusion {
+     float q_scale {}, k_scale {};
+ };
+ 
++struct vk_moe_down_shared_fusion {
++    const ggml_tensor * add {};
++    const ggml_tensor * w_routed {};
++    const ggml_tensor * x_routed {};
++    const ggml_tensor * ids {};
++    const ggml_tensor * route_w {};
++    const ggml_tensor * w_shared {};
++    const ggml_tensor * x_shared {};
++    const ggml_tensor * sh_gate_w {};
++    const ggml_tensor * cur_x {};
++};
++
++struct vk_gdn_mega_fusion {
++    const ggml_tensor * out_norm {};
++    const ggml_tensor * qkv {};
++    const ggml_tensor * conv_w {};
++    const ggml_tensor * conv_state {};
++    const ggml_tensor * beta {};
++    const ggml_tensor * alpha {};
++    const ggml_tensor * dt {};
++    const ggml_tensor * a {};
++    const ggml_tensor * gamma {};
++    const ggml_tensor * z {};
++    const ggml_tensor * state {};
++    float q_eps {}, q_scale {}, k_eps {}, k_scale {}, norm_eps {};
++};
++
++struct vk_qsa_qkv_prep_fusion {
++    const ggml_tensor * anchor {};
++    const ggml_tensor * q_full {};
++    const ggml_tensor * k_proj {};
++    const ggml_tensor * v_proj {};
++    const ggml_tensor * q_norm {};
++    const ggml_tensor * k_norm {};
++    const ggml_tensor * pos {};
++    const ggml_tensor * k_row_id {};
++    const ggml_tensor * v_row_id {};
++    const ggml_tensor * q_rot {};
++    const ggml_tensor * k_cache {};
++    const ggml_tensor * v_cache {};
++    const ggml_tensor * gate_out {};
++    float eps {}, theta_scale {}, freq_scale {};
++    bool is_q4_0 {};
++};
++
+ struct ggml_backend_vk_context {
+     std::string name;
+ 
+@@ -1483,6 +1534,9 @@ struct ggml_backend_vk_context {
+     // logits + ticket counter of the fused router TopK, see mul_mat_vec_topk_moe_f32.comp
+     vk_buffer topk_moe_scratch;
+     bool topk_moe_scratch_need_sync {};
++    // attn[4096] + done_v[32] + done_qk[16] scratch for gdn_mega_step.comp
++    vk_buffer gdn_mega_scratch;
++    bool gdn_mega_scratch_need_sync {};
+     std::vector<std::shared_ptr<vk_qsa_mirror>> qsa_mirrors;
+     vk_buffer qsa_mirror_scratch;
+     const char * qsa_mirror_profile_name {};
+@@ -1514,7 +1568,8 @@ struct ggml_backend_vk_context {
+     std::vector<vk_hazard_range> unsynced_nodes_read;
+     // node indices per op, collected once per graph for the elision passes
+     std::vector<int> elide_cand_li, elide_cand_gdn, elide_cand_rms_norm, elide_cand_hc_pre,
+-                     elide_cand_mul_mat, elide_cand_glu, elide_cand_add, elide_cand_soft_max;
++                     elide_cand_mul_mat, elide_cand_glu, elide_cand_add, elide_cand_soft_max,
++                     elide_cand_set_rows;
+     // Track which prealloc buffers have pending reads that need to be synchronized.
+     // These are checked before writing to the buffer (and call ggml_vk_sync_buffers if set),
+     // and set to true after the buffer contents are consumed.
+@@ -1561,6 +1616,10 @@ struct ggml_backend_vk_context {
+     std::vector<std::pair<const ggml_tensor *, const ggml_tensor *>> gdn_state_cpy;
+     // GATED_DELTA_NET nodes that run the elided producers of some of their inputs
+     std::vector<vk_gdn_pre_fusion> gdn_pre_fusion;
++    // RDNA 3 N=1 decode fusions (Patch 0031)
++    std::vector<vk_moe_down_shared_fusion> moe_down_shared_fusions;
++    std::vector<vk_gdn_mega_fusion> gdn_mega_fusions;
++    std::vector<vk_qsa_qkv_prep_fusion> qsa_qkv_prep_fusions;
+     // per node index: x of an elided producer the node reads instead,
+     // sigmoid(x) for an RMS_NORM fused as rms_norm(a)*w*sigmoid(x), silu(x) for the src1 of a Q6_K MUL_MAT
+     std::vector<const ggml_tensor *> node_fused_src;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index bc10865..b943d01 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1217,6 +1217,7 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
+         ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
+         if (!transfer_queue) {
+             ctx->topk_moe_scratch_need_sync = false;
++            ctx->gdn_mega_scratch_need_sync = false;
+         }
+     }
+ 
+@@ -5088,6 +5089,43 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         }
+     }
+ 
++    auto env_default_on = [](const char * name) {
++        const char * v = getenv(name);
++        return !v || strcmp(v, "0") != 0;
++    };
++    if (device->architecture == AMD_RDNA3 && device->fp16 && device->subgroup_arithmetic &&
++        device->subgroup_require_full_support) {
++        if (device->subgroup_size_control && device->subgroup_min_size <= 32 &&
++            env_default_on("GGML_VK_RDNA3_MOE_DOWN_FUSE")) {
++            ggml_vk_create_pipeline(device, device->pipeline_moe_down_shared_fuse, "moe_down_shared_fuse",
++                                    moe_down_shared_fuse_len, moe_down_shared_fuse_data, "main", 9,
++                                    sizeof(vk_op_moe_down_shared_fuse_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
++        }
++        if (device->subgroup_size == 64 && device->subgroup_clustered && device->subgroup_ballot &&
++            device->vulkan_memory_model && env_default_on("GGML_VK_RDNA3_GDN_MEGA")) {
++            ggml_vk_create_pipeline(device, device->pipeline_gdn_mega_step, "gdn_mega_step",
++                                    gdn_mega_step_len, gdn_mega_step_data, "main", 12,
++                                    sizeof(vk_op_gdn_mega_step_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
++        }
++        if (device->subgroup_size == 64 && device->subgroup_clustered && device->subgroup_shuffle &&
++            device->subgroup_ballot && env_default_on("GGML_VK_RDNA3_QSA_QKV_PREP")) {
++            ggml_vk_create_pipeline(device, device->pipeline_qsa_qkv_prep[0][0], "qsa_qkv_prep_q8_0",
++                                    qsa_qkv_prep_q8_0_len, qsa_qkv_prep_q8_0_data, "main", 12,
++                                    sizeof(vk_op_qsa_qkv_prep_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
++            ggml_vk_create_pipeline(device, device->pipeline_qsa_qkv_prep[1][0], "qsa_qkv_prep_q4_0",
++                                    qsa_qkv_prep_q4_0_len, qsa_qkv_prep_q4_0_data, "main", 12,
++                                    sizeof(vk_op_qsa_qkv_prep_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
++            if (ggml_vk_qsa_mirror_enabled(device)) {
++                ggml_vk_create_pipeline(device, device->pipeline_qsa_qkv_prep[0][1], "qsa_qkv_prep_q8_0_mirror",
++                                        qsa_qkv_prep_q8_0_mirror_len, qsa_qkv_prep_q8_0_mirror_data, "main", 12,
++                                        sizeof(vk_op_qsa_qkv_prep_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
++                ggml_vk_create_pipeline(device, device->pipeline_qsa_qkv_prep[1][1], "qsa_qkv_prep_q4_0_mirror",
++                                        qsa_qkv_prep_q4_0_mirror_len, qsa_qkv_prep_q4_0_mirror_data, "main", 12,
++                                        sizeof(vk_op_qsa_qkv_prep_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
++            }
++        }
++    }
++
+     // Drop compile_mutex so other threads can walk while we compile.
+     compile_lock.unlock();
+ 
+@@ -8377,6 +8415,158 @@ static void ggml_vk_sigmoid_dot_mul_add(ggml_backend_vk_context * ctx, vk_contex
+                               pc, { ne4, n, 1 });
+ }
+ 
++static const vk_moe_down_shared_fusion * ggml_vk_moe_down_shared_fusion(const ggml_backend_vk_context * ctx, const ggml_tensor * add) {
++    for (const auto & f : ctx->moe_down_shared_fusions) {
++        if (f.add == add) {
++            return &f;
++        }
++    }
++    return nullptr;
++}
++
++static const vk_gdn_mega_fusion * ggml_vk_gdn_mega_fusion(const ggml_backend_vk_context * ctx, const ggml_tensor * out_norm) {
++    for (const auto & f : ctx->gdn_mega_fusions) {
++        if (f.out_norm == out_norm) {
++            return &f;
++        }
++    }
++    return nullptr;
++}
++
++static const vk_qsa_qkv_prep_fusion * ggml_vk_qsa_qkv_prep_fusion(const ggml_backend_vk_context * ctx, const ggml_tensor * anchor) {
++    for (const auto & f : ctx->qsa_qkv_prep_fusions) {
++        if (f.anchor == anchor) {
++            return &f;
++        }
++    }
++    return nullptr;
++}
++
++static void ggml_vk_moe_down_shared_fuse(ggml_backend_vk_context * ctx, vk_context & subctx, const vk_moe_down_shared_fusion & f) {
++    vk_pipeline pipeline = ctx->device->pipeline_moe_down_shared_fuse;
++    GGML_ASSERT(pipeline);
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    const uint32_t m_rows = (uint32_t)f.add->ne[0];
++    const vk_op_moe_down_shared_fuse_push_constants pc = {
++        m_rows,
++        (uint32_t)f.w_routed->ne[2],
++        (uint32_t)(f.cur_x->ne[0] / 4),
++    };
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++                              { ggml_vk_tensor_subbuffer(ctx, f.w_routed),
++                                ggml_vk_tensor_subbuffer(ctx, f.x_routed),
++                                ggml_vk_tensor_subbuffer(ctx, f.ids),
++                                ggml_vk_tensor_subbuffer(ctx, f.route_w),
++                                ggml_vk_tensor_subbuffer(ctx, f.w_shared),
++                                ggml_vk_tensor_subbuffer(ctx, f.x_shared),
++                                ggml_vk_tensor_subbuffer(ctx, f.sh_gate_w),
++                                ggml_vk_tensor_subbuffer(ctx, f.cur_x),
++                                ggml_vk_tensor_subbuffer(ctx, f.add) },
++                              pc, { CEIL_DIV(m_rows, 2u), 1, 1 });
++}
++
++static void ggml_vk_gdn_mega_step(ggml_backend_vk_context * ctx, vk_context & subctx, const vk_gdn_mega_fusion & f) {
++    vk_pipeline pipeline = ctx->device->pipeline_gdn_mega_step;
++    GGML_ASSERT(pipeline);
++    if (!ctx->gdn_mega_scratch) {
++        // attn[32 * 128] + done_v[32] + done_qk[16], zero-initialized once and self-resetting
++        constexpr size_t scratch_bytes = (32u * 128u + 32u + 16u) * sizeof(uint32_t);
++        ctx->gdn_mega_scratch = ggml_vk_create_buffer_device(ctx->device, scratch_bytes);
++        subctx->s->buffer->buf.fillBuffer(ctx->gdn_mega_scratch->buffer, 0, scratch_bytes, 0);
++        ggml_vk_sync_buffers(ctx, subctx);
++    }
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    const vk_op_gdn_mega_step_push_constants pc = {
++        f.q_eps, f.q_scale, f.k_eps, f.k_scale, f.norm_eps,
++    };
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++                              { ggml_vk_tensor_subbuffer(ctx, f.qkv),
++                                ggml_vk_tensor_subbuffer(ctx, f.conv_w),
++                                ggml_vk_tensor_subbuffer(ctx, f.conv_state),
++                                ggml_vk_tensor_subbuffer(ctx, f.beta),
++                                ggml_vk_tensor_subbuffer(ctx, f.alpha),
++                                ggml_vk_tensor_subbuffer(ctx, f.dt),
++                                ggml_vk_tensor_subbuffer(ctx, f.a),
++                                ggml_vk_tensor_subbuffer(ctx, f.gamma),
++                                ggml_vk_tensor_subbuffer(ctx, f.z),
++                                ggml_vk_tensor_subbuffer(ctx, f.state),
++                                vk_subbuffer{ ctx->gdn_mega_scratch, 0, ctx->gdn_mega_scratch->size },
++                                ggml_vk_tensor_subbuffer(ctx, f.out_norm) },
++                              pc, { 32, 1, 16 });
++    ctx->gdn_mega_scratch_need_sync = true;
++}
++
++static vk_subbuffer ggml_vk_qsa_mirror_tags(const vk_qsa_mirror & mirror);
++
++static void ggml_vk_qsa_qkv_prep(ggml_backend_vk_context * ctx, vk_context & subctx, const vk_qsa_qkv_prep_fusion & f) {
++    const int q4_idx = f.is_q4_0 ? 1 : 0;
++    const auto & k_buf = static_cast<ggml_backend_vk_buffer_context *>(f.k_cache->buffer->context)->dev_buffer;
++    const auto & v_buf = static_cast<ggml_backend_vk_buffer_context *>(f.v_cache->buffer->context)->dev_buffer;
++    std::shared_ptr<vk_qsa_mirror> k_mirror, v_mirror;
++    if (k_buf->sysmem) {
++        const bool small = ctx->device->pipeline_qsa_qkv_prep[q4_idx][1] != nullptr;
++        k_mirror = ggml_vk_qsa_mirror_write(*k_buf, vk_tensor_offset(f.k_cache) + f.k_cache->view_offs,
++                                            ggml_nbytes(f.k_cache), small ? ctx : nullptr);
++    }
++    if (v_buf->sysmem) {
++        const bool small = ctx->device->pipeline_qsa_qkv_prep[q4_idx][1] != nullptr;
++        v_mirror = ggml_vk_qsa_mirror_write(*v_buf, vk_tensor_offset(f.v_cache) + f.v_cache->view_offs,
++                                            ggml_nbytes(f.v_cache), small ? ctx : nullptr);
++    }
++    const bool use_mirror = (k_mirror || v_mirror) && ctx->device->pipeline_qsa_qkv_prep[q4_idx][1] != nullptr;
++    vk_pipeline pipeline = ctx->device->pipeline_qsa_qkv_prep[q4_idx][use_mirror ? 1 : 0];
++    GGML_ASSERT(pipeline);
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    uint32_t flags = 0u;
++    if (f.gate_out != nullptr) { flags |= 1u; }
++    if (use_mirror && k_mirror) { flags |= 2u; }
++    if (use_mirror && v_mirror) { flags |= 4u; }
++
++    const vk_op_qsa_qkv_prep_push_constants pc = {
++        (uint32_t)f.k_cache->ne[1],
++        f.eps,
++        f.theta_scale,
++        f.freq_scale,
++        flags,
++    };
++
++    const vk_subbuffer gate_sub = f.gate_out ? ggml_vk_tensor_subbuffer(ctx, f.gate_out) : ggml_vk_tensor_subbuffer(ctx, f.q_rot);
++    if (use_mirror) {
++        GGML_ASSERT(!k_mirror || !v_mirror || k_mirror.get() == v_mirror.get());
++        const vk_subbuffer tags = k_mirror ? ggml_vk_qsa_mirror_tags(*k_mirror) : ggml_vk_qsa_mirror_tags(*v_mirror);
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++                                  { ggml_vk_tensor_subbuffer(ctx, f.q_full),
++                                    ggml_vk_tensor_subbuffer(ctx, f.k_proj),
++                                    ggml_vk_tensor_subbuffer(ctx, f.v_proj),
++                                    ggml_vk_tensor_subbuffer(ctx, f.q_norm),
++                                    ggml_vk_tensor_subbuffer(ctx, f.k_norm),
++                                    ggml_vk_tensor_subbuffer(ctx, f.pos),
++                                    ggml_vk_tensor_subbuffer(ctx, f.k_row_id),
++                                    ggml_vk_tensor_subbuffer(ctx, f.v_row_id),
++                                    ggml_vk_tensor_subbuffer(ctx, f.q_rot),
++                                    ggml_vk_tensor_subbuffer(ctx, f.k_cache),
++                                    ggml_vk_tensor_subbuffer(ctx, f.v_cache),
++                                    tags },
++                                  pc, { 20, 1, 1 });
++    } else {
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++                                  { ggml_vk_tensor_subbuffer(ctx, f.q_full),
++                                    ggml_vk_tensor_subbuffer(ctx, f.k_proj),
++                                    ggml_vk_tensor_subbuffer(ctx, f.v_proj),
++                                    ggml_vk_tensor_subbuffer(ctx, f.q_norm),
++                                    ggml_vk_tensor_subbuffer(ctx, f.k_norm),
++                                    ggml_vk_tensor_subbuffer(ctx, f.pos),
++                                    ggml_vk_tensor_subbuffer(ctx, f.k_row_id),
++                                    ggml_vk_tensor_subbuffer(ctx, f.v_row_id),
++                                    ggml_vk_tensor_subbuffer(ctx, f.q_rot),
++                                    ggml_vk_tensor_subbuffer(ctx, f.k_cache),
++                                    ggml_vk_tensor_subbuffer(ctx, f.v_cache),
++                                    gate_sub },
++                                  pc, { 20, 1, 1 });
++    }
++}
++
+ template<bool prefetch_gate>
+ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, bool swap_inputs = false) {
+     ggml_tensor * dst = cgraph->nodes[node_idx];
+@@ -15417,7 +15607,13 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
+         // outside of this logic. When a node uses one of the prealloc buffers for something like
+         // dequantization or split_k, additional synchronization is needed between those passes.
+         // A fused router TopK reuses the scratch logits and ticket counter of the previous one.
+-        bool need_sync = node->op == GGML_OP_SOFT_MAX && delayed_inputs[0] && ctx->topk_moe_scratch_need_sync;
++        const vk_moe_down_shared_fusion * moe_down_fuse = node->op == GGML_OP_ADD ? ggml_vk_moe_down_shared_fusion(ctx, node) : nullptr;
++        const vk_gdn_mega_fusion * gdn_mega_fuse = node->op == GGML_OP_MUL ? ggml_vk_gdn_mega_fusion(ctx, node) : nullptr;
++        const vk_qsa_qkv_prep_fusion * qsa_prep_fuse = node->op == GGML_OP_SET_ROWS ? ggml_vk_qsa_qkv_prep_fusion(ctx, node) : nullptr;
++        const bool rdna3_custom_fuse = moe_down_fuse || gdn_mega_fuse || qsa_prep_fuse;
++
++        bool need_sync = (node->op == GGML_OP_SOFT_MAX && delayed_inputs[0] && ctx->topk_moe_scratch_need_sync) ||
++                         (gdn_mega_fuse && ctx->gdn_mega_scratch_need_sync);
+ 
+         // Check whether "node" requires synchronization. The node requires synchronization if it
+         // overlaps in memory with another unsynchronized node and at least one of them is a write.
+@@ -15448,7 +15644,46 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
+ 
+         // For all fused ops, check if the destination node or any of the source
+         // nodes require synchronization.
+-        for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1 && !need_sync; ++i) {
++        if (rdna3_custom_fuse) {
++            auto check_read = [&](const ggml_tensor * t) {
++                if (!need_sync && t && overlaps_unsynced(t, ctx->unsynced_nodes_written)) {
++                    need_sync = true;
++                }
++            };
++            auto check_write = [&](const ggml_tensor * t) {
++                if (!need_sync && t && (overlaps_unsynced(t, ctx->unsynced_nodes_read) || overlaps_unsynced(t, ctx->unsynced_nodes_written))) {
++                    need_sync = true;
++                }
++            };
++            if (moe_down_fuse) {
++                check_write(moe_down_fuse->add);
++                for (const ggml_tensor * r : { moe_down_fuse->w_routed, moe_down_fuse->x_routed, moe_down_fuse->ids,
++                                               moe_down_fuse->route_w, moe_down_fuse->w_shared, moe_down_fuse->x_shared,
++                                               moe_down_fuse->sh_gate_w, moe_down_fuse->cur_x }) {
++                    check_read(r);
++                }
++            } else if (gdn_mega_fuse) {
++                check_write(gdn_mega_fuse->out_norm);
++                check_write(gdn_mega_fuse->conv_state);
++                check_write(gdn_mega_fuse->state);
++                for (const ggml_tensor * r : { gdn_mega_fuse->qkv, gdn_mega_fuse->conv_w, gdn_mega_fuse->conv_state,
++                                               gdn_mega_fuse->beta, gdn_mega_fuse->alpha, gdn_mega_fuse->dt,
++                                               gdn_mega_fuse->a, gdn_mega_fuse->gamma, gdn_mega_fuse->z, gdn_mega_fuse->state }) {
++                    check_read(r);
++                }
++            } else if (qsa_prep_fuse) {
++                check_write(qsa_prep_fuse->q_rot);
++                check_write(qsa_prep_fuse->k_cache);
++                check_write(qsa_prep_fuse->v_cache);
++                check_write(qsa_prep_fuse->gate_out);
++                for (const ggml_tensor * r : { qsa_prep_fuse->q_full, qsa_prep_fuse->k_proj, qsa_prep_fuse->v_proj,
++                                               qsa_prep_fuse->q_norm, qsa_prep_fuse->k_norm, qsa_prep_fuse->pos,
++                                               qsa_prep_fuse->k_row_id, qsa_prep_fuse->v_row_id }) {
++                    check_read(r);
++                }
++            }
++        }
++        for (int32_t i = 0; !rdna3_custom_fuse && i < ctx->num_additional_fused_ops + 1 && !need_sync; ++i) {
+             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
+             // If the node actually writes to memory, then check if it needs to sync
+             if (ctx->fused_ops_write_mask & (1 << i)) {
+@@ -15535,7 +15770,38 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
+             }
+         }
+         // Add all fused nodes to the unsynchronized lists.
+-        for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
++        if (rdna3_custom_fuse) {
++            if (moe_down_fuse) {
++                ctx->unsynced_nodes_written.push_back(range_of(moe_down_fuse->add));
++                for (const ggml_tensor * r : { moe_down_fuse->w_routed, moe_down_fuse->x_routed, moe_down_fuse->ids,
++                                               moe_down_fuse->route_w, moe_down_fuse->w_shared, moe_down_fuse->x_shared,
++                                               moe_down_fuse->sh_gate_w, moe_down_fuse->cur_x }) {
++                    ctx->unsynced_nodes_read.push_back(range_of(r));
++                }
++            } else if (gdn_mega_fuse) {
++                ctx->unsynced_nodes_written.push_back(range_of(gdn_mega_fuse->out_norm));
++                ctx->unsynced_nodes_written.push_back(range_of(gdn_mega_fuse->conv_state));
++                ctx->unsynced_nodes_written.push_back(range_of(gdn_mega_fuse->state));
++                for (const ggml_tensor * r : { gdn_mega_fuse->qkv, gdn_mega_fuse->conv_w, gdn_mega_fuse->conv_state,
++                                               gdn_mega_fuse->beta, gdn_mega_fuse->alpha, gdn_mega_fuse->dt,
++                                               gdn_mega_fuse->a, gdn_mega_fuse->gamma, gdn_mega_fuse->z, gdn_mega_fuse->state }) {
++                    ctx->unsynced_nodes_read.push_back(range_of(r));
++                }
++            } else if (qsa_prep_fuse) {
++                ctx->unsynced_nodes_written.push_back(range_of(qsa_prep_fuse->q_rot));
++                ctx->unsynced_nodes_written.push_back(range_of(qsa_prep_fuse->k_cache));
++                ctx->unsynced_nodes_written.push_back(range_of(qsa_prep_fuse->v_cache));
++                if (qsa_prep_fuse->gate_out) {
++                    ctx->unsynced_nodes_written.push_back(range_of(qsa_prep_fuse->gate_out));
++                }
++                for (const ggml_tensor * r : { qsa_prep_fuse->q_full, qsa_prep_fuse->k_proj, qsa_prep_fuse->v_proj,
++                                               qsa_prep_fuse->q_norm, qsa_prep_fuse->k_norm, qsa_prep_fuse->pos,
++                                               qsa_prep_fuse->k_row_id, qsa_prep_fuse->v_row_id }) {
++                    ctx->unsynced_nodes_read.push_back(range_of(r));
++                }
++            }
++        }
++        for (int32_t i = 0; !rdna3_custom_fuse && i < ctx->num_additional_fused_ops + 1; ++i) {
+             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
+             // Multiple outputs could be written, e.g. in topk_moe. Add them all to the list.
+             if (ctx->fused_ops_write_mask & (1 << i)) {
+@@ -15607,7 +15873,9 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
+ 
+         break;
+     case GGML_OP_ADD:
+-        if (delayed_inputs[0] && delayed_inputs[3]) {
++        if (const vk_moe_down_shared_fusion * mf = ggml_vk_moe_down_shared_fusion(ctx, node)) {
++            ggml_vk_moe_down_shared_fuse(ctx, compute_ctx, *mf);
++        } else if (delayed_inputs[0] && delayed_inputs[3]) {
+             ggml_vk_sigmoid_dot_mul_add(ctx, compute_ctx, node, delayed_inputs);
+         } else if (delayed_inputs[0]) {
+             ggml_vk_sigmoid_mul_add(ctx, compute_ctx, node, delayed_inputs);
+@@ -15625,7 +15893,9 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
+ 
+         break;
+     case GGML_OP_MUL:
+-        if (ctx->num_additional_fused_ops) {
++        if (const vk_gdn_mega_fusion * gf = ggml_vk_gdn_mega_fusion(ctx, node)) {
++            ggml_vk_gdn_mega_step(ctx, compute_ctx, *gf);
++        } else if (ctx->num_additional_fused_ops) {
+             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
+         } else {
+             ggml_vk_mul(ctx, compute_ctx, src0, src1, node);
+@@ -15722,7 +15992,11 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
+ 
+         break;
+     case GGML_OP_SET_ROWS:
+-        ggml_vk_set_rows(ctx, compute_ctx, src0, src1, node);
++        if (const vk_qsa_qkv_prep_fusion * qf = ggml_vk_qsa_qkv_prep_fusion(ctx, node)) {
++            ggml_vk_qsa_qkv_prep(ctx, compute_ctx, *qf);
++        } else {
++            ggml_vk_set_rows(ctx, compute_ctx, src0, src1, node);
++        }
+ 
+         break;
+     case GGML_OP_SILU_BACK:
+@@ -16165,6 +16439,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
+     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
+     ggml_vk_destroy_buffer(ctx->topk_moe_scratch);
++    ggml_vk_destroy_buffer(ctx->gdn_mega_scratch);
+     ggml_vk_destroy_buffer(ctx->sync_staging);
+ 
+     ctx->prealloc_y_last_pipeline_used = nullptr;
+@@ -17836,6 +18111,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     ctx->elide_cand_glu.clear();
+     ctx->elide_cand_add.clear();
+     ctx->elide_cand_soft_max.clear();
++    ctx->elide_cand_set_rows.clear();
+ #ifdef _WIN32
+     int64_t max_quantized_matmul_cols = 0;
+ #endif
+@@ -17865,6 +18141,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 case GGML_OP_GLU:               ctx->elide_cand_glu.push_back(i);      break;
+                 case GGML_OP_ADD:               ctx->elide_cand_add.push_back(i);      break;
+                 case GGML_OP_SOFT_MAX:          ctx->elide_cand_soft_max.push_back(i); break;
++                case GGML_OP_SET_ROWS:          ctx->elide_cand_set_rows.push_back(i); break;
+                 default: break;
+             }
+         }
+@@ -17901,6 +18178,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     // Elide nodes whose only consumer can do their work: it reads the inputs of the elided nodes instead.
+     ctx->gdn_state_cpy.clear();
+     ctx->gdn_pre_fusion.clear();
++    ctx->moe_down_shared_fusions.clear();
++    ctx->gdn_mega_fusions.clear();
++    ctx->qsa_qkv_prep_fusions.clear();
+     ctx->node_elided.assign(cgraph->n_nodes, 0);
+     ctx->node_fused_src.assign(cgraph->n_nodes, nullptr);
+     ctx->node_delayed_inputs.assign(cgraph->n_nodes, {});
+@@ -18133,6 +18413,223 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             }
+         }
+ 
++        const auto & limits = ctx->device->properties.limits;
++        auto const binding_ok = [&](const ggml_tensor * t) {
++            return vk_buf(t) && get_misalign_bytes(ctx, t) == 0 &&
++                   ggml_nbytes(t) <= limits.maxStorageBufferRange && !ggml_is_empty(t);
++        };
++        auto const find_node_range = [&](const ggml_tensor * t, int lo, int hi) -> int {
++            for (int k = hi; k >= lo; --k) {
++                if (cgraph->nodes[k] == t) {
++                    return k;
++                }
++            }
++            return -1;
++        };
++        auto const strip_reshape = [](const ggml_tensor * t) -> const ggml_tensor * {
++            while (t && (t->op == GGML_OP_RESHAPE || (t->op == GGML_OP_VIEW && t->view_offs == 0))) {
++                t = t->src[0];
++            }
++            return t;
++        };
++
++        // GDN Mega-Step (N=1, S_V=128, H_K=16, H_V=32): fuses CONCAT + conv_state CPY + SSM_CONV + SILU +
++        // GDN pre-ops + GDN scan + state CPY + RMS_NORM*gamma*sigmoid(z) into one Wave64 dispatch.
++        if (ctx->device->pipeline_gdn_mega_step) {
++            for (const auto & f : ctx->gdn_pre_fusion) {
++                if ((f.flags & (GGML_VK_GDN_FUSE_Q | GGML_VK_GDN_FUSE_K | GGML_VK_GDN_FUSE_BETA | GGML_VK_GDN_FUSE_G)) !=
++                    (GGML_VK_GDN_FUSE_Q | GGML_VK_GDN_FUSE_K | GGML_VK_GDN_FUSE_BETA | GGML_VK_GDN_FUSE_G)) {
++                    continue;
++                }
++                const ggml_tensor * gdn = f.gdn;
++                if (gdn->src[6] != nullptr) { continue; }
++                const ggml_tensor * state_cpy = ggml_vk_gdn_state_cpy(ctx, gdn);
++                if (!state_cpy) { continue; }
++                const ggml_tensor * v = gdn->src[2];
++                const ggml_tensor * state = gdn->src[5];
++                if (v->ne[0] != 128 || v->ne[1] != 32 || v->ne[2] != 1 || v->ne[3] != 1 ||
++                    f.q_raw->ne[1] != 16 || f.k_raw->ne[1] != 16 ||
++                    !state || state->data != state_cpy->data || !ggml_is_contiguous(state) ||
++                    ggml_nelements(state) != 32 * 128 * 128 || !binding_ok(state)) {
++                    continue;
++                }
++                if (f.q_raw->op != GGML_OP_VIEW || f.k_raw->op != GGML_OP_VIEW || v->op != GGML_OP_VIEW ||
++                    f.q_raw->src[0] != f.k_raw->src[0] || f.q_raw->src[0] != v->src[0] ||
++                    f.q_raw->view_offs != 0 || f.k_raw->view_offs != 2048 * sizeof(float) ||
++                    v->view_offs != 4096 * sizeof(float)) {
++                    continue;
++                }
++                const ggml_tensor * conv_silu = f.q_raw->src[0];
++                if (conv_silu->op != GGML_OP_UNARY || ggml_get_unary_op(conv_silu) != GGML_UNARY_OP_SILU ||
++                    conv_silu->type != GGML_TYPE_F32 || use_count(conv_silu) != 3 ||
++                    (conv_silu->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                    continue;
++                }
++                const ggml_tensor * ssm_conv = conv_silu->src[0];
++                if (ssm_conv->op != GGML_OP_SSM_CONV || ssm_conv->type != GGML_TYPE_F32 ||
++                    use_count(ssm_conv) != 1 || (ssm_conv->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                    continue;
++                }
++                const ggml_tensor * conv_input = ssm_conv->src[0];
++                const ggml_tensor * conv_w = ssm_conv->src[1];
++                if (conv_input->op != GGML_OP_CONCAT || ggml_get_op_params_i32(conv_input, 0) != 0 ||
++                    conv_input->type != GGML_TYPE_F32 || conv_input->ne[0] != 4 || conv_input->ne[1] != 8192 ||
++                    conv_input->ne[2] != 1 || conv_input->ne[3] != 1 ||
++                    use_count(conv_input) != 2 || (conv_input->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++                    conv_w->type != GGML_TYPE_F32 || !ggml_is_contiguous(conv_w) ||
++                    conv_w->ne[0] != 4 || conv_w->ne[1] != 8192 || !binding_ok(conv_w)) {
++                    continue;
++                }
++                const ggml_tensor * conv_state = conv_input->src[0];
++                const ggml_tensor * qkv_t = conv_input->src[1];
++                if (!conv_state || conv_state->type != GGML_TYPE_F32 || !ggml_is_contiguous(conv_state) ||
++                    conv_state->ne[0] != 3 || conv_state->ne[1] != 8192 || conv_state->ne[2] != 1 ||
++                    !binding_ok(conv_state) ||
++                    !qkv_t || qkv_t->op != GGML_OP_TRANSPOSE) {
++                    continue;
++                }
++                const ggml_tensor * qkv = qkv_t->src[0];
++                if (!qkv || qkv->type != GGML_TYPE_F32 || qkv->nb[0] != sizeof(float) ||
++                    qkv->ne[0] != 8192 || qkv->ne[1] != 1 || qkv->ne[2] != 1 || !binding_ok(qkv)) {
++                    continue;
++                }
++                if (f.beta_raw->nb[1] != sizeof(float) || !binding_ok(f.beta_raw) ||
++                    f.alpha_raw->nb[0] != sizeof(float) || !binding_ok(f.alpha_raw) ||
++                    !binding_ok(f.ssm_dt) || !binding_ok(f.ssm_a)) {
++                    continue;
++                }
++                // Locate gdn index and pre-nodes
++                int idx_gdn = -1;
++                for (int cand : ctx->elide_cand_gdn) {
++                    if (cand < last_node && cgraph->nodes[cand] == gdn) { idx_gdn = cand; break; }
++                }
++                if (idx_gdn < 0 || ctx->node_elided[idx_gdn]) { continue; }
++                const int idx_silu = find_node_range(conv_silu, std::max(0, idx_gdn - 48), idx_gdn - 1);
++                const int idx_conv = find_node_range(ssm_conv, std::max(0, idx_gdn - 48), idx_gdn - 1);
++                const int idx_cat  = find_node_range(conv_input, std::max(0, idx_gdn - 48), idx_gdn - 1);
++                if (idx_silu < 0 || idx_conv < 0 || idx_cat < 0 ||
++                    ctx->node_elided[idx_silu] || ctx->node_elided[idx_conv] || ctx->node_elided[idx_cat]) {
++                    continue;
++                }
++                // Find the in-place conv_state CPY
++                int idx_conv_cpy = -1;
++                for (int k = idx_cat + 1; k < std::min(last_node, idx_gdn + 16); ++k) {
++                    const ggml_tensor * n = cgraph->nodes[k];
++                    if (n->op == GGML_OP_CPY && !ctx->node_elided[k] &&
++                        n->src[0]->op == GGML_OP_VIEW && n->src[0]->src[0] == conv_input &&
++                        n->src[0]->view_offs == sizeof(float) && n->src[0]->ne[0] == 3 && n->src[0]->ne[1] == 8192 &&
++                        n->data == conv_state->data && ggml_nbytes(n) == ggml_nbytes(conv_state) &&
++                        ggml_is_contiguous(n) && (n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
++                        idx_conv_cpy = k;
++                        break;
++                    }
++                }
++                if (idx_conv_cpy < 0) { continue; }
++                // Locate forward post-chain: VIEW(gdn, 0) -> RMS_NORM -> MUL(gamma) -> MUL(SIGMOID(z))
++                int idx_rms = -1, idx_mul_g = -1, idx_sig_z = -1, idx_gate_mul = -1;
++                const ggml_tensor * gamma = nullptr;
++                const ggml_tensor * z = nullptr;
++                for (int k = idx_gdn + 1; k < std::min(last_node, idx_gdn + 24); ++k) {
++                    const ggml_tensor * n = cgraph->nodes[k];
++                    if (n->op == GGML_OP_RMS_NORM && !ctx->node_elided[k] && n->type == GGML_TYPE_F32 &&
++                        n->ne[0] == 128 && n->ne[1] == 32 && n->ne[2] == 1 && n->ne[3] == 1 &&
++                        n->src[0]->op == GGML_OP_VIEW && n->src[0]->src[0] == gdn && n->src[0]->view_offs == 0 &&
++                        use_count(n) == 1 && (n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
++                        idx_rms = k;
++                        break;
++                    }
++                }
++                if (idx_rms < 0) { continue; }
++                const ggml_tensor * rms = cgraph->nodes[idx_rms];
++                for (int k = idx_rms + 1; k < std::min(last_node, idx_rms + 8); ++k) {
++                    const ggml_tensor * n = cgraph->nodes[k];
++                    if (n->op == GGML_OP_MUL && !ctx->node_elided[k] && (n->src[0] == rms || n->src[1] == rms) &&
++                        use_count(n) == 1 && (n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
++                        idx_mul_g = k;
++                        break;
++                    }
++                }
++                if (idx_mul_g < 0) { continue; }
++                const ggml_tensor * mul_g = cgraph->nodes[idx_mul_g];
++                for (int k = idx_mul_g + 1; k < std::min(last_node, idx_mul_g + 8); ++k) {
++                    const ggml_tensor * n = cgraph->nodes[k];
++                    if (n->op == GGML_OP_MUL && !ctx->node_elided[k] && (n->src[0] == mul_g || n->src[1] == mul_g)) {
++                        idx_gate_mul = k;
++                        break;
++                    }
++                }
++                if (idx_gate_mul < 0) { continue; }
++                const ggml_tensor * gate_mul = cgraph->nodes[idx_gate_mul];
++                gamma = mul_g->src[0] == rms ? mul_g->src[1] : mul_g->src[0];
++                const ggml_tensor * sig_z = gate_mul->src[0] == mul_g ? gate_mul->src[1] : gate_mul->src[0];
++                z = ggml_vk_sigmoid_src(sig_z);
++                if (!z || gamma->type != GGML_TYPE_F32 || !ggml_is_contiguous(gamma) || ggml_nelements(gamma) != 128 ||
++                    !binding_ok(gamma) || z->type != GGML_TYPE_F32 || !ggml_is_contiguous(z) ||
++                    ggml_nelements(z) != 4096 || !binding_ok(z) ||
++                    gate_mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate_mul) ||
++                    ggml_nelements(gate_mul) != 4096 || !binding_ok(gate_mul)) {
++                    continue;
++                }
++                idx_sig_z = find_node_range(sig_z, std::max(0, idx_gate_mul - 64), idx_gate_mul - 1);
++                if (idx_sig_z < 0 || use_count(sig_z) != 1 || (sig_z->flags & GGML_TENSOR_FLAG_OUTPUT) || ctx->node_elided[idx_sig_z]) {
++                    continue;
++                }
++                // Verify each input is untouched from its own original consumer up to idx_gate_mul,
++                // and nothing between idx_cat..idx_gate_mul reads/writes conv_state or between idx_gdn..idx_gate_mul reads/writes state.
++                const std::pair<const ggml_tensor *, int> gdn_inputs[10] = {
++                    { qkv,        idx_cat },
++                    { conv_w,     idx_cat },
++                    { conv_state, idx_cat },
++                    { f.beta_raw, idx_gdn },
++                    { f.alpha_raw,idx_gdn },
++                    { f.ssm_dt,   idx_gdn },
++                    { f.ssm_a,    idx_gdn },
++                    { state,      idx_gdn },
++                    { gamma,      idx_mul_g },
++                    { z,          idx_sig_z },
++                };
++                bool ok = !ggml_vk_tensors_overlap(conv_state, state);
++                for (const auto & [raw, prod_idx] : gdn_inputs) {
++                    if (!ok || ggml_vk_tensors_overlap(gate_mul, raw)) { ok = false; break; }
++                    for (int k = prod_idx + 1; k < idx_gate_mul && ok; ++k) {
++                        if (k == idx_cat || k == idx_conv_cpy || k == idx_conv || k == idx_silu ||
++                            k == idx_gdn || k == idx_rms || k == idx_mul_g || k == idx_sig_z || ctx->node_elided[k]) {
++                            continue;
++                        }
++                        const ggml_tensor * n = cgraph->nodes[k];
++                        if (ggml_is_empty(n) || ggml_op_is_empty(n->op)) {
++                            continue;
++                        }
++                        if (vk_buf(n) && (ggml_vk_tensors_overlap(n, raw) || ggml_vk_tensors_overlap(n, gate_mul))) {
++                            ok = false; break;
++                        }
++                        if (raw == conv_state || raw == state) {
++                            for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
++                                if (n->src[s] && vk_buf(n->src[s]) && ggml_vk_tensors_overlap(n->src[s], raw)) {
++                                    ok = false;
++                                }
++                            }
++                        }
++                    }
++                }
++                if (!ok) {
++                    continue;
++                }
++                ctx->node_elided[idx_cat] = 1;
++                ctx->node_elided[idx_conv_cpy] = 1;
++                ctx->node_elided[idx_conv] = 1;
++                ctx->node_elided[idx_silu] = 1;
++                ctx->node_elided[idx_gdn] = 1;
++                ctx->node_elided[idx_rms] = 1;
++                ctx->node_elided[idx_mul_g] = 1;
++                ctx->node_elided[idx_sig_z] = 1;
++                ctx->gdn_mega_fusions.push_back({
++                    gate_mul, qkv, conv_w, conv_state, f.beta_raw, f.alpha_raw, f.ssm_dt, f.ssm_a, gamma, z, state,
++                    f.q_eps, f.q_scale, f.k_eps, f.k_scale, ggml_get_op_params_f32(rms, 0),
++                });
++            }
++        }
++
+         // rms_norm(a)*w*sigmoid(x) in one dispatch, the sigmoid node does not run
+         for (int i : ctx->elide_cand_rms_norm) {
+             if (i + 2 >= last_node) {
+@@ -18256,12 +18753,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             }
+         }
+ 
+-        const auto & limits = ctx->device->properties.limits;
+-        auto const binding_ok = [&](const ggml_tensor * t) {
+-            return vk_buf(t) && get_misalign_bytes(ctx, t) == 0 &&
+-                   ggml_nbytes(t) <= limits.maxStorageBufferRange && !ggml_is_empty(t);
+-        };
+-
+         if (ctx->device->pipeline_mul_mat_vec_id_iq4_xs_q8_1_glu && ctx->device->mmvq_mode != -1) {
+             for (int i : ctx->elide_cand_glu) {
+                 if (i > last_node) {
+@@ -18408,6 +18899,146 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             }
+         }
+ 
++        // Fused MoE Routed Down (8x Q4_K, K=512) + Sum-8 + Shared Down (Q8_0, K=512) + Shared Gate Mix (N=1)
++        if (ctx->device->pipeline_moe_down_shared_fuse) {
++            for (int i : ctx->elide_cand_add) {
++                if (i > last_node) {
++                    break;
++                }
++                const ggml_tensor * add = cgraph->nodes[i];
++                if (add->op != GGML_OP_ADD || !(add->flags & GGML_TENSOR_FLAG_COMPUTE) || ctx->node_elided[i] ||
++                    add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) || !binding_ok(add) ||
++                    add->ne[0] < 2 || (add->ne[0] % 2) != 0 || add->ne[1] != 1 || add->ne[2] != 1 || add->ne[3] != 1 ||
++                    add->src[0]->op != GGML_OP_ADD || add->src[1]->op != GGML_OP_MUL) {
++                    continue;
++                }
++                // Right branch: MUL(sh_down, SIGMOID(sh_gate))
++                const ggml_tensor * sh_mul = add->src[1];
++                const ggml_tensor * sh_down = sh_mul->src[0];
++                const ggml_tensor * sh_sig = sh_mul->src[1];
++                const ggml_tensor * sh_gate = ggml_vk_sigmoid_src(sh_sig);
++                if (!sh_gate || sh_gate->op != GGML_OP_MUL_MAT || sh_gate->ne[0] != 1 || sh_gate->ne[1] != 1 ||
++                    sh_gate->ne[2] != 1 || sh_gate->ne[3] != 1 || sh_gate->src[2] || sh_gate->src[3] ||
++                    ggml_get_op_params_i32(sh_gate, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
++                    sh_down->op != GGML_OP_MUL_MAT || sh_down->type != GGML_TYPE_F32 || sh_down->src[2] || sh_down->src[3] ||
++                    ggml_get_op_params_i32(sh_down, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
++                    sh_down->ne[0] != add->ne[0] || sh_down->ne[1] != 1 || sh_down->ne[2] != 1 || sh_down->ne[3] != 1) {
++                    continue;
++                }
++                const ggml_tensor * w_shared = sh_down->src[0];
++                const ggml_tensor * x_shared = sh_down->src[1];
++                const ggml_tensor * sh_gate_w = sh_gate->src[0];
++                const ggml_tensor * cur_x = sh_gate->src[1];
++                if (w_shared->type != GGML_TYPE_Q8_0 || !ggml_is_contiguous(w_shared) || !binding_ok(w_shared) ||
++                    w_shared->ne[0] != 512 || w_shared->ne[1] != add->ne[0] || w_shared->ne[2] != 1 || w_shared->ne[3] != 1 ||
++                    x_shared->type != GGML_TYPE_F32 || !ggml_is_contiguous(x_shared) || !binding_ok(x_shared) ||
++                    x_shared->ne[0] != 512 || x_shared->ne[1] != 1 || x_shared->ne[2] != 1 || x_shared->ne[3] != 1 ||
++                    sh_gate_w->type != GGML_TYPE_F32 || !ggml_is_contiguous(sh_gate_w) || !binding_ok(sh_gate_w) ||
++                    cur_x->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur_x) || !binding_ok(cur_x) ||
++                    ggml_nelements(sh_gate_w) != sh_gate_w->ne[0] || cur_x->ne[0] != sh_gate_w->ne[0] ||
++                    cur_x->ne[1] != 1 || cur_x->ne[2] != 1 || cur_x->ne[3] != 1 || (cur_x->ne[0] % 4) != 0) {
++                    continue;
++                }
++                // Left branch: 7-ADD chain over 8 VIEWs of weighted = MUL(moe_down, route_w)
++                const ggml_tensor * add_chain[7];
++                const ggml_tensor * cur_a = add->src[0];
++                const ggml_tensor * weighted = nullptr;
++                bool chain_ok = true;
++                for (int s = 7; s >= 1; --s) {
++                    if (!cur_a || cur_a->op != GGML_OP_ADD || use_count(cur_a) != 1 || (cur_a->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                        chain_ok = false; break;
++                    }
++                    add_chain[s - 1] = cur_a;
++                    const ggml_tensor * v = cur_a->src[1];
++                    if (!v || v->op != GGML_OP_VIEW || use_count(v) != 1 || (v->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                        chain_ok = false; break;
++                    }
++                    if (!weighted) { weighted = v->src[0]; }
++                    if (v->src[0] != weighted || v->view_offs != (size_t)s * weighted->nb[1]) {
++                        chain_ok = false; break;
++                    }
++                    cur_a = cur_a->src[0];
++                }
++                if (!chain_ok || !cur_a || cur_a->op != GGML_OP_VIEW || cur_a->src[0] != weighted ||
++                    cur_a->view_offs != 0 || use_count(cur_a) != 1 || (cur_a->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                    continue;
++                }
++                if (!weighted || weighted->op != GGML_OP_MUL || weighted->type != GGML_TYPE_F32 ||
++                    use_count(weighted) != 8 || (weighted->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++                    weighted->ne[0] != add->ne[0] || weighted->ne[1] != 8 || weighted->ne[2] != 1 || weighted->ne[3] != 1) {
++                    continue;
++                }
++                const ggml_tensor * moe_down = weighted->src[0]->op == GGML_OP_MUL_MAT_ID ? weighted->src[0] : weighted->src[1];
++                const ggml_tensor * route_w  = moe_down == weighted->src[0] ? weighted->src[1] : weighted->src[0];
++                if (!moe_down || moe_down->op != GGML_OP_MUL_MAT_ID || moe_down->type != GGML_TYPE_F32 ||
++                    use_count(moe_down) != 1 || (moe_down->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++                    moe_down->src[3] || moe_down->src[4] ||
++                    !route_w || route_w->type != GGML_TYPE_F32 || !ggml_is_contiguous(route_w) || !binding_ok(route_w) ||
++                    route_w->ne[0] != 1 || route_w->ne[1] != 8 || route_w->ne[2] != 1 || route_w->ne[3] != 1) {
++                    continue;
++                }
++                const ggml_tensor * w_routed = moe_down->src[0];
++                const ggml_tensor * x_routed = moe_down->src[1];
++                const ggml_tensor * ids      = moe_down->src[2];
++                if (!w_routed || w_routed->type != GGML_TYPE_Q4_K || !ggml_is_contiguous(w_routed) || !binding_ok(w_routed) ||
++                    w_routed->ne[0] != 512 || w_routed->ne[1] != add->ne[0] || w_routed->ne[2] < 1 || w_routed->ne[3] != 1 ||
++                    !x_routed || x_routed->type != GGML_TYPE_F32 || !ggml_is_contiguous(x_routed) || !binding_ok(x_routed) ||
++                    x_routed->ne[0] != 512 || x_routed->ne[1] != 8 || x_routed->ne[2] != 1 || x_routed->ne[3] != 1 ||
++                    !ids || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || !binding_ok(ids) ||
++                    ids->ne[0] != 8 || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) {
++                    continue;
++                }
++                // Locate all 13 intermediate compute nodes to elide
++                const int lo = std::max(0, i - 96);
++                std::array<int, 13> to_elide;
++                const ggml_tensor * nodes_to_find[13] = {
++                    moe_down, weighted,
++                    add_chain[0], add_chain[1], add_chain[2], add_chain[3], add_chain[4], add_chain[5], add_chain[6],
++                    sh_down, sh_gate, sh_sig, sh_mul
++                };
++                bool found_all = true;
++                int first = i;
++                for (int k = 0; k < 13; ++k) {
++                    const ggml_tensor * t = nodes_to_find[k];
++                    const int idx = find_node_range(t, lo, i - 1);
++                    const int expected_uses = (t == weighted) ? 8 : 1;
++                    if (idx < 0 || use_count(t) != expected_uses || (t->flags & GGML_TENSOR_FLAG_OUTPUT) || ctx->node_elided[idx]) {
++                        found_all = false; break;
++                    }
++                    to_elide[k] = idx;
++                    first = std::min(first, idx);
++                }
++                if (!found_all) {
++                    continue;
++                }
++                const std::pair<const ggml_tensor *, int> input_consumers[8] = {
++                    { w_routed,  to_elide[0] }, // moe_down
++                    { x_routed,  to_elide[0] }, // moe_down
++                    { ids,       to_elide[0] }, // moe_down
++                    { route_w,   to_elide[1] }, // weighted
++                    { w_shared,  to_elide[9] }, // sh_down
++                    { x_shared,  to_elide[9] }, // sh_down
++                    { sh_gate_w, to_elide[10] }, // sh_gate
++                    { cur_x,     to_elide[10] }, // sh_gate
++                };
++                bool safe = true;
++                for (const auto & [raw, prod_idx] : input_consumers) {
++                    if (ggml_vk_tensors_overlap(add, raw) || !can_delay_read(prod_idx, i, raw)) {
++                        safe = false; break;
++                    }
++                }
++                if (!safe) {
++                    continue;
++                }
++                for (int idx : to_elide) {
++                    ctx->node_elided[idx] = 1;
++                }
++                ctx->moe_down_shared_fusions.push_back({
++                    add, w_routed, x_routed, ids, route_w, w_shared, x_shared, sh_gate_w, cur_x
++                });
++            }
++        }
++
+         if (ctx->device->pipeline_sigmoid_mul_add) {
+             for (int i : ctx->elide_cand_add) {
+                 if (i > last_node) {
+@@ -18525,6 +19156,259 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->node_delayed_inputs[i] = { w, x, nullptr, nullptr };
+             }
+         }
++
++        // QSA Q/K/V Prep (N=1, 16 Q heads, 2 KV heads, head_dim=256, IMRoPE 64 [11,11,10,0], FWHT 256/64, Q8_0/Q4_0)
++        if (ctx->device->pipeline_qsa_qkv_prep[0][0]) {
++            for (int i : ctx->elide_cand_set_rows) {
++                if (i > last_node) {
++                    break;
++                }
++                const ggml_tensor * set_v = cgraph->nodes[i];
++                if (set_v->op != GGML_OP_SET_ROWS || ctx->node_elided[i] ||
++                    (set_v->type != GGML_TYPE_Q8_0 && set_v->type != GGML_TYPE_Q4_0) ||
++                    !ggml_is_contiguous(set_v) || !binding_ok(set_v) ||
++                    set_v->ne[0] != 512 || set_v->ne[2] != 1 || set_v->ne[3] != 1 ||
++                    !set_v->src[1] || set_v->src[1]->type != GGML_TYPE_I64 || ggml_nelements(set_v->src[1]) != 1 ||
++                    !binding_ok(set_v->src[1])) {
++                    continue;
++                }
++                const bool is_q4_0 = set_v->type == GGML_TYPE_Q4_0;
++                const ggml_tensor * v_row_id = set_v->src[1];
++                const ggml_tensor * v_had = strip_reshape(set_v->src[0]);
++                if (!v_had || v_had->op != GGML_OP_MUL_MAT || v_had->type != GGML_TYPE_F32 ||
++                    ggml_get_op_params_i32(v_had, 1) != GGML_HINT_SRC0_IS_HADAMARD ||
++                    v_had->src[0]->ne[0] != 64 || v_had->src[0]->ne[1] != 64 ||
++                    ggml_nelements(v_had) != 512 || use_count(v_had) != 1 || (v_had->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                    continue;
++                }
++                const ggml_tensor * v_proj = strip_reshape(v_had->src[1]);
++                if (!v_proj || v_proj->type != GGML_TYPE_F32 || !ggml_is_contiguous(v_proj) ||
++                    ggml_nelements(v_proj) != 512 || !binding_ok(v_proj)) {
++                    continue;
++                }
++                // Find paired set_k just before set_v
++                int idx_set_k = -1;
++                for (int k = i - 1; k >= std::max(0, i - 16); --k) {
++                    const ggml_tensor * n = cgraph->nodes[k];
++                    if (n->op == GGML_OP_SET_ROWS && !ctx->node_elided[k] &&
++                        n->type == set_v->type && n->src[1] && n->src[1]->type == GGML_TYPE_I64 &&
++                        ggml_nelements(n->src[1]) == 1 && binding_ok(n->src[1]) &&
++                        n->ne[0] == 512 && n->ne[1] == set_v->ne[1] && n->ne[2] == 1 && n->ne[3] == 1 &&
++                        ggml_is_contiguous(n) && binding_ok(n) && n->data != set_v->data) {
++                        idx_set_k = k;
++                        break;
++                    }
++                }
++                if (idx_set_k < 0) { continue; }
++                const ggml_tensor * set_k = cgraph->nodes[idx_set_k];
++                const ggml_tensor * k_row_id = set_k->src[1];
++                const ggml_tensor * k_had = strip_reshape(set_k->src[0]);
++                if (!k_had || k_had->op != GGML_OP_MUL_MAT || k_had->type != GGML_TYPE_F32 ||
++                    ggml_get_op_params_i32(k_had, 1) != GGML_HINT_SRC0_IS_HADAMARD ||
++                    k_had->src[0]->ne[0] != 256 || k_had->src[0]->ne[1] != 256 ||
++                    ggml_nelements(k_had) != 512 || use_count(k_had) != 1 || (k_had->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                    continue;
++                }
++                const ggml_tensor * k_rope = strip_reshape(k_had->src[1]);
++                auto const check_imrope_64 = [](const ggml_tensor * r) -> bool {
++                    if (!r || r->op != GGML_OP_ROPE || r->type != GGML_TYPE_F32 || r->src[2] != nullptr) {
++                        return false;
++                    }
++                    const int32_t * ip = (const int32_t *) r->op_params;
++                    const float   * fp = (const float   *) r->op_params;
++                    return ip[1] == 64 && ip[2] == GGML_ROPE_TYPE_IMROPE && ip[15] == 0 &&
++                           fp[7] == 0.0f && fp[8] == 1.0f &&
++                           ip[11] == 11 && ip[12] == 11 && ip[13] == 10 && ip[14] == 0;
++                };
++                if (!check_imrope_64(k_rope) || use_count(k_rope) != 1 || (k_rope->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                    continue;
++                }
++                const ggml_tensor * pos = k_rope->src[1];
++                if (!pos || pos->type != GGML_TYPE_I32 || !ggml_is_contiguous(pos) || ggml_nelements(pos) < 3 || !binding_ok(pos)) {
++                    continue;
++                }
++                const ggml_tensor * k_mul = k_rope->src[0];
++                if (!k_mul || k_mul->op != GGML_OP_MUL || use_count(k_mul) != 1 || (k_mul->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                    continue;
++                }
++                const ggml_tensor * k_rms = k_mul->src[0]->op == GGML_OP_RMS_NORM ? k_mul->src[0] : k_mul->src[1];
++                const ggml_tensor * k_norm = k_rms == k_mul->src[0] ? k_mul->src[1] : k_mul->src[0];
++                if (!k_rms || k_rms->op != GGML_OP_RMS_NORM || k_rms->type != GGML_TYPE_F32 ||
++                    use_count(k_rms) != 1 || (k_rms->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++                    k_rms->ne[0] != 256 || k_rms->ne[1] != 2 || k_rms->ne[2] != 1 ||
++                    !k_norm || k_norm->type != GGML_TYPE_F32 || !ggml_is_contiguous(k_norm) ||
++                    ggml_nelements(k_norm) != 256 || !binding_ok(k_norm)) {
++                    continue;
++                }
++                const ggml_tensor * k_proj = strip_reshape(k_rms->src[0]);
++                if (!k_proj || k_proj->type != GGML_TYPE_F32 || !ggml_is_contiguous(k_proj) ||
++                    ggml_nelements(k_proj) != 512 || !binding_ok(k_proj)) {
++                    continue;
++                }
++                // Find paired q_had = MUL_MAT(same 256 Hadamard, q_rope) before set_k
++                int idx_q_had = -1;
++                for (int k = idx_set_k - 1; k >= std::max(0, i - 64); --k) {
++                    const ggml_tensor * n = cgraph->nodes[k];
++                    if (n->op == GGML_OP_MUL_MAT && !ctx->node_elided[k] && n != k_had &&
++                        n->src[0] == k_had->src[0] &&
++                        ggml_get_op_params_i32(n, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
++                        n->type == GGML_TYPE_F32 && ggml_is_contiguous(n) && binding_ok(n) &&
++                        n->ne[0] == 256 && n->ne[1] == 16 && n->ne[2] == 1 && n->ne[3] == 1 &&
++                        (n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
++                        idx_q_had = k;
++                        break;
++                    }
++                }
++                if (idx_q_had < 0) { continue; }
++                const ggml_tensor * q_had = cgraph->nodes[idx_q_had];
++                const ggml_tensor * q_rope = strip_reshape(q_had->src[1]);
++                if (!check_imrope_64(q_rope) || q_rope->src[1] != pos ||
++                    use_count(q_rope) != 1 || (q_rope->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                    continue;
++                }
++                const float freq_base = ((const float *) k_rope->op_params)[5];
++                const float freq_scale = ((const float *) k_rope->op_params)[6];
++                if (((const float *) q_rope->op_params)[5] != freq_base ||
++                    ((const float *) q_rope->op_params)[6] != freq_scale) {
++                    continue;
++                }
++                const ggml_tensor * q_mul = q_rope->src[0];
++                if (!q_mul || q_mul->op != GGML_OP_MUL || use_count(q_mul) != 1 || (q_mul->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                    continue;
++                }
++                const ggml_tensor * q_rms = q_mul->src[0]->op == GGML_OP_RMS_NORM ? q_mul->src[0] : q_mul->src[1];
++                const ggml_tensor * q_norm = q_rms == q_mul->src[0] ? q_mul->src[1] : q_mul->src[0];
++                if (!q_rms || q_rms->op != GGML_OP_RMS_NORM || q_rms->type != GGML_TYPE_F32 ||
++                    use_count(q_rms) != 1 || (q_rms->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++                    q_rms->ne[0] != 256 || q_rms->ne[1] != 16 || q_rms->ne[2] != 1 ||
++                    ggml_get_op_params_f32(q_rms, 0) != ggml_get_op_params_f32(k_rms, 0) ||
++                    !q_norm || q_norm->type != GGML_TYPE_F32 || !ggml_is_contiguous(q_norm) ||
++                    ggml_nelements(q_norm) != 256 || !binding_ok(q_norm)) {
++                    continue;
++                }
++                const ggml_tensor * q_view = q_rms->src[0];
++                if (!q_view || q_view->op != GGML_OP_VIEW || q_view->view_offs != 0 ||
++                    q_view->nb[0] != sizeof(float) || q_view->nb[1] != 512 * sizeof(float)) {
++                    continue;
++                }
++                const ggml_tensor * q_full = q_view->src[0];
++                if (!q_full || q_full->type != GGML_TYPE_F32 || !ggml_is_contiguous(q_full) ||
++                    ggml_nelements(q_full) != 8192 || !binding_ok(q_full)) {
++                    continue;
++                }
++                // Locate all 10 mandatory compute nodes to elide
++                const int lo = std::max(0, i - 64);
++                const ggml_tensor * nodes_to_find[10] = {
++                    q_rms, q_mul, q_rope, q_had,
++                    k_rms, k_mul, k_rope, k_had, set_k,
++                    v_had
++                };
++                std::array<int, 10> to_elide;
++                bool found_all = true;
++                int first = i;
++                for (int k = 0; k < 10; ++k) {
++                    const int idx = find_node_range(nodes_to_find[k], lo, i - 1);
++                    if (idx < 0 || ctx->node_elided[idx]) {
++                        found_all = false; break;
++                    }
++                    to_elide[k] = idx;
++                    first = std::min(first, idx);
++                }
++                if (!found_all) { continue; }
++                // Optionally also elide CONT(gate_view(q_full)) when KV is device-local (mirror uses binding 11 for tags)
++                const bool kv_sysmem =
++                    static_cast<ggml_backend_vk_buffer_context *>(set_k->buffer->context)->dev_buffer->sysmem ||
++                    static_cast<ggml_backend_vk_buffer_context *>(set_v->buffer->context)->dev_buffer->sysmem;
++                int idx_gate_cont = -1;
++                const ggml_tensor * gate_out = nullptr;
++                for (int k = first; !kv_sysmem && k < i; ++k) {
++                    const ggml_tensor * n = cgraph->nodes[k];
++                    if (n->op == GGML_OP_CONT && !ctx->node_elided[k] &&
++                        n->type == GGML_TYPE_F32 && ggml_is_contiguous(n) && binding_ok(n) &&
++                        ggml_nelements(n) == 4096 && (n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
++                        n->src[0]->op == GGML_OP_VIEW && n->src[0]->src[0] == q_full &&
++                        n->src[0]->view_offs == 256 * sizeof(float) &&
++                        n->src[0]->ne[0] == 256 && n->src[0]->ne[1] == 16 &&
++                        n->src[0]->nb[1] == 512 * sizeof(float)) {
++                        idx_gate_cont = k;
++                        gate_out = n;
++                        break;
++                    }
++                }
++                // Verify each input stays alive from its own elided consumer until `i`
++                const std::pair<const ggml_tensor *, int> qsa_inputs[8] = {
++                    { q_full,   to_elide[0] }, // q_rms
++                    { q_norm,   to_elide[1] }, // q_mul
++                    { pos,      std::min(to_elide[2], to_elide[6]) }, // q_rope / k_rope
++                    { k_proj,   to_elide[4] }, // k_rms
++                    { k_norm,   to_elide[5] }, // k_mul
++                    { k_row_id, to_elide[8] }, // set_k
++                    { v_proj,   to_elide[9] }, // v_had
++                    { v_row_id, i },           // set_v
++                };
++                const std::array<const ggml_tensor *, 4> outputs = {
++                    q_had, set_k, set_v, gate_out
++                };
++                bool safe = true;
++                for (const ggml_tensor * out_t : outputs) {
++                    if (!out_t) { continue; }
++                    for (const auto & [in_t, prod_idx] : qsa_inputs) {
++                        if (ggml_vk_tensors_overlap(out_t, in_t)) { safe = false; break; }
++                    }
++                    if (!safe) { break; }
++                }
++                if (safe && (ggml_vk_tensors_overlap(q_had, set_k) || ggml_vk_tensors_overlap(q_had, set_v) ||
++                             ggml_vk_tensors_overlap(set_k, set_v) ||
++                             (gate_out && (ggml_vk_tensors_overlap(gate_out, q_had) ||
++                                           ggml_vk_tensors_overlap(gate_out, set_k) ||
++                                           ggml_vk_tensors_overlap(gate_out, set_v))))) {
++                    safe = false;
++                }
++                for (const auto & [in_t, prod_idx] : qsa_inputs) {
++                    if (!safe || (prod_idx < i && !can_delay_read(prod_idx, i, in_t))) { safe = false; break; }
++                }
++                // Ensure q_had and gate_out are not read or written between their original indices and `i`
++                auto check_output_untouched = [&](int start_idx, const ggml_tensor * out_t) -> bool {
++                    if (!out_t) { return true; }
++                    for (int k = start_idx + 1; k < i; ++k) {
++                        const ggml_tensor * n = cgraph->nodes[k];
++                        if (ggml_is_empty(n) || ggml_op_is_empty(n->op) || ctx->node_elided[k]) { continue; }
++                        bool is_elided_here = (k == idx_gate_cont);
++                        for (int e : to_elide) { if (k == e) { is_elided_here = true; break; } }
++                        if (is_elided_here) { continue; }
++                        if (vk_buf(n) && ggml_vk_tensors_overlap(n, out_t)) { return false; }
++                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                            if (n->src[s] && vk_buf(n->src[s]) && ggml_vk_tensors_overlap(n->src[s], out_t)) {
++                                return false;
++                            }
++                        }
++                    }
++                    return true;
++                };
++                if (safe && !check_output_untouched(idx_q_had, q_had)) { safe = false; }
++                if (safe && gate_out && !check_output_untouched(idx_gate_cont, gate_out)) {
++                    idx_gate_cont = -1;
++                    gate_out = nullptr;
++                }
++                if (!safe) {
++                    continue;
++                }
++                for (int idx : to_elide) {
++                    ctx->node_elided[idx] = 1;
++                }
++                if (idx_gate_cont >= 0) {
++                    ctx->node_elided[idx_gate_cont] = 1;
++                }
++                ctx->qsa_qkv_prep_fusions.push_back({
++                    set_v, q_full, k_proj, v_proj, q_norm, k_norm, pos, k_row_id, v_row_id,
++                    q_had, set_k, set_v, gate_out,
++                    ggml_get_op_params_f32(k_rms, 0),
++                    powf(freq_base, -2.0f / 64.0f),
++                    freq_scale,
++                    is_q4_0,
++                });
++            }
++        }
+     }
+ 
+     bool first_node_in_batch = true; // true if next node will be first node in a batch
+@@ -18698,6 +19582,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             ctx->fused_rms_norm_mode = RMS_NORM_MUL_SIGMOID_MUL;
+             fusion_string = "RMS_NORM_MUL_SIGMOID_MUL";
+             std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++        } else if (cgraph->nodes[i]->op == GGML_OP_ADD && ggml_vk_moe_down_shared_fusion(ctx, cgraph->nodes[i])) {
++            fusion_string = "MOE_DOWN_SHARED_FUSE";
++        } else if (cgraph->nodes[i]->op == GGML_OP_MUL && ggml_vk_gdn_mega_fusion(ctx, cgraph->nodes[i])) {
++            fusion_string = "GDN_MEGA_STEP";
++        } else if (cgraph->nodes[i]->op == GGML_OP_SET_ROWS && ggml_vk_qsa_qkv_prep_fusion(ctx, cgraph->nodes[i])) {
++            fusion_string = "QSA_QKV_PREP";
+         } else if (cgraph->nodes[i]->op == GGML_OP_DSV4_HC_PRE && ggml_vk_fused_src(ctx, i)) {
+             // the elided silu and Q6_K MUL_MAT run in this dispatch
+             fusion_string = "Q6_K_HC_PRE";
+@@ -18946,7 +19836,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+             bool need_disable = false;
+             for (int k = 1; k <= ctx->num_additional_fused_ops; ++k) {
+-                need_disable |= ctx->node_elided[i + k] != 0 || ctx->node_delayed_inputs[i + k][0];
++                const ggml_tensor * fk = cgraph->nodes[i + k];
++                need_disable |= ctx->node_elided[i + k] != 0 || ctx->node_delayed_inputs[i + k][0] ||
++                                (fk->op == GGML_OP_ADD && ggml_vk_moe_down_shared_fusion(ctx, fk) != nullptr) ||
++                                (fk->op == GGML_OP_MUL && ggml_vk_gdn_mega_fusion(ctx, fk) != nullptr) ||
++                                (fk->op == GGML_OP_SET_ROWS && ggml_vk_qsa_qkv_prep_fusion(ctx, fk) != nullptr);
+             }
+ 
+             for (int j = 0; j < 2; ++j) {
+@@ -19155,6 +20049,100 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                     params->add_alloc_dep(params->user_data, base(mm->src[1]), node);
+                 }
+             }
++            if (ctx->device->pipeline_moe_down_shared_fuse &&
++                node->op == GGML_OP_ADD && node->ne[1] == 1 && node->ne[2] == 1 && node->ne[3] == 1 &&
++                node->src[0]->op == GGML_OP_ADD && node->src[1]->op == GGML_OP_MUL) {
++                const ggml_tensor * sh_down = node->src[1]->src[0];
++                const ggml_tensor * sh_gate = ggml_vk_sigmoid_src(node->src[1]->src[1]);
++                if (sh_down->op == GGML_OP_MUL_MAT && sh_down->src[0]->type == GGML_TYPE_Q8_0 &&
++                    sh_gate && sh_gate->op == GGML_OP_MUL_MAT && sh_gate->src[0]->type == GGML_TYPE_F32) {
++                    const ggml_tensor * cur_a = node->src[0];
++                    const ggml_tensor * weighted = nullptr;
++                    for (int s = 0; s < 7 && cur_a && cur_a->op == GGML_OP_ADD; ++s) {
++                        if (cur_a->src[1]->op == GGML_OP_VIEW) {
++                            weighted = cur_a->src[1]->src[0];
++                        }
++                        cur_a = cur_a->src[0];
++                    }
++                    if (weighted && weighted->op == GGML_OP_MUL) {
++                        ggml_tensor * moe_down = weighted->src[0]->op == GGML_OP_MUL_MAT_ID ? weighted->src[0] : weighted->src[1];
++                        ggml_tensor * route_w  = moe_down == weighted->src[0] ? weighted->src[1] : weighted->src[0];
++                        if (moe_down->op == GGML_OP_MUL_MAT_ID && moe_down->src[0]->type == GGML_TYPE_Q4_K && moe_down->src[2]) {
++                            params->add_alloc_dep(params->user_data, base(moe_down->src[1]), node);
++                            params->add_alloc_dep(params->user_data, base(moe_down->src[2]), node);
++                            params->add_alloc_dep(params->user_data, base(route_w), node);
++                            params->add_alloc_dep(params->user_data, base(sh_down->src[1]), node);
++                            params->add_alloc_dep(params->user_data, base(sh_gate->src[1]), node);
++                        }
++                    }
++                }
++            }
++            if (ctx->device->pipeline_gdn_mega_step &&
++                node->op == GGML_OP_MUL && node->ne[0] == 128 && node->ne[1] == 32 && node->ne[2] == 1 && node->ne[3] == 1) {
++                const ggml_tensor * mul_g = node->src[0]->op == GGML_OP_MUL ? node->src[0] : (node->src[1]->op == GGML_OP_MUL ? node->src[1] : nullptr);
++                if (mul_g) {
++                    const ggml_tensor * rms = mul_g->src[0]->op == GGML_OP_RMS_NORM ? mul_g->src[0] : (mul_g->src[1]->op == GGML_OP_RMS_NORM ? mul_g->src[1] : nullptr);
++                    if (rms && rms->src[0]->op == GGML_OP_VIEW && rms->src[0]->src[0]->op == GGML_OP_GATED_DELTA_NET) {
++                        ggml_tensor * gdn = rms->src[0]->src[0];
++                        if (gdn->src[2]->op == GGML_OP_VIEW && gdn->src[2]->src[0]->op == GGML_OP_UNARY &&
++                            gdn->src[2]->src[0]->src[0]->op == GGML_OP_SSM_CONV &&
++                            gdn->src[2]->src[0]->src[0]->src[0]->op == GGML_OP_CONCAT &&
++                            gdn->src[2]->src[0]->src[0]->src[0]->src[1]->op == GGML_OP_TRANSPOSE) {
++                            params->add_alloc_dep(params->user_data, base(gdn->src[2]->src[0]->src[0]->src[0]->src[1]->src[0]), node);
++                        }
++                        if (const ggml_tensor * beta_raw = ggml_vk_sigmoid_src(gdn->src[4])) {
++                            params->add_alloc_dep(params->user_data, base(const_cast<ggml_tensor *>(beta_raw)), node);
++                        }
++                        if (gdn->src[3]->op == GGML_OP_RESHAPE && gdn->src[3]->src[0]->op == GGML_OP_MUL) {
++                            const ggml_tensor * gm = gdn->src[3]->src[0];
++                            const ggml_tensor * sp = gm->src[0]->op == GGML_OP_UNARY ? gm->src[0] : gm->src[1];
++                            if (sp->op == GGML_OP_UNARY && sp->src[0]->op == GGML_OP_ADD) {
++                                params->add_alloc_dep(params->user_data, base(sp->src[0]->src[0]), node);
++                            }
++                        }
++                    }
++                }
++            }
++            if (ctx->device->pipeline_qsa_qkv_prep[0][0] &&
++                node->op == GGML_OP_SET_ROWS && node->ne[0] == 512 && node->ne[2] == 1 && node->ne[3] == 1 &&
++                (node->type == GGML_TYPE_Q8_0 || node->type == GGML_TYPE_Q4_0)) {
++                auto strip_r = [](ggml_tensor * t) {
++                    while (t && (t->op == GGML_OP_RESHAPE || (t->op == GGML_OP_VIEW && t->view_offs == 0))) { t = t->src[0]; }
++                    return t;
++                };
++                ggml_tensor * v_had = strip_r(node->src[0]);
++                if (v_had && v_had->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(v_had, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
++                    v_had->src[0]->ne[0] == 64) {
++                    params->add_alloc_dep(params->user_data, base(strip_r(v_had->src[1])), node);
++                    for (int k = i - 1; k >= std::max(0, i - 64); --k) {
++                        ggml_tensor * prev = graph->nodes[k];
++                        if (prev->op == GGML_OP_SET_ROWS && prev->src[1] && prev->src[1]->type == GGML_TYPE_I64 && prev->ne[0] == 512 && prev->data != node->data) {
++                            ggml_tensor * k_had = strip_r(prev->src[0]);
++                            ggml_tensor * k_rope = k_had && k_had->op == GGML_OP_MUL_MAT ? strip_r(k_had->src[1]) : nullptr;
++                            if (k_rope && k_rope->op == GGML_OP_ROPE && k_rope->src[0]->op == GGML_OP_MUL) {
++                                ggml_tensor * km = k_rope->src[0];
++                                ggml_tensor * kr = km->src[0]->op == GGML_OP_RMS_NORM ? km->src[0] : km->src[1];
++                                if (kr->op == GGML_OP_RMS_NORM) {
++                                    params->add_alloc_dep(params->user_data, base(strip_r(kr->src[0])), node);
++                                    params->add_alloc_dep(params->user_data, base(k_rope->src[1]), node);
++                                    params->add_alloc_dep(params->user_data, base(prev->src[1]), node);
++                                }
++                            }
++                        } else if (prev->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(prev, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
++                                   prev->ne[0] == 256 && prev->ne[1] == 16 && prev->ne[2] == 1) {
++                            ggml_tensor * q_rope = strip_r(prev->src[1]);
++                            if (q_rope && q_rope->op == GGML_OP_ROPE && q_rope->src[0]->op == GGML_OP_MUL) {
++                                ggml_tensor * qm = q_rope->src[0];
++                                ggml_tensor * qr = qm->src[0]->op == GGML_OP_RMS_NORM ? qm->src[0] : qm->src[1];
++                                if (qr->op == GGML_OP_RMS_NORM && qr->src[0]->op == GGML_OP_VIEW) {
++                                    params->add_alloc_dep(params->user_data, base(qr->src[0]->src[0]), node);
++                                }
++                                break;
++                            }
++                        }
++                    }
++                }
++            }
+         }
+     }
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gdn_mega_step.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gdn_mega_step.comp
+new file mode 100644
+index 0000000..186e8cd
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/gdn_mega_step.comp
+@@ -0,0 +1,233 @@
++// Full GDN mixer step megakernel for n=1 decode on RDNA 3 (gfx1100).
++// Fuses: CONCAT(conv history) + CPY(in-place linear conv shift) + SSM_CONV + SILU +
++//        GDN pre-ops (Q/K L2 norm, beta sigmoid, gate softplus*a) + GDN scan +
++//        in-place state write + RMS_NORM * gamma * sigmoid(z).
++//
++// Race-free in-place 3-slot linear conv_state shift:
++// - done_v[head_id] reaches 16 when all 16 col_tiles of value head `head_id` finish reading
++//   conv_state -> last WG shifts V channels of `head_id` and runs gated RMS norm.
++// - That winning WG increments done_qk[head_id & 15]; when it reaches 2 (both value heads sharing
++//   that Q/K head are complete), all 32 WGs reading Q/K conv_state have finished -> shifts Q and K.
++#version 450
++
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_KHR_memory_scope_semantics : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_clustered : require
++#pragma use_vulkan_memory_model
++
++const uint S_V = 128u;
++const uint KEY_HEADS = 16u;
++const uint VALUE_HEADS = 32u;
++const uint SUBGROUP_SIZE = 64u;
++const uint LANES_PER_COLUMN = 8u;
++const uint COLS_PER_WG = SUBGROUP_SIZE / LANES_PER_COLUMN; // 8
++const uint ROWS_PER_LANE = S_V / LANES_PER_COLUMN;         // 16
++const uint COL_TILES = S_V / COLS_PER_WG;                  // 16
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform Parameters {
++    float q_eps;
++    float q_scale;
++    float k_eps;
++    float k_scale;
++    float norm_eps;
++} p;
++
++layout(binding = 0, std430) readonly  buffer QkvBuf       { float data_qkv[]; };
++layout(binding = 1, std430) readonly  buffer ConvWBuf     { vec4  data_conv_w[]; };
++layout(binding = 2, std430) queuefamilycoherent buffer ConvStateBuf { float data_conv_state[]; };
++layout(binding = 3, std430) readonly  buffer BetaBuf      { float data_beta[]; };
++layout(binding = 4, std430) readonly  buffer AlphaBuf     { float data_alpha[]; };
++layout(binding = 5, std430) readonly  buffer DtBiasBuf    { float data_dt[]; };
++layout(binding = 6, std430) readonly  buffer SsmABuf      { float data_a[]; };
++layout(binding = 7, std430) readonly  buffer GammaBuf     { float data_gamma[]; };
++layout(binding = 8, std430) readonly  buffer ZBuf         { float data_z[]; };
++layout(binding = 9, std430)           buffer StateBuf     { float data_state[]; };
++layout(binding = 10, std430) queuefamilycoherent buffer ScratchBuf {
++    float attn[VALUE_HEADS * S_V];
++    uint  done_v[VALUE_HEADS];
++    uint  done_qk[KEY_HEADS];
++} scratch;
++layout(binding = 11, std430) writeonly buffer OutNormBuf  { float data_out[]; };
++
++shared float sh_q[S_V];
++shared float sh_k[S_V];
++
++// Exact match with gated_delta_net.comp / utils.glsl log1p(x) for softplus accuracy.
++float gdn_log1p(float x) {
++    float y = x / (2.0f + x);
++    float y2 = y * y;
++    float poly = 1.0f / 13.0f;
++    poly = poly * y2 + 1.0f / 11.0f;
++    poly = poly * y2 + 1.0f / 9.0f;
++    poly = poly * y2 + 1.0f / 7.0f;
++    poly = poly * y2 + 1.0f / 5.0f;
++    poly = poly * y2 + 1.0f / 3.0f;
++    poly = poly * y2 + 1.0f;
++    float s = 2.0f * y * poly;
++    float l = log(1.0f + x);
++    bool in_series = (x >= -0.5f) && (x <= 1.0f);
++    bool tiny = abs(x) < 2.5e-38f;
++    return tiny ? x : (in_series ? s : l);
++}
++
++float conv_silu_channel(const uint c) {
++    const uint off = c * 3u;
++    const vec4 x = vec4(
++        data_conv_state[off + 0u],
++        data_conv_state[off + 1u],
++        data_conv_state[off + 2u],
++        data_qkv[c]
++    );
++    const float sum = dot(x, data_conv_w[c]);
++    return sum / (1.0f + exp(-sum));
++}
++
++void shift_conv_channel(const uint c) {
++    const uint off = c * 3u;
++    const float t1 = data_conv_state[off + 1u];
++    const float t2 = data_conv_state[off + 2u];
++    data_conv_state[off + 0u] = t1;
++    data_conv_state[off + 1u] = t2;
++    data_conv_state[off + 2u] = data_qkv[c];
++}
++
++void main() {
++    const uint head_id  = gl_WorkGroupID.x; // 0..31
++    const uint col_tile = gl_WorkGroupID.z; // 0..15
++    const uint tid      = gl_SubgroupInvocationID;
++    const uint lane     = tid & (LANES_PER_COLUMN - 1u);
++    const uint col      = col_tile * COLS_PER_WG + (tid / LANES_PER_COLUMN);
++    const uint qk_head  = head_id & (KEY_HEADS - 1u);
++
++    // 1. Begin loading recurrent state shard (16 floats/lane, coalesced across 8 lanes).
++    const uint state_col_base = (head_id * S_V + col) * S_V;
++    float s_shard[ROWS_PER_LANE];
++    [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
++        s_shard[r] = data_state[state_col_base + r * LANES_PER_COLUMN + lane];
++    }
++
++    // 2. Depthwise conv + SiLU + L2 norm for Q and K (2 channels per lane -> 128 channels/WG).
++    const uint q_base = qk_head * S_V;
++    const uint k_base = 2048u + qk_head * S_V;
++    const uint v_base = 4096u + head_id * S_V;
++
++    const float q0 = conv_silu_channel(q_base + tid);
++    const float q1 = conv_silu_channel(q_base + tid + 64u);
++    const float q_sum = subgroupAdd(q0 * q0) + subgroupAdd(q1 * q1);
++    const float q_inv = inversesqrt(q_sum / float(S_V) + p.q_eps);
++    sh_q[tid]       = (q_inv * q0) * p.q_scale;
++    sh_q[tid + 64u] = (q_inv * q1) * p.q_scale;
++
++    const float k0 = conv_silu_channel(k_base + tid);
++    const float k1 = conv_silu_channel(k_base + tid + 64u);
++    const float k_sum = subgroupAdd(k0 * k0) + subgroupAdd(k1 * k1);
++    const float k_inv = inversesqrt(k_sum / float(S_V) + p.k_eps);
++    sh_k[tid]       = (k_inv * k0) * p.k_scale;
++    sh_k[tid + 64u] = (k_inv * k1) * p.k_scale;
++
++    // Convolve the 8 V channels needed by this WG.
++    const float v_val = conv_silu_channel(v_base + col);
++
++    // Beta sigmoid and decay exp(softplus(alpha + dt) * a).
++    const float beta_val = 1.0f / (1.0f + exp(-data_beta[head_id]));
++    const float a_b      = data_alpha[head_id] + data_dt[head_id];
++    const float sp       = (a_b > 20.0f) ? a_b : gdn_log1p(exp(a_b));
++    const float g_val    = exp(sp * data_a[head_id]);
++
++    subgroupMemoryBarrierShared();
++
++    // 3. Delta-net state update and readout (16 rows/lane, 8-lane clustered reduction).
++    float kv_shard = 0.0f;
++    [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
++        const uint idx = r * LANES_PER_COLUMN + lane;
++        kv_shard += g_val * s_shard[r] * sh_k[idx];
++    }
++    const float kv_col    = subgroupClusteredAdd(kv_shard, LANES_PER_COLUMN);
++    const float delta_col = (v_val - kv_col) * beta_val;
++
++    float attn_partial = 0.0f;
++    [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
++        const uint idx = r * LANES_PER_COLUMN + lane;
++        const float s_new = g_val * s_shard[r] + sh_k[idx] * delta_col;
++        data_state[state_col_base + idx] = s_new;
++        attn_partial += s_new * sh_q[idx];
++    }
++    const float attn_col = subgroupClusteredAdd(attn_partial, LANES_PER_COLUMN) * p.q_scale;
++
++    if (lane == 0u) {
++        scratch.attn[head_id * S_V + col] = attn_col;
++    }
++
++    // Order all 64 lanes' conv_state reads and scratch.attn stores at queue-family scope
++    // before tid==0 releases done_v (otherwise lanes 8..56's scratch.attn stores or lanes 1..63's
++    // conv_state loads can race with the winning WG's RMS norm and in-place conv shift).
++    controlBarrier(gl_ScopeSubgroup, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
++                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
++
++    uint ticket_v = 0u;
++    if (tid == 0u) {
++        ticket_v = atomicAdd(
++            scratch.done_v[head_id], 1u,
++            gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
++            gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible
++        );
++    }
++    if (subgroupBroadcastFirst(ticket_v) != COL_TILES - 1u) {
++        return;
++    }
++
++    // 4. Last WG for value head `head_id`: acquire all 16 WGs' reads/writes.
++    controlBarrier(gl_ScopeSubgroup, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
++                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
++    if (tid == 0u) {
++        atomicStore(scratch.done_v[head_id], 0u, gl_ScopeQueueFamily, 0, gl_SemanticsRelaxed);
++    }
++
++    // Shift V conv_state channels for `head_id` (all 16 readers of this V head are done).
++    shift_conv_channel(v_base + tid);
++    shift_conv_channel(v_base + tid + 64u);
++
++    // Gated RMS norm -> data_out.
++    const uint h_off = head_id * S_V;
++    const float a0 = scratch.attn[h_off + tid];
++    const float a1 = scratch.attn[h_off + tid + 64u];
++    const float r_sum = subgroupAdd(a0 * a0) + subgroupAdd(a1 * a1);
++    const float r_inv = inversesqrt(r_sum / float(S_V) + p.norm_eps);
++
++    const float z0 = data_z[h_off + tid];
++    const float z1 = data_z[h_off + tid + 64u];
++    const float g0 = data_gamma[tid];
++    const float g1 = data_gamma[tid + 64u];
++
++    data_out[h_off + tid]       = (r_inv * a0 * g0) / (1.0f + exp(-z0));
++    data_out[h_off + tid + 64u] = (r_inv * a1 * g1) / (1.0f + exp(-z1));
++
++    // 5. Coordinate the 2 value heads sharing `qk_head` before shifting Q and K conv_state.
++    uint ticket_qk = 0u;
++    if (tid == 0u) {
++        ticket_qk = atomicAdd(
++            scratch.done_qk[qk_head], 1u,
++            gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
++            gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible
++        );
++    }
++    if (subgroupBroadcastFirst(ticket_qk) != 1u) {
++        return;
++    }
++
++    controlBarrier(gl_ScopeSubgroup, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
++                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
++    if (tid == 0u) {
++        atomicStore(scratch.done_qk[qk_head], 0u, gl_ScopeQueueFamily, 0, gl_SemanticsRelaxed);
++    }
++
++    shift_conv_channel(q_base + tid);
++    shift_conv_channel(q_base + tid + 64u);
++    shift_conv_channel(k_base + tid);
++    shift_conv_channel(k_base + tid + 64u);
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/moe_down_shared_fuse.comp b/ggml/src/ggml-vulkan/vulkan-shaders/moe_down_shared_fuse.comp
+new file mode 100644
+index 0000000..d9dfd07
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/moe_down_shared_fuse.comp
+@@ -0,0 +1,176 @@
++// Fused MoE Routed Down (8x Q4_K, K=512) + Sum-8 + Shared Down (Q8_0, K=512) + Shared Gate Mix.
++// Replaces routed MUL_MAT_ID + MUL(route_w) + 7x ADD (multi_add) + shared MUL_MAT + sigmoid_dot_mul_add
++// with a single Wave32 dispatch on RDNA 3 (N=1 decode).
++#version 450
++
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_8bit_storage : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++
++const uint SLOTS = 8u;
++const uint K_DIM = 512u;
++const uint Q4K_BLOCKS_PER_ROW = 2u;   // 512 / 256
++const uint Q80_BLOCKS_PER_ROW = 16u;  // 512 / 32
++const uint NUM_ROWS = 2u;
++
++// 144 bytes: exact std430 match for ggml block_q4_K (4 + 12 + 128 = 144).
++struct block_q4_K_fuse {
++    f16vec2  dm;
++    uint16_t scales[6];
++    uint32_t qs[32];
++};
++
++// 34 bytes: exact std430 match for ggml block_q8_0_packed16 (2 + 32 = 34).
++struct block_q8_0_fuse {
++    float16_t d;
++    int16_t   qs[16];
++};
++
++layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform Parameters {
++    uint m_rows;
++    uint n_experts;
++    uint cur_k_vec4;
++} p;
++
++layout(binding = 0, std430) readonly  buffer RoutedWBuf { block_q4_K_fuse w_routed[]; };
++layout(binding = 1, std430) readonly  buffer RoutedXBuf { vec4            x_routed[]; };
++layout(binding = 2, std430) readonly  buffer IdsBuf     { int             ids[]; };
++layout(binding = 3, std430) readonly  buffer RouteWBuf  { float           route_w[]; };
++layout(binding = 4, std430) readonly  buffer SharedWBuf { block_q8_0_fuse w_shared[]; };
++layout(binding = 5, std430) readonly  buffer SharedXBuf { vec4            x_shared[]; };
++layout(binding = 6, std430) readonly  buffer ShGateWBuf { vec4            sh_gate_w[]; };
++layout(binding = 7, std430) readonly  buffer CurXBuf    { vec4            cur_x[]; };
++layout(binding = 8, std430) writeonly buffer DstBuf     { float           dst[]; };
++
++void main() {
++    const uint first_row = gl_WorkGroupID.x * NUM_ROWS;
++    if (first_row >= p.m_rows) {
++        return;
++    }
++
++    const uint tid = gl_SubgroupInvocationID; // 0..31
++
++    // 0. Compute scalar shared gate = sigmoid(dot(sh_gate_w, cur_x)) from L0-hot 16 KiB vectors.
++    //    Only the single uniform scalar `gate` stays live past this loop (0 extra VGPRs in Q4_K/Q8_0 loops).
++    float g_acc = 0.0f;
++    for (uint i = tid; i < p.cur_k_vec4; i += 32u) {
++        g_acc += dot(sh_gate_w[i], cur_x[i]);
++    }
++    const float gate = 1.0f / (1.0f + exp(-subgroupAdd(g_acc)));
++
++    // Q4_K half-wave mapping: ix in {0,1} picks superblock 0 or 1; itid in 0..15 matches mul_mat_vec_q4_k.comp.
++    const uint itid = tid & 15u;
++    const uint ix   = tid >> 4;
++    const uint il   = itid >> 2;
++    const uint ir   = itid & 3u;
++    const uint v_im = il >> 1;
++    const uint v_in = il & 1u;
++    const uint l0   = 4u * (2u * ir + v_in);
++    const uint q_off = (32u * v_im + l0) >> 2;
++    const uint y_off = (ix * 256u + 64u * v_im + l0) >> 2;
++
++    float acc[NUM_ROWS];
++    acc[0] = 0.0f;
++    acc[1] = 0.0f;
++
++    // 1. Accumulate all 8 routed Q4_K experts in registers.
++    for (uint s = 0u; s < SLOTS; ++s) {
++        const int expert = ids[s];
++        if (uint(expert) >= p.n_experts) {
++            continue;
++        }
++        const float w_s = route_w[s];
++        const uint x_base = s * (K_DIM / 4u) + y_off;
++        const vec4 by10  = x_routed[x_base];
++        const vec4 by132 = x_routed[x_base + 8u];
++        const vec4 by20  = x_routed[x_base + 32u];
++        const vec4 by232 = x_routed[x_base + 40u];
++
++        const uint exp_base = (uint(expert) * p.m_rows + first_row) * Q4K_BLOCKS_PER_ROW + ix;
++
++        [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
++            const uint ib = exp_base + n * Q4K_BLOCKS_PER_ROW;
++            const vec2 dm = vec2(w_routed[ib].dm);
++
++            const uint32_t sc0_u = uint32_t(w_routed[ib].scales[v_im]);
++            const uint32_t sc4_u = uint32_t(w_routed[ib].scales[v_im + 2u]);
++            const uint32_t sc8_u = uint32_t(w_routed[ib].scales[v_im + 4u]);
++
++            const uint32_t sc_04_l = (sc4_u << 16) | sc0_u;
++            const uint32_t sc_04_h = (sc_04_l & 0xC0C0C0C0u) >> 2;
++            const vec4 sc_l = vec4(unpack8(sc_04_l & 0x3F3F3F3Fu));
++            const vec4 sc_h = vec4(unpack8((((sc8_u << 12) | sc8_u) & 0x0F0F0F0Fu) | sc_04_h));
++
++            const uint32_t qs0  = w_routed[ib].qs[q_off];
++            const uint32_t qs64 = w_routed[ib].qs[q_off + 16u];
++
++            const vec4 q0_lo = vec4(unpack8(qs0 & 0x0F0F0F0Fu));
++            const vec4 q0_hi = vec4(unpack8((qs0 >> 4) & 0x0F0F0F0Fu));
++            const vec4 q6_lo = vec4(unpack8(qs64 & 0x0F0F0F0Fu));
++            const vec4 q6_hi = vec4(unpack8((qs64 >> 4) & 0x0F0F0F0Fu));
++
++            const float sx = dot(by10,  q0_lo);
++            const float sy = dot(by132, q0_hi);
++            const float sz = dot(by20,  q6_lo);
++            const float sw = dot(by232, q6_hi);
++
++            const float smin =
++                (by10.x + by10.y + by10.z + by10.w) * sc_l.z +
++                (by132.x + by132.y + by132.z + by132.w) * sc_l.w +
++                (by20.x + by20.y + by20.z + by20.w) * sc_h.z +
++                (by232.x + by232.y + by232.z + by232.w) * sc_h.w;
++
++            const float prod = fma(dm.x, fma(sx, sc_l.x, fma(sy, sc_l.y, fma(sz, sc_h.x, sw * sc_h.y))), -dm.y * smin);
++            acc[n] = fma(w_s, prod, acc[n]);
++        }
++    }
++
++    // 2. Shared expert Q8_0 down projection (K=512 = 16 blocks; 2 lanes per block, 16 elems/lane).
++    const uint sh_ib = tid >> 1;      // 0..15
++    const uint sh_hf = tid & 1u;      // 0 or 1
++    const uint sh_x_base = sh_ib * 8u + sh_hf * 4u;
++    const vec4 sx0 = x_shared[sh_x_base];
++    const vec4 sx1 = x_shared[sh_x_base + 1u];
++    const vec4 sx2 = x_shared[sh_x_base + 2u];
++    const vec4 sx3 = x_shared[sh_x_base + 3u];
++
++    const uint sh_qs_base = sh_hf * 8u;
++    [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
++        const uint bidx = (first_row + n) * Q80_BLOCKS_PER_ROW + sh_ib;
++        const float d = float(w_shared[bidx].d);
++
++        const i8vec2 a0 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 0u])).xy;
++        const i8vec2 a1 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 1u])).xy;
++        const i8vec2 a2 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 2u])).xy;
++        const i8vec2 a3 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 3u])).xy;
++        const i8vec2 a4 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 4u])).xy;
++        const i8vec2 a5 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 5u])).xy;
++        const i8vec2 a6 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 6u])).xy;
++        const i8vec2 a7 = unpack8(int32_t(w_shared[bidx].qs[sh_qs_base + 7u])).xy;
++
++        float sdot = dot(sx0, vec4(a0.x, a0.y, a1.x, a1.y));
++        sdot += dot(sx1, vec4(a2.x, a2.y, a3.x, a3.y));
++        sdot += dot(sx2, vec4(a4.x, a4.y, a5.x, a5.y));
++        sdot += dot(sx3, vec4(a6.x, a6.y, a7.x, a7.y));
++
++        acc[n] = fma(gate * d, sdot, acc[n]);
++    }
++
++    // 3. Single subgroup reduction for both output rows.
++    const float out0 = subgroupAdd(acc[0]);
++    const float out1 = subgroupAdd(acc[1]);
++    if (tid == 0u) {
++        dst[first_row] = out0;
++        if (first_row + 1u < p.m_rows) {
++            dst[first_row + 1u] = out1;
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/qsa_qkv_prep.comp b/ggml/src/ggml-vulkan/vulkan-shaders/qsa_qkv_prep.comp
+new file mode 100644
+index 0000000..010fcf2
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/qsa_qkv_prep.comp
+@@ -0,0 +1,224 @@
++// Fused QSA Q/K/V Prep for n=1 decode (20 Wave64 WGs, 0 B LDS, 0 intermediate buffers).
++// Replaces up to 10 dispatches and 9 barriers per QSA layer:
++//   WG  0..15: main Q  (strided read from Qcur_full) -> RMS_NORM*gamma -> IMRoPE(64) -> FWHT(256) -> q_rot
++//              + optional contiguous copy of Q gate half -> gate_out
++//   WG 16..17: main K  -> RMS_NORM*gamma -> IMRoPE(64) -> FWHT(256) -> Q8_0/Q4_0 quantize -> k_cache[cell]
++//   WG 18..19: main V  -> 4x FWHT(64) -> Q8_0/Q4_0 quantize -> v_cache[cell]
++// Optional QSA_MIRROR_PREP atomically invalidates K/V mirror slot tags (exact copy_to_quant.comp contract).
++#version 450
++
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_8bit_storage : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_KHR_shader_subgroup_clustered : require
++
++#ifdef QSA_MIRROR_PREP
++#include "qsa_mirror.glsl"
++#endif
++
++#ifdef KV_TYPE_Q4_0
++struct block_kv_prep {
++    float16_t d;
++    uint8_t   qs[16];
++};
++#else
++struct block_kv_prep {
++    float16_t d;
++    int8_t    qs[32];
++};
++#endif
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform Parameters {
++    uint  capacity;
++    float eps;
++    float theta_scale;
++    float freq_scale;
++    uint  flags; // bit 0: copy_gate, bit 1: inv_k_mirror, bit 2: inv_v_mirror
++} p;
++
++layout(binding = 0, std430) readonly  buffer QFullBuf  { float         q_full[]; };
++layout(binding = 1, std430) readonly  buffer KProjBuf  { float         k_proj[]; };
++layout(binding = 2, std430) readonly  buffer VProjBuf  { float         v_proj[]; };
++layout(binding = 3, std430) readonly  buffer QNormBuf  { float         q_norm[]; };
++layout(binding = 4, std430) readonly  buffer KNormBuf  { float         k_norm[]; };
++layout(binding = 5, std430) readonly  buffer PosBuf     { int           pos[]; };
++layout(binding = 6, std430) readonly  buffer KRowIdBuf  { uvec2         k_row_id[]; };
++layout(binding = 7, std430) readonly  buffer VRowIdBuf  { uvec2         v_row_id[]; };
++layout(binding = 8, std430) writeonly buffer QRotBuf    { float         q_rot[]; };
++layout(binding = 9, std430) writeonly buffer KCacheBuf  { block_kv_prep k_cache[]; };
++layout(binding = 10, std430) writeonly buffer VCacheBuf { block_kv_prep v_cache[]; };
++#ifdef QSA_MIRROR_PREP
++layout(binding = 11, std430) restrict  buffer TagsBuf   { qsa_mirror_tag tags[]; };
++#else
++layout(binding = 11, std430) writeonly buffer GateBuf   { float         gate_out[]; };
++#endif
++
++void apply_imrope_64(inout float x0, const uint tid) {
++    // Sections [11, 11, 10, 0]: for j in 0..31, j%3==0 -> pos[0], j%3==1 -> pos[1], j%3==2 -> pos[2].
++    const uint j = tid & 31u;
++    const uint mod3 = j % 3u;
++    const int p_axis = (mod3 == 1u) ? pos[1] : ((mod3 == 2u) ? pos[2] : pos[0]);
++    const float theta = float(p_axis) * p.freq_scale * pow(p.theta_scale, float(j));
++    const float c = cos(theta);
++    const float s = sin(theta);
++    const float partner = subgroupShuffleXor(x0, 32u);
++    x0 = (tid < 32u) ? (x0 * c - partner * s) : (partner * s + x0 * c);
++}
++
++void fwht_256(inout float reg[4], const uint tid) {
++    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++        reg[i] *= 0.0625f; // 1 / sqrt(256)
++    }
++    [[unroll]] for (uint h = 1u; h < 64u; h <<= 1u) {
++        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++            const float v = reg[i];
++            const float other = subgroupShuffleXor(v, h);
++            reg[i] = ((tid & h) == 0u) ? (v + other) : (other - v);
++        }
++    }
++    {
++        const float a0 = reg[0], b0 = reg[1];
++        reg[0] = a0 + b0; reg[1] = a0 - b0;
++        const float a1 = reg[2], b1 = reg[3];
++        reg[2] = a1 + b1; reg[3] = a1 - b1;
++    }
++    {
++        const float a0 = reg[0], b0 = reg[2];
++        reg[0] = a0 + b0; reg[2] = a0 - b0;
++        const float a1 = reg[1], b1 = reg[3];
++        reg[1] = a1 + b1; reg[3] = a1 - b1;
++    }
++}
++
++void fwht_64x4(inout float reg[4], const uint tid) {
++    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++        reg[i] *= 0.125f; // 1 / sqrt(64)
++    }
++    [[unroll]] for (uint h = 1u; h < 64u; h <<= 1u) {
++        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++            const float v = reg[i];
++            const float other = subgroupShuffleXor(v, h);
++            reg[i] = ((tid & h) == 0u) ? (v + other) : (other - v);
++        }
++    }
++}
++
++void store_kv_head(const bool is_v, const uint blk_base, const float reg[4], const uint tid) {
++    const uint half_blk = tid >> 5;
++    const uint qidx = tid & 31u;
++    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++        const float v = reg[i];
++        const uint blk = blk_base + i * 2u + half_blk;
++#ifdef KV_TYPE_Q4_0
++        const float amax = subgroupClusteredMax(abs(v), 32u);
++        const uvec4 bm = subgroupBallot(abs(v) == amax);
++        const uint mask_word = (half_blk == 0u) ? bm.x : bm.y;
++        const uint first_lane = half_blk * 32u + uint(findLSB(mask_word));
++        const float vmax = subgroupShuffle(v, first_lane);
++        const float d = vmax / -8.0f;
++        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
++        const uint xi = uint(min(15, int(v * id + 8.5f)));
++        const uint xi_hi = subgroupShuffleXor(xi, 16u);
++        if (qidx == 0u) {
++            if (is_v) { v_cache[blk].d = float16_t(d); } else { k_cache[blk].d = float16_t(d); }
++        }
++        if (qidx < 16u) {
++            const uint8_t packed = uint8_t(xi | (xi_hi << 4));
++            if (is_v) { v_cache[blk].qs[qidx] = packed; } else { k_cache[blk].qs[qidx] = packed; }
++        }
++#else
++        const float amax = subgroupClusteredMax(abs(v), 32u);
++        const float d = amax / 127.0f;
++        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
++        if (qidx == 0u) {
++            if (is_v) { v_cache[blk].d = float16_t(d); } else { k_cache[blk].d = float16_t(d); }
++        }
++        const int8_t qv = int8_t(round(v * id));
++        if (is_v) { v_cache[blk].qs[qidx] = qv; } else { k_cache[blk].qs[qidx] = qv; }
++#endif
++    }
++}
++
++void main() {
++    const uint wg  = gl_WorkGroupID.x;
++    const uint tid = gl_SubgroupInvocationID;
++
++    const uvec2 cell = (wg < 18u) ? k_row_id[0] : v_row_id[0];
++    if (wg >= 16u && (cell.y != 0u || cell.x >= p.capacity)) {
++        return;
++    }
++    float reg[4];
++
++    if (wg < 16u) {
++        const uint q_base = wg * 512u;
++        float sq = 0.0f;
++        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++            const float v = q_full[q_base + i * 64u + tid];
++            reg[i] = v;
++            sq += v * v;
++        }
++        const float inv = inversesqrt(subgroupAdd(sq) / 256.0f + p.eps);
++        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++            reg[i] = (inv * reg[i]) * q_norm[i * 64u + tid];
++        }
++        apply_imrope_64(reg[0], tid);
++        fwht_256(reg, tid);
++
++        const uint dst_base = wg * 256u;
++        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++            q_rot[dst_base + i * 64u + tid] = reg[i];
++        }
++#ifndef QSA_MIRROR_PREP
++        if ((p.flags & 1u) != 0u) {
++            const uint g_src_base = q_base + 256u;
++            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++                gate_out[dst_base + i * 64u + tid] = q_full[g_src_base + i * 64u + tid];
++            }
++        }
++#endif
++    } else if (wg < 18u) {
++        const uint kh = wg - 16u;
++        const uint k_base = kh * 256u;
++        float sq = 0.0f;
++        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++            const float v = k_proj[k_base + i * 64u + tid];
++            reg[i] = v;
++            sq += v * v;
++        }
++        const float inv = inversesqrt(subgroupAdd(sq) / 256.0f + p.eps);
++        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++            reg[i] = (inv * reg[i]) * k_norm[i * 64u + tid];
++        }
++        apply_imrope_64(reg[0], tid);
++        fwht_256(reg, tid);
++
++#ifdef QSA_MIRROR_PREP
++        if (kh == 0u && tid == 0u && (p.flags & 2u) != 0u) {
++            atomicCompSwap(tags[cell.x & QSA_MIRROR_SLOT_MASK].cell, cell.x, QSA_MIRROR_INVALID);
++        }
++#endif
++        store_kv_head(false, cell.x * 16u + kh * 8u, reg, tid);
++    } else if (wg < 20u) {
++        const uint vh = wg - 18u;
++        const uint v_base = vh * 256u;
++        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++            reg[i] = v_proj[v_base + i * 64u + tid];
++        }
++        fwht_64x4(reg, tid);
++
++#ifdef QSA_MIRROR_PREP
++        if (vh == 0u && tid == 0u && (p.flags & 4u) != 0u) {
++            atomicCompSwap(tags[cell.x & QSA_MIRROR_SLOT_MASK].cell, cell.x, QSA_MIRROR_INVALID);
++        }
++#endif
++        store_kv_head(true, cell.x * 16u + vh * 8u, reg, tid);
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 60c3735..4fef824 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1345,6 +1345,13 @@ void process_shaders() {
+     string_to_spv("mul_mat_vec_topk_moe_f32", "mul_mat_vec_topk_moe_f32.comp", {});
+     string_to_spv("mul_mat_vec_topk_moe_f32_n28", "mul_mat_vec_topk_moe_f32_n28.comp", {});
+ 
++    string_to_spv("moe_down_shared_fuse", "moe_down_shared_fuse.comp", {});
++    string_to_spv("gdn_mega_step", "gdn_mega_step.comp", {});
++    string_to_spv("qsa_qkv_prep_q8_0", "qsa_qkv_prep.comp", {});
++    string_to_spv("qsa_qkv_prep_q4_0", "qsa_qkv_prep.comp", {{"KV_TYPE_Q4_0", "1"}});
++    string_to_spv("qsa_qkv_prep_q8_0_mirror", "qsa_qkv_prep.comp", {{"QSA_MIRROR_PREP", "1"}});
++    string_to_spv("qsa_qkv_prep_q4_0_mirror", "qsa_qkv_prep.comp", {{"KV_TYPE_Q4_0", "1"}, {"QSA_MIRROR_PREP", "1"}});
++
+     for (auto &c : compiles) {
+         c.wait();
+     }
+-- 
+2.56.0.windows.4
+
