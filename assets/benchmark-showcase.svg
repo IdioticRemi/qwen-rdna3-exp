@@ -41,167 +41,171 @@
 
   <!-- Header -->
   <text x="36" y="48" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="25" font-weight="700" letter-spacing="-0.3">Qwen4-35B-A3B · AMD RX 7900 XTX (RDNA 3 Vulkan)</text>
-  <text x="36" y="72" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13">Patches 0001–0028 · UD-IQ4_XS + Q8_0 PLE · *Dec 7 Official MTP Weights + Compact QSA Idx (-2.1 GiB) + Fast MTP-3 · 0.0000% PPL</text>
-  <rect x="980" y="25" width="224" height="34" rx="17" fill="#0c223d" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="1.2"/>
-  <text x="1092" y="47" text-anchor="middle" fill="#7dd3fc" font-family="Consolas, monospace" font-size="12.5" font-weight="700">1,168 dispatches/tok (-660)</text>
+  <text x="36" y="72" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13">Patches 0001–0034 · UD-IQ4_XS + Q8_0 PLE · Prefill CM1 Stack (0033) + N=1..4 Megakernels (0031/0034) + One-Sync MTP-3* · 0 Spills</text>
+  <rect x="970" y="25" width="234" height="34" rx="17" fill="#0c223d" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="1.2"/>
+  <text x="1087" y="47" text-anchor="middle" fill="#7dd3fc" font-family="Consolas, monospace" font-size="12.5" font-weight="700">~428 dispatches/tok (-78.3%)</text>
 
   <g transform="translate(36.0, 94)">
     <rect width="278" height="86" rx="12" fill="url(#cardBg)" stroke="#1e293b" stroke-width="1.2"/>
     <rect x="0" y="0" width="4" height="86" rx="2" fill="#38bdf8"/>
-    <text x="18" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.5">53K / 1M PREFILL</text>
-    <text x="18" y="57" fill="#38bdf8" font-family="Consolas, monospace" font-size="26" font-weight="700">3,272 / 2,802</text>
-    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">0027 ub=1024 (1.74×) · 1M q4 2.44×</text>
+    <text x="18" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.5">53K / pp2048 PREFILL</text>
+    <text x="18" y="57" fill="#38bdf8" font-family="Consolas, monospace" font-size="26" font-weight="700">3,479 / 4,862</text>
+    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">0033: 1.85× stock 53K · +41.7% pp2048</text>
   </g>
   <g transform="translate(332.7, 94)">
     <rect width="278" height="86" rx="12" fill="url(#cardBg)" stroke="#1e293b" stroke-width="1.2"/>
     <rect x="0" y="0" width="4" height="86" rx="2" fill="#34d399"/>
-    <text x="18" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.5">1M DECODE (q4 / Q8)</text>
-    <text x="18" y="57" fill="#34d399" font-family="Consolas, monospace" font-size="26" font-weight="700">120.2 / 118.4</text>
-    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">2.42× pre-0005 · Q8 = 98.5% of q4!</text>
+    <text x="18" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.5">0K / 1M DECODE (ncmoe=0)</text>
+    <text x="18" y="57" fill="#34d399" font-family="Consolas, monospace" font-size="26" font-weight="700">166.9 / 120.2</text>
+    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">0031: +34.7% 0K · 1M Q8 118.4 (2.42×)</text>
   </g>
   <g transform="translate(629.3, 94)">
     <rect width="278" height="86" rx="12" fill="url(#cardBg)" stroke="#1e293b" stroke-width="1.2"/>
     <rect x="0" y="0" width="4" height="86" rx="2" fill="#fb923c"/>
-    <text x="18" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.5">WORK 512K LOOP T=3 (2×)</text>
-    <text x="18" y="57" fill="#fb923c" font-family="Consolas, monospace" font-size="26" font-weight="700">159.1 / 117.2</text>
-    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">0028: +45% 2s / +52% 1s · 20.7 GiB!</text>
+    <text x="18" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.5">WORK 512K (LOOP / SWIFT)</text>
+    <text x="18" y="57" fill="#fb923c" font-family="Consolas, monospace" font-size="26" font-weight="700">206.2 / 232.4</text>
+    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">0034 2s mix · 133/213 1s · &lt;21 GiB!</text>
   </g>
   <g transform="translate(926.0, 94)">
     <rect width="278" height="86" rx="12" fill="url(#cardBg)" stroke="#1e293b" stroke-width="1.2"/>
     <rect x="0" y="0" width="4" height="86" rx="2" fill="#c084fc"/>
     <text x="18" y="25" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.5">MTP-3* / D-MTP / NGRAM</text>
-    <text x="18" y="57" fill="#c084fc" font-family="Consolas, monospace" font-size="26" font-weight="700">286 / 396 / 568</text>
-    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">MTP-3* 220 t=1 · D-MTP 396 · Ngram 568</text>
+    <text x="18" y="57" fill="#c084fc" font-family="Consolas, monospace" font-size="26" font-weight="700">294 / 396 / 568</text>
+    <text x="18" y="75" fill="#7c8ea6" font-family="Segoe UI, Arial, sans-serif" font-size="11">MTP-3* 249 t=1 · D-MTP 396 · Ngram 568</text>
   </g>
 
-  <!-- Left Panel: Prompt Prefill (First!) -->
+  <!-- Left Panel: Prompt Prefill -->
   <rect x="36" y="200" width="574" height="434" rx="14" fill="url(#cardBg)" stroke="#1e293b" stroke-width="1.2"/>
   <text x="58" y="232" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700">Prompt Prefill Throughput (tok/s · Higher is Better)</text>
-  <text x="58" y="251" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">CM1 WMMA Indexer (4.7×) + W32 Q5_K/Q8_0 Prefill (0027) + --qsa-kv-host</text>
+  <text x="58" y="251" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">F16 CM1 GDN (1.91×) + BF16→F16 WMMA + IQ4_XS GLU + PLE dwconv (37×)</text>
   <rect x="58" y="264" width="12" height="7" rx="2" fill="#475569"/>
-  <text x="75" y="271" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Stock / Pre-0005</text>
-  <rect x="178" y="264" width="12" height="7" rx="2" fill="url(#gCyan)"/>
-  <text x="195" y="271" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0028)</text>
+  <text x="75" y="271" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Stock / Pre-Opt (*0032 ub512)</text>
+  <rect x="228" y="264" width="12" height="7" rx="2" fill="url(#gCyan)"/>
+  <text x="245" y="271" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0034)</text>
   <line x1="222.0" y1="282" x2="222.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
   <text x="222.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">0</text>
-  <line x1="292.3" y1="282" x2="292.3" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
-  <text x="292.3" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">1,000</text>
-  <line x1="362.6" y1="282" x2="362.6" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
-  <text x="362.6" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">2,000</text>
-  <line x1="432.9" y1="282" x2="432.9" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
-  <text x="432.9" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">3,000</text>
-  <text x="58" y="318" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">128K Context (pp512)</text>
-  <rect x="222" y="302" width="54.9" height="10" rx="4" fill="#334155"/>
-  <text x="282.9" y="311" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">781</text>
-  <rect x="222" y="315" width="178.8" height="14" rx="4" fill="url(#gCyan)"/>
-  <text x="407.8" y="326" fill="#38bdf8" font-family="Consolas, monospace" font-size="12" font-weight="700">2,544</text>
-  <rect x="530" y="306" width="64" height="21" rx="10.5" fill="#082f49" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1"/>
-  <text x="562" y="320" text-anchor="middle" fill="#38bdf8" font-family="Consolas, monospace" font-size="10.5" font-weight="700">3.26×</text>
-  <text x="58" y="369" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">200K Context (pp512)</text>
-  <rect x="222" y="353" width="43.7" height="10" rx="4" fill="#334155"/>
-  <text x="271.7" y="362" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">622</text>
-  <rect x="222" y="366" width="157.6" height="14" rx="4" fill="url(#gCyan)"/>
-  <text x="386.6" y="377" fill="#38bdf8" font-family="Consolas, monospace" font-size="12" font-weight="700">2,242</text>
-  <rect x="530" y="357" width="64" height="21" rx="10.5" fill="#082f49" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1"/>
-  <text x="562" y="371" text-anchor="middle" fill="#38bdf8" font-family="Consolas, monospace" font-size="10.5" font-weight="700">3.61×</text>
-  <text x="58" y="420" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">53K Sparse (ub=512)</text>
-  <rect x="222" y="404" width="132.1" height="10" rx="4" fill="#334155"/>
-  <text x="360.1" y="413" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">1,880</text>
-  <rect x="222" y="417" width="201.4" height="14" rx="4" fill="url(#gOrange)"/>
-  <text x="430.4" y="428" fill="#fb923c" font-family="Consolas, monospace" font-size="12" font-weight="700">2,865</text>
-  <rect x="530" y="408" width="64" height="21" rx="10.5" fill="#431407" stroke="#fb923c" stroke-opacity="0.55" stroke-width="1"/>
-  <text x="562" y="422" text-anchor="middle" fill="#fb923c" font-family="Consolas, monospace" font-size="10.5" font-weight="700">+52.4%</text>
-  <text x="58" y="471" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">53K Sparse (ub=1024)</text>
-  <rect x="222" y="455" width="132.1" height="10" rx="4" fill="#334155"/>
-  <text x="360.1" y="464" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">1,880</text>
-  <rect x="222" y="468" width="230.0" height="14" rx="4" fill="url(#gOrange)"/>
-  <text x="459.0" y="479" fill="#fb923c" font-family="Consolas, monospace" font-size="12" font-weight="700">3,272</text>
-  <rect x="530" y="459" width="64" height="21" rx="10.5" fill="#431407" stroke="#fb923c" stroke-opacity="0.55" stroke-width="1"/>
-  <text x="562" y="473" text-anchor="middle" fill="#fb923c" font-family="Consolas, monospace" font-size="10.5" font-weight="700">+74.0%</text>
+  <line x1="270.4" y1="282" x2="270.4" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="270.4" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">1,000</text>
+  <line x1="318.8" y1="282" x2="318.8" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="318.8" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">2,000</text>
+  <line x1="367.2" y1="282" x2="367.2" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="367.2" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">3,000</text>
+  <line x1="415.6" y1="282" x2="415.6" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="415.6" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">4,000</text>
+  <line x1="464.0" y1="282" x2="464.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="464.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">5,000</text>
+  <text x="58" y="318" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">pp2048 (ub=2048, 0033)</text>
+  <rect x="222" y="302" width="166.1" height="10" rx="4" fill="#334155"/>
+  <text x="394.1" y="311" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">3,431</text>
+  <rect x="222" y="315" width="235.3" height="14" rx="4" fill="url(#gOrange)"/>
+  <text x="464.3" y="326" fill="#fb923c" font-family="Consolas, monospace" font-size="12" font-weight="700">4,862</text>
+  <rect x="530" y="306" width="64" height="21" rx="10.5" fill="#431407" stroke="#fb923c" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="562" y="320" text-anchor="middle" fill="#fb923c" font-family="Consolas, monospace" font-size="10.5" font-weight="700">+41.7%*</text>
+  <text x="58" y="369" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">53K Sparse (ub=2048)</text>
+  <rect x="222" y="353" width="91.0" height="10" rx="4" fill="#334155"/>
+  <text x="319.0" y="362" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">1,880</text>
+  <rect x="222" y="366" width="168.4" height="14" rx="4" fill="url(#gOrange)"/>
+  <text x="397.4" y="377" fill="#fb923c" font-family="Consolas, monospace" font-size="12" font-weight="700">3,479</text>
+  <rect x="530" y="357" width="64" height="21" rx="10.5" fill="#431407" stroke="#fb923c" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="562" y="371" text-anchor="middle" fill="#fb923c" font-family="Consolas, monospace" font-size="10.5" font-weight="700">1.85×</text>
+  <text x="58" y="420" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">128K Context (pp512)</text>
+  <rect x="222" y="404" width="37.8" height="10" rx="4" fill="#334155"/>
+  <text x="265.8" y="413" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">781</text>
+  <rect x="222" y="417" width="123.1" height="14" rx="4" fill="url(#gCyan)"/>
+  <text x="352.1" y="428" fill="#38bdf8" font-family="Consolas, monospace" font-size="12" font-weight="700">2,544</text>
+  <rect x="530" y="408" width="64" height="21" rx="10.5" fill="#082f49" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="562" y="422" text-anchor="middle" fill="#38bdf8" font-family="Consolas, monospace" font-size="10.5" font-weight="700">3.26×</text>
+  <text x="58" y="471" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">200K Context (pp512)</text>
+  <rect x="222" y="455" width="30.1" height="10" rx="4" fill="#334155"/>
+  <text x="258.1" y="464" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">622</text>
+  <rect x="222" y="468" width="108.5" height="14" rx="4" fill="url(#gCyan)"/>
+  <text x="337.5" y="479" fill="#38bdf8" font-family="Consolas, monospace" font-size="12" font-weight="700">2,242</text>
+  <rect x="530" y="459" width="64" height="21" rx="10.5" fill="#082f49" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="562" y="473" text-anchor="middle" fill="#38bdf8" font-family="Consolas, monospace" font-size="10.5" font-weight="700">3.61×</text>
   <text x="58" y="522" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">1M q4_0 (ncmoe=0)</text>
-  <rect x="222" y="506" width="80.6" height="10" rx="4" fill="#334155"/>
-  <text x="308.6" y="515" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">1,147</text>
-  <rect x="222" y="519" width="196.9" height="14" rx="4" fill="url(#gGreen)"/>
-  <text x="425.9" y="530" fill="#34d399" font-family="Consolas, monospace" font-size="12" font-weight="700">2,802</text>
+  <rect x="222" y="506" width="55.5" height="10" rx="4" fill="#334155"/>
+  <text x="283.5" y="515" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">1,147</text>
+  <rect x="222" y="519" width="135.6" height="14" rx="4" fill="url(#gGreen)"/>
+  <text x="364.6" y="530" fill="#34d399" font-family="Consolas, monospace" font-size="12" font-weight="700">2,802</text>
   <rect x="530" y="510" width="64" height="21" rx="10.5" fill="#052e16" stroke="#34d399" stroke-opacity="0.55" stroke-width="1"/>
   <text x="562" y="524" text-anchor="middle" fill="#34d399" font-family="Consolas, monospace" font-size="10.5" font-weight="700">2.44×</text>
   <text x="58" y="573" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">1M Q8_0 (ncmoe=0)</text>
-  <rect x="222" y="564" width="175.1" height="15" rx="4" fill="url(#gTeal)"/>
-  <text x="404.1" y="576" fill="#2dd4bf" font-family="Consolas, monospace" font-size="12" font-weight="700">2,491</text>
+  <rect x="222" y="564" width="120.6" height="15" rx="4" fill="url(#gTeal)"/>
+  <text x="349.6" y="576" fill="#2dd4bf" font-family="Consolas, monospace" font-size="12" font-weight="700">2,491</text>
   <rect x="530" y="561" width="64" height="21" rx="10.5" fill="#042f2e" stroke="#2dd4bf" stroke-opacity="0.55" stroke-width="1"/>
   <text x="562" y="575" text-anchor="middle" fill="#2dd4bf" font-family="Consolas, monospace" font-size="10.5" font-weight="700">Q8 KV</text>
 
-  <!-- Right Panel: Decode Throughput (Second!) -->
+  <!-- Right Panel: Decode Throughput -->
   <rect x="630" y="200" width="574" height="434" rx="14" fill="url(#cardBg)" stroke="#1e293b" stroke-width="1.2"/>
   <text x="652" y="232" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700">Decode Throughput (tok/s · Higher is Better)</text>
-  <text x="652" y="251" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Kernel Fusions (-660 disp) + Fast MTP-3 (0026) + N=2..8 (*Dec7 MTP weights)</text>
+  <text x="652" y="251" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">N=1..4 Megakernels (-78% disp) + One-Sync MTP-3 (0032) + sdot MoE (0034)</text>
   <rect x="652" y="264" width="12" height="7" rx="2" fill="#475569"/>
-  <text x="669" y="271" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Stock / Pre-0005</text>
+  <text x="669" y="271" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Stock / Pre-Opt</text>
   <rect x="772" y="264" width="12" height="7" rx="2" fill="url(#gOrange)"/>
-  <text x="789" y="271" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0028)</text>
-  <line x1="816.0" y1="282" x2="816.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
-  <text x="816.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">0</text>
-  <line x1="876.0" y1="282" x2="876.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
-  <text x="876.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">100</text>
-  <line x1="936.0" y1="282" x2="936.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
-  <text x="936.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">200</text>
-  <line x1="996.0" y1="282" x2="996.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
-  <text x="996.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">300</text>
+  <text x="789" y="271" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">Custom RDNA 3 (Patches 0001–0034)</text>
+  <line x1="820.0" y1="282" x2="820.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="820.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">0</text>
+  <line x1="879.0" y1="282" x2="879.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="879.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">100</text>
+  <line x1="938.0" y1="282" x2="938.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="938.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">200</text>
+  <line x1="997.0" y1="282" x2="997.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="997.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">300</text>
   <line x1="1056.0" y1="282" x2="1056.0" y2="602" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
   <text x="1056.0" y="618" text-anchor="middle" fill="#64748b" font-family="Consolas, monospace" font-size="10">400</text>
-  <text x="652" y="304.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">0K Base (tg128)</text>
-  <rect x="816" y="289.0" width="74.3" height="9" rx="3.5" fill="#334155"/>
-  <text x="896.3" y="297.5" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">123.9</text>
-  <rect x="816" y="301.0" width="92.8" height="13" rx="4" fill="url(#gOrange)"/>
-  <text x="915.8" y="311.5" fill="#fb923c" font-family="Consolas, monospace" font-size="11.5" font-weight="700">154.7</text>
+  <text x="652" y="304.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.8" font-weight="600">0K Base (tg128, 0031)</text>
+  <rect x="820" y="289.0" width="73.1" height="9" rx="3.5" fill="#334155"/>
+  <text x="899.1" y="297.5" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">123.9</text>
+  <rect x="820" y="301.0" width="98.5" height="13" rx="4" fill="url(#gOrange)"/>
+  <text x="925.5" y="311.5" fill="#fb923c" font-family="Consolas, monospace" font-size="11.5" font-weight="700">166.9</text>
   <rect x="1120" y="293.0" width="68" height="20" rx="10" fill="#431407" stroke="#fb923c" stroke-opacity="0.55" stroke-width="1"/>
-  <text x="1154" y="306.5" text-anchor="middle" fill="#fb923c" font-family="Consolas, monospace" font-size="10" font-weight="700">+24.9%</text>
-  <text x="652" y="343.5" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">128K Base (tg128)</text>
-  <rect x="816" y="328.5" width="57.0" height="9" rx="3.5" fill="#334155"/>
-  <text x="879.0" y="337.0" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">95.0</text>
-  <rect x="816" y="340.5" width="77.8" height="13" rx="4" fill="url(#gOrange)"/>
-  <text x="900.8" y="351.0" fill="#fb923c" font-family="Consolas, monospace" font-size="11.5" font-weight="700">129.7</text>
+  <text x="1154" y="306.5" text-anchor="middle" fill="#fb923c" font-family="Consolas, monospace" font-size="10" font-weight="700">+34.7%</text>
+  <text x="652" y="343.5" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.8" font-weight="600">128K Base (tg128)</text>
+  <rect x="820" y="328.5" width="56.0" height="9" rx="3.5" fill="#334155"/>
+  <text x="882.0" y="337.0" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">95.0</text>
+  <rect x="820" y="340.5" width="76.5" height="13" rx="4" fill="url(#gOrange)"/>
+  <text x="903.5" y="351.0" fill="#fb923c" font-family="Consolas, monospace" font-size="11.5" font-weight="700">129.7</text>
   <rect x="1120" y="332.5" width="68" height="20" rx="10" fill="#431407" stroke="#fb923c" stroke-opacity="0.55" stroke-width="1"/>
   <text x="1154" y="346.0" text-anchor="middle" fill="#fb923c" font-family="Consolas, monospace" font-size="10" font-weight="700">+36.5%</text>
-  <text x="652" y="383.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">256K Q8_0 (ncmoe=0)</text>
-  <rect x="816" y="368.0" width="51.4" height="9" rx="3.5" fill="#334155"/>
-  <text x="873.4" y="376.5" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">85.7</text>
-  <rect x="816" y="380.0" width="68.1" height="13" rx="4" fill="url(#gCyan)"/>
-  <text x="891.1" y="390.5" fill="#38bdf8" font-family="Consolas, monospace" font-size="11.5" font-weight="700">113.5</text>
-  <rect x="1120" y="372.0" width="68" height="20" rx="10" fill="#082f49" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1"/>
-  <text x="1154" y="385.5" text-anchor="middle" fill="#38bdf8" font-family="Consolas, monospace" font-size="10" font-weight="700">+32.4%</text>
-  <text x="652" y="422.5" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">512K q4_0 (ncmoe=0)</text>
-  <rect x="816" y="407.5" width="48.2" height="9" rx="3.5" fill="#334155"/>
-  <text x="870.2" y="416.0" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">80.3</text>
-  <rect x="816" y="419.5" width="70.4" height="13" rx="4" fill="url(#gCyan)"/>
-  <text x="893.4" y="430.0" fill="#38bdf8" font-family="Consolas, monospace" font-size="11.5" font-weight="700">117.3</text>
+  <text x="652" y="383.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.8" font-weight="600">1M q4 / Q8 (Mirror)</text>
+  <rect x="820" y="368.0" width="29.3" height="9" rx="3.5" fill="#334155"/>
+  <text x="855.3" y="376.5" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">49.6</text>
+  <rect x="820" y="380.0" width="70.9" height="13" rx="4" fill="url(#gGreen)"/>
+  <text x="897.9" y="390.5" fill="#34d399" font-family="Consolas, monospace" font-size="11.5" font-weight="700">120.2</text>
+  <rect x="1120" y="372.0" width="68" height="20" rx="10" fill="#052e16" stroke="#34d399" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="1154" y="385.5" text-anchor="middle" fill="#34d399" font-family="Consolas, monospace" font-size="10" font-weight="700">Q8 118.4</text>
+  <text x="652" y="422.5" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.8" font-weight="600">512K Work Loop T=3 (1s)</text>
+  <rect x="820" y="407.5" width="45.5" height="9" rx="3.5" fill="#334155"/>
+  <text x="871.5" y="416.0" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">77.2</text>
+  <rect x="820" y="419.5" width="78.7" height="13" rx="4" fill="url(#gCyan)"/>
+  <text x="905.7" y="430.0" fill="#38bdf8" font-family="Consolas, monospace" font-size="11.5" font-weight="700">133.4</text>
   <rect x="1120" y="411.5" width="68" height="20" rx="10" fill="#082f49" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1"/>
-  <text x="1154" y="425.0" text-anchor="middle" fill="#38bdf8" font-family="Consolas, monospace" font-size="10" font-weight="700">+46.0%</text>
-  <text x="652" y="462.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">1M q4 / Q8 (Mirror)</text>
-  <rect x="816" y="447.0" width="29.8" height="9" rx="3.5" fill="#334155"/>
-  <text x="851.8" y="455.5" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">49.6</text>
-  <rect x="816" y="459.0" width="72.1" height="13" rx="4" fill="url(#gGreen)"/>
-  <text x="895.1" y="469.5" fill="#34d399" font-family="Consolas, monospace" font-size="11.5" font-weight="700">120.2</text>
-  <rect x="1120" y="451.0" width="68" height="20" rx="10" fill="#052e16" stroke="#34d399" stroke-opacity="0.55" stroke-width="1"/>
-  <text x="1154" y="464.5" text-anchor="middle" fill="#34d399" font-family="Consolas, monospace" font-size="10" font-weight="700">Q8 118.4</text>
-  <text x="652" y="501.5" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Code Fused MTP-1 (t=1)</text>
-  <rect x="816" y="486.5" width="75.8" height="9" rx="3.5" fill="#334155"/>
-  <text x="897.8" y="495.0" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">126.3</text>
-  <rect x="816" y="498.5" width="110.4" height="13" rx="4" fill="url(#gPurple)"/>
-  <text x="933.4" y="509.0" fill="#c084fc" font-family="Consolas, monospace" font-size="11.5" font-weight="700">184.0</text>
+  <text x="1154" y="425.0" text-anchor="middle" fill="#38bdf8" font-family="Consolas, monospace" font-size="10" font-weight="700">+72.8%</text>
+  <text x="652" y="462.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.8" font-weight="600">512K Work Loop T=3 (2s)</text>
+  <rect x="820" y="447.0" width="64.8" height="9" rx="3.5" fill="#334155"/>
+  <text x="890.8" y="455.5" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">109.8</text>
+  <rect x="820" y="459.0" width="121.7" height="13" rx="4" fill="url(#gCyan)"/>
+  <text x="948.7" y="469.5" fill="#38bdf8" font-family="Consolas, monospace" font-size="11.5" font-weight="700">206.2</text>
+  <rect x="1120" y="451.0" width="68" height="20" rx="10" fill="#082f49" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="1154" y="464.5" text-anchor="middle" fill="#38bdf8" font-family="Consolas, monospace" font-size="10" font-weight="700">+87.8%!</text>
+  <text x="652" y="501.5" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.8" font-weight="600">512K Swift Work (1s t=1)</text>
+  <rect x="820" y="486.5" width="103.4" height="9" rx="3.5" fill="#334155"/>
+  <text x="929.4" y="495.0" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">175.2</text>
+  <rect x="820" y="498.5" width="125.6" height="13" rx="4" fill="url(#gPurple)"/>
+  <text x="952.6" y="509.0" fill="#c084fc" font-family="Consolas, monospace" font-size="11.5" font-weight="700">212.8</text>
   <rect x="1120" y="490.5" width="68" height="20" rx="10" fill="#2e1065" stroke="#c084fc" stroke-opacity="0.55" stroke-width="1"/>
-  <text x="1154" y="504.0" text-anchor="middle" fill="#c084fc" font-family="Consolas, monospace" font-size="10" font-weight="700">+45.7%</text>
-  <text x="652" y="541.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Built-in MTP-3* (0026)</text>
-  <rect x="816" y="526.0" width="85.0" height="9" rx="3.5" fill="#334155"/>
-  <text x="907.0" y="534.5" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">141.7</text>
-  <rect x="816" y="538.0" width="171.7" height="13" rx="4" fill="url(#gCyan)"/>
-  <text x="994.7" y="548.5" fill="#38bdf8" font-family="Consolas, monospace" font-size="11.5" font-weight="700">286.2</text>
+  <text x="1154" y="504.0" text-anchor="middle" fill="#c084fc" font-family="Consolas, monospace" font-size="10" font-weight="700">270 edit</text>
+  <text x="652" y="541.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.8" font-weight="600">Built-in MTP-3* (0034)</text>
+  <rect x="820" y="526.0" width="83.6" height="9" rx="3.5" fill="#334155"/>
+  <text x="909.6" y="534.5" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">141.7</text>
+  <rect x="820" y="538.0" width="173.2" height="13" rx="4" fill="url(#gCyan)"/>
+  <text x="1000.2" y="548.5" fill="#38bdf8" font-family="Consolas, monospace" font-size="11.5" font-weight="700">293.6</text>
   <rect x="1120" y="530.0" width="68" height="20" rx="10" fill="#082f49" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1"/>
-  <text x="1154" y="543.5" text-anchor="middle" fill="#38bdf8" font-family="Consolas, monospace" font-size="10" font-weight="700">220 t=1!</text>
-  <text x="652" y="580.5" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Code Edit (D-MTP n=7)</text>
-  <rect x="816" y="565.5" width="85.0" height="9" rx="3.5" fill="#334155"/>
-  <text x="907.0" y="574.0" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">141.7</text>
-  <rect x="816" y="577.5" width="237.3" height="13" rx="4" fill="url(#gTeal)"/>
+  <text x="1154" y="543.5" text-anchor="middle" fill="#38bdf8" font-family="Consolas, monospace" font-size="10" font-weight="700">249 t=1!</text>
+  <text x="652" y="580.5" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.8" font-weight="600">Code Edit (D-MTP n=7)</text>
+  <rect x="820" y="565.5" width="83.6" height="9" rx="3.5" fill="#334155"/>
+  <text x="909.6" y="574.0" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">141.7</text>
+  <rect x="820" y="577.5" width="233.3" height="13" rx="4" fill="url(#gTeal)"/>
   <text x="1060.3" y="588.0" fill="#2dd4bf" font-family="Consolas, monospace" font-size="11.5" font-weight="700">395.5</text>
   <rect x="1120" y="569.5" width="68" height="20" rx="10" fill="#042f2e" stroke="#2dd4bf" stroke-opacity="0.55" stroke-width="1"/>
   <text x="1154" y="583.0" text-anchor="middle" fill="#2dd4bf" font-family="Consolas, monospace" font-size="10" font-weight="700">2.79×!</text>
