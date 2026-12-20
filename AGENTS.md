@@ -48,7 +48,7 @@ Future agents cannot guess these constraints from the scripts alone — treat th
   - **Matrix Cores:** `VK_KHR_cooperative_matrix` (CM1) **16x16x16** only (`f16*f16->f32/f16`, `s8/u8->s32`); **`VK_NV_cooperative_matrix2` (CM2) is NOT supported**
   - **Push Constants:** 256 B max; **Int8 packed dot (`sdot`/`udot`/`sudot`):** hardware-accelerated
   - **Buffers:** `maxBufferSize` and `maxMemoryAllocationSize` are **2 GiB**. Larger single allocations fail with `ErrorOutOfDeviceMemory`, so split them.
-  - **`ggml-vulkan.cpp` `MAX_PARAMETER_COUNT = 12`:** a pipeline with more bindings crashes `llama-server`, so pack or split them.
+  - **`MAX_PARAMETER_COUNT = 12`** (defined in `llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan-types.h:235`, asserted in `ggml-vulkan-push-constants.h` and `ggml-vulkan.cpp`): a pipeline with more bindings crashes `llama-server`, so pack or split them.
 - **No ROCm/HIP SDK and no MSVC on this PC.** Only the Vulkan backend builds, using the portable `llvm-mingw` toolchain in `tools/`. Don't try `ggml-hip` or an MSVC configure.
 - **CPU / RAM:** AMD Ryzen 7 7800X3D, 64 GB DDR5-6000
 - Never guess Vulkan capabilities — run `python scripts/vk_hw_caps.py` to query live driver limits.
